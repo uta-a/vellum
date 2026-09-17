@@ -162,8 +162,17 @@ bool XrContext::InitSystem() {
 
 bool XrContext::InitEgl() {
     // OpenXR の仕様上、session 生成前に必ず呼ぶ必要がある
+    // Khronos ローダーの .so は拡張関数をエクスポートしないため、xrGetInstanceProcAddr で取得する
+    PFN_xrGetOpenGLESGraphicsRequirementsKHR getRequirements = nullptr;
+    if (!XrCheck(instance,
+                 xrGetInstanceProcAddr(instance, "xrGetOpenGLESGraphicsRequirementsKHR",
+                                       reinterpret_cast<PFN_xrVoidFunction*>(&getRequirements)),
+                 "xrGetInstanceProcAddr(xrGetOpenGLESGraphicsRequirementsKHR)") ||
+        getRequirements == nullptr) {
+        return false;
+    }
     XrGraphicsRequirementsOpenGLESKHR requirements{XR_TYPE_GRAPHICS_REQUIREMENTS_OPENGL_ES_KHR};
-    if (!XrCheck(instance, xrGetOpenGLESGraphicsRequirementsKHR(instance, systemId, &requirements),
+    if (!XrCheck(instance, getRequirements(instance, systemId, &requirements),
                  "xrGetOpenGLESGraphicsRequirementsKHR")) {
         return false;
     }
