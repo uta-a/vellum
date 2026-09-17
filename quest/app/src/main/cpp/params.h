@@ -6,10 +6,10 @@
 
 // 実行時パラメータ。`adb shell setprop debug.vellum.<name> <value>` で変更する
 struct Params {
-    float angleDeg = 60.0f;      // debug.vellum.angle    centralAngle（度）
-    float radius = 2.0f;         // debug.vellum.radius   m
+    float angleDeg = 70.0f;      // debug.vellum.angle    centralAngle（度）
+    float radius = 20.0f;        // debug.vellum.radius   m
     int srgb = 1;                // debug.vellum.srgb     1: GL_SRGB8_ALPHA8 / 0: GL_RGBA8
-    int flags = 0;               // debug.vellum.flags    bit0 SHARPENING, bit1 NORMAL_SUPER_SAMPLING
+    int flags = 1;               // debug.vellum.flags    bit0 SHARPENING, bit1 NORMAL_SUPER_SAMPLING
     int image = 0;               // debug.vellum.image    画像 index
     int quad = 0;                // debug.vellum.quad     1: quad レイヤーで表示
     std::string recenter = "0";  // debug.vellum.recenter 値が変わったら再センタリング
