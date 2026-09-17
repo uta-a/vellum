@@ -1,0 +1,341 @@
+#include "server.h"
+
+// winsock2.h は windows.h より先に include する必要がある
+#include <winsock2.h>
+#include <ws2tcpip.h>
+
+#include <algorithm>
+#include <cstdio>
+
+namespace qvdp {
+namespace {
+
+constexpr uintptr_t kInvalidSocket = ~static_cast<uintptr_t>(0);  // INVALID_SOCKET
+
+// 送受信のタイムアウト。Quest がスリープしたり Wi-Fi が切れたときに、
+// ここで止まったままにならないようにする
+constexpr int kIoTimeoutMs = 5000;
+
+// Winsock の初期化はプロセスに 1 回。デストラクタ順に依存しないよう静的に持つ
+struct WinsockInit {
+    WinsockInit() {
+        WSADATA data{};
+        ok = WSAStartup(MAKEWORD(2, 2), &data) == 0;
+    }
+    ~WinsockInit() {
+        if (ok) {
+            WSACleanup();
+        }
+    }
+    bool ok = false;
+};
+
+bool EnsureWinsock() {
+    static WinsockInit init;
+    return init.ok;
+}
+
+enum class RecvResult {
+    kOk,
+    kClosed,   // 相手が正しく閉じた
+    kTimeout,  // kIoTimeoutMs のあいだ 1 バイトも来なかった
+    kError,
+};
+
+// 指定バイト数をきっちり受け取る。received にはその時点で受け取れていたバイト数を入れる
+// （タイムアウトがパケットの途中かどうかの判定に使う）
+RecvResult RecvExact(SOCKET socket, uint8_t* buffer, size_t len, size_t* received, int* wsaError) {
+    *received = 0;
+    *wsaError = 0;
+    while (*received < len) {
+        const int n = recv(socket, reinterpret_cast<char*>(buffer + *received),
+                           static_cast<int>(std::min<size_t>(len - *received, 64 * 1024)), 0);
+        if (n == 0) {
+            return RecvResult::kClosed;
+        }
+        if (n < 0) {
+            *wsaError = WSAGetLastError();
+            if (*wsaError == WSAETIMEDOUT) {
+                return RecvResult::kTimeout;
+            }
+            return RecvResult::kError;
+        }
+        *received += static_cast<size_t>(n);
+    }
+    return RecvResult::kOk;
+}
+
+// accept が返したエラーが、listen を続けたまま再試行できるものか
+bool IsRetryableAcceptError(int wsaError) {
+    switch (wsaError) {
+        case WSAECONNRESET:   // 繋いだ直後に相手が切った
+        case WSAECONNABORTED:
+        case WSAEMFILE:  // ハンドルが一時的に足りない
+        case WSAENOBUFS:
+        case WSAEINTR:
+        case WSAEWOULDBLOCK:
+        case WSAETIMEDOUT:
+        case WSAENETDOWN:
+            return true;
+        default:
+            return false;
+    }
+}
+
+}  // namespace
+
+Server::~Server() { Stop(); }
+
+bool Server::Start(uint16_t port, const std::string& bindAddress, const TileGrid& grid,
+                   std::string* error) {
+    if (!EnsureWinsock()) {
+        *error = "WSAStartup failed";
+        return false;
+    }
+    grid_ = grid;
+
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_port = htons(port);
+    if (inet_pton(AF_INET, bindAddress.c_str(), &address.sin_addr) != 1) {
+        *error = "invalid bind address: " + bindAddress;
+        return false;
+    }
+
+    const SOCKET listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (listener == INVALID_SOCKET) {
+        *error = "socket failed: " + std::to_string(WSAGetLastError());
+        return false;
+    }
+
+    // Windows の SO_REUSEADDR は listen 中のポートへの後乗りを許してしまうので使わない。
+    // 代わりに排他指定で、他プロセスに同じポートを奪われないようにする
+    BOOL exclusive = TRUE;
+    setsockopt(listener, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
+               reinterpret_cast<const char*>(&exclusive), sizeof(exclusive));
+
+    if (bind(listener, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == SOCKET_ERROR) {
+        *error = "bind failed: " + std::to_string(WSAGetLastError());
+        closesocket(listener);
+        return false;
+    }
+    if (listen(listener, 1) == SOCKET_ERROR) {
+        *error = "listen failed: " + std::to_string(WSAGetLastError());
+        closesocket(listener);
+        return false;
+    }
+
+    listenSocket_ = static_cast<uintptr_t>(listener);
+    return true;
+}
+
+void Server::Stop() {
+    Disconnect();
+    if (listenSocket_ != kInvalidSocket) {
+        closesocket(static_cast<SOCKET>(listenSocket_));
+        listenSocket_ = kInvalidSocket;
+    }
+}
+
+AcceptResult Server::WaitForClient(std::string* error) {
+    // 前のクライアントを畳み忘れたまま呼ぶと受信スレッドを二重に起動してしまう
+    if (receiveThread_.joinable() || clientSocket_ != kInvalidSocket) {
+        *error = "internal error: the previous client is still attached";
+        return AcceptResult::kFatal;
+    }
+
+    sockaddr_in peer{};
+    int peerLen = sizeof(peer);
+    const SOCKET client =
+        accept(static_cast<SOCKET>(listenSocket_), reinterpret_cast<sockaddr*>(&peer), &peerLen);
+    if (client == INVALID_SOCKET) {
+        const int wsaError = WSAGetLastError();
+        *error = "accept failed: " + std::to_string(wsaError);
+        return IsRetryableAcceptError(wsaError) ? AcceptResult::kRetry : AcceptResult::kFatal;
+    }
+
+    // 差分は小さいパケットが続くので Nagle は切る
+    BOOL noDelay = TRUE;
+    setsockopt(client, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&noDelay),
+               sizeof(noDelay));
+
+    // 送受信とも 5 秒で諦める。送信が詰まったままフレームループが止まるのを防ぐ。
+    // 受信側はパケットの途中でのタイムアウトだけを切断として扱う（下の ReceiveLoop）
+    DWORD timeout = kIoTimeoutMs;
+    setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&timeout),
+               sizeof(timeout));
+    setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout),
+               sizeof(timeout));
+
+    char addressText[INET_ADDRSTRLEN] = {};
+    inet_ntop(AF_INET, &peer.sin_addr, addressText, sizeof(addressText));
+    std::printf("client connected: %s:%u\n", addressText, ntohs(peer.sin_port));
+
+    {
+        std::lock_guard<std::mutex> lock(resendMutex_);
+        resendTiles_.clear();
+        resendAll_ = false;
+    }
+    clientSocket_ = static_cast<uintptr_t>(client);
+    connected_.store(true);
+    receiveThread_ = std::thread([this] { ReceiveLoop(); });
+    return AcceptResult::kConnected;
+}
+
+bool Server::Send(const std::vector<uint8_t>& packet) {
+    if (!connected_.load()) {
+        return false;
+    }
+    const SOCKET socket = static_cast<SOCKET>(clientSocket_);
+    size_t sent = 0;
+    while (sent < packet.size()) {
+        const int n = send(socket, reinterpret_cast<const char*>(packet.data() + sent),
+                           static_cast<int>(std::min<size_t>(packet.size() - sent, 64 * 1024)), 0);
+        if (n <= 0) {
+            const int wsaError = WSAGetLastError();
+            // タイムアウトした場合、何バイト出ていったかは分からない。
+            // 途中まで送ったストリームは使えないので、いずれにせよ切る
+            char reason[96];
+            std::snprintf(reason, sizeof(reason), "%s (WSA %d)",
+                          wsaError == WSAETIMEDOUT ? "send timed out" : "send failed", wsaError);
+            FailConnection(reason);
+            return false;
+        }
+        sent += static_cast<size_t>(n);
+    }
+    bytesSent_.fetch_add(packet.size());
+    return true;
+}
+
+void Server::TakeResendRequests(std::vector<TileIndex>* tiles, bool* allTiles) {
+    std::lock_guard<std::mutex> lock(resendMutex_);
+    tiles->swap(resendTiles_);
+    resendTiles_.clear();
+    *allTiles = resendAll_;
+    resendAll_ = false;
+}
+
+void Server::Disconnect() {
+    if (clientSocket_ == kInvalidSocket) {
+        return;
+    }
+    connected_.store(false);
+    // 受信スレッドの recv を起こしてから join する
+    shutdown(static_cast<SOCKET>(clientSocket_), SD_BOTH);
+    if (receiveThread_.joinable()) {
+        receiveThread_.join();
+    }
+    // closesocket はスレッドを畳んだ後にだけ呼ぶ（ハンドル再利用の取り違えを避ける）
+    closesocket(static_cast<SOCKET>(clientSocket_));
+    clientSocket_ = kInvalidSocket;
+}
+
+void Server::FailConnection(const char* reason) {
+    if (connected_.exchange(false)) {
+        std::printf("disconnecting client: %s\n", reason);
+        std::fflush(stdout);
+        shutdown(static_cast<SOCKET>(clientSocket_), SD_BOTH);
+    }
+}
+
+void Server::ReceiveLoop() {
+    const SOCKET socket = static_cast<SOCKET>(clientSocket_);
+    // resend_req 以外は受け付けないので、払い出すバッファはこの上限で足りる。
+    // payload_len が 32MiB 以下でも、ここを超えていれば不正として切る
+    const size_t maxPayload = 4 + static_cast<size_t>(grid_.TileCount()) * 4;
+    std::vector<uint8_t> payload;
+    payload.reserve(maxPayload);
+
+    char reason[96];
+    while (connected_.load()) {
+        uint8_t headerBytes[kHeaderSize] = {};
+        size_t received = 0;
+        int wsaError = 0;
+        const RecvResult result = RecvExact(socket, headerBytes, kHeaderSize, &received, &wsaError);
+        if (result == RecvResult::kTimeout) {
+            if (received == 0) {
+                // クライアントは resend_req が要るときしか送ってこない。
+                // パケットの切れ目で黙っているのは正常なので待ち直す
+                continue;
+            }
+            FailConnection("receive timed out in the middle of a header");
+            return;
+        }
+        if (result == RecvResult::kClosed) {
+            FailConnection("client closed the connection");
+            return;
+        }
+        if (result == RecvResult::kError) {
+            std::snprintf(reason, sizeof(reason), "receive failed (WSA %d)", wsaError);
+            FailConnection(reason);
+            return;
+        }
+
+        PacketHeader header;
+        if (!ParseHeader(headerBytes, kHeaderSize, &header)) {
+            // magic 不一致か payload_len > 32MiB
+            FailConnection("malformed packet header");
+            return;
+        }
+        if (header.type != kTypeResendReq) {
+            FailConnection("unexpected packet type from client");
+            return;
+        }
+        // resend_req は非圧縮、screen_id は予約（docs/protocol.md）
+        if (header.codec != kCodecRaw) {
+            FailConnection("unexpected codec from client");
+            return;
+        }
+        if (header.screenId != 0) {
+            FailConnection("unexpected screen_id from client");
+            return;
+        }
+        if (header.payloadLen > maxPayload) {
+            FailConnection("resend_req payload too large");
+            return;
+        }
+
+        payload.resize(header.payloadLen);
+        if (header.payloadLen > 0) {
+            const RecvResult body =
+                RecvExact(socket, payload.data(), payload.size(), &received, &wsaError);
+            if (body == RecvResult::kTimeout) {
+                // ヘッダだけ送って黙るのは正常な動作ではない
+                FailConnection("receive timed out in the middle of a payload");
+                return;
+            }
+            if (body == RecvResult::kClosed) {
+                FailConnection("client closed the connection");
+                return;
+            }
+            if (body == RecvResult::kError) {
+                std::snprintf(reason, sizeof(reason), "receive failed (WSA %d)", wsaError);
+                FailConnection(reason);
+                return;
+            }
+        }
+
+        std::vector<TileIndex> tiles;
+        if (!ParseResendReq(payload.data(), payload.size(), static_cast<uint16_t>(grid_.tilesX),
+                            static_cast<uint16_t>(grid_.tilesY), &tiles)) {
+            FailConnection("malformed resend_req");
+            return;
+        }
+
+        std::lock_guard<std::mutex> lock(resendMutex_);
+        if (tiles.empty()) {
+            // count=0 は全画面の再送要求
+            resendAll_ = true;
+            resendTiles_.clear();
+        } else if (!resendAll_) {
+            resendTiles_.insert(resendTiles_.end(), tiles.begin(), tiles.end());
+            // 悪意のある繰り返しで無限に伸びないよう、タイル総数ぶんで頭打ちにする
+            if (resendTiles_.size() > static_cast<size_t>(grid_.TileCount())) {
+                resendAll_ = true;
+                resendTiles_.clear();
+            }
+        }
+    }
+}
+
+}  // namespace qvdp

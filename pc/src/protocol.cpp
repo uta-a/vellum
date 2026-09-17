@@ -1,0 +1,220 @@
+#include "protocol.h"
+
+#include <cassert>
+
+namespace qvdp {
+
+void WriteHeader(std::vector<uint8_t>& out, const PacketHeader& header) {
+    PutU32(out, kMagic);
+    PutU8(out, header.type);
+    PutU8(out, header.codec);
+    PutU16(out, header.frameSeq);
+    PutU32(out, header.payloadLen);
+    PutU32(out, header.screenId);
+}
+
+bool ParseHeader(const uint8_t* data, size_t len, PacketHeader* header) {
+    if (len < kHeaderSize) {
+        return false;
+    }
+    if (GetU32(data) != kMagic) {
+        return false;
+    }
+    const uint32_t payloadLen = GetU32(data + 8);
+    if (payloadLen > kMaxPayloadLen) {
+        return false;
+    }
+    header->type = data[4];
+    header->codec = data[5];
+    header->frameSeq = GetU16(data + 6);
+    header->payloadLen = payloadLen;
+    header->screenId = GetU32(data + 12);
+    return true;
+}
+
+std::vector<uint8_t> BuildConfig(uint16_t width, uint16_t height, uint16_t tileSize,
+                                 uint16_t tilesX, uint16_t tilesY, uint16_t frameSeq) {
+    std::vector<uint8_t> packet;
+    packet.reserve(kHeaderSize + 12);
+
+    PacketHeader header;
+    header.type = kTypeConfig;
+    header.codec = kCodecRaw;
+    header.frameSeq = frameSeq;
+    header.payloadLen = 12;
+    WriteHeader(packet, header);
+
+    PutU16(packet, width);
+    PutU16(packet, height);
+    PutU16(packet, tileSize);
+    PutU16(packet, tilesX);
+    PutU16(packet, tilesY);
+    PutU16(packet, 0);  // reserved
+    return packet;
+}
+
+std::vector<uint8_t> BuildTileBatch(const TilePayload* tiles, size_t count, uint8_t codec,
+                                    uint16_t frameSeq) {
+    size_t payloadLen = 4;
+    for (size_t i = 0; i < count; ++i) {
+        payloadLen += 8 + tiles[i].data.size();
+    }
+    // 呼び出し側で 32MiB 以下に分割してから渡すこと（u32 に切り詰めて壊れたパケットを作らない）
+    assert(payloadLen <= kMaxPayloadLen);
+
+    std::vector<uint8_t> packet;
+    packet.reserve(kHeaderSize + payloadLen);
+
+    PacketHeader header;
+    header.type = kTypeTileBatch;
+    header.codec = codec;
+    header.frameSeq = frameSeq;
+    header.payloadLen = static_cast<uint32_t>(payloadLen);
+    WriteHeader(packet, header);
+
+    PutU32(packet, static_cast<uint32_t>(count));
+    for (size_t i = 0; i < count; ++i) {
+        PutU16(packet, tiles[i].index.x);
+        PutU16(packet, tiles[i].index.y);
+        PutU32(packet, static_cast<uint32_t>(tiles[i].data.size()));
+        packet.insert(packet.end(), tiles[i].data.begin(), tiles[i].data.end());
+    }
+    return packet;
+}
+
+std::vector<uint8_t> BuildTileHashes(const std::vector<uint32_t>& hashes, uint16_t frameSeq) {
+    assert(4 + hashes.size() * 4 <= kMaxPayloadLen);
+
+    std::vector<uint8_t> packet;
+    packet.reserve(kHeaderSize + 4 + hashes.size() * 4);
+
+    PacketHeader header;
+    header.type = kTypeTileHashes;
+    header.codec = kCodecRaw;
+    header.frameSeq = frameSeq;
+    header.payloadLen = static_cast<uint32_t>(4 + hashes.size() * 4);
+    WriteHeader(packet, header);
+
+    PutU32(packet, static_cast<uint32_t>(hashes.size()));
+    for (uint32_t hash : hashes) {
+        PutU32(packet, hash);
+    }
+    return packet;
+}
+
+bool ParseResendReq(const uint8_t* payload, size_t payloadLen, uint16_t tilesX, uint16_t tilesY,
+                    std::vector<TileIndex>* tiles) {
+    tiles->clear();
+    if (payloadLen < 4) {
+        return false;
+    }
+    const uint32_t count = GetU32(payload);
+    // count はタイル総数を超えない。長さもぴったり一致していなければ不正とみなす
+    const uint32_t maxCount = static_cast<uint32_t>(tilesX) * static_cast<uint32_t>(tilesY);
+    if (count > maxCount) {
+        return false;
+    }
+    if (payloadLen != 4 + static_cast<size_t>(count) * 4) {
+        return false;
+    }
+
+    tiles->reserve(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint8_t* entry = payload + 4 + static_cast<size_t>(i) * 4;
+        TileIndex index;
+        index.x = GetU16(entry);
+        index.y = GetU16(entry + 2);
+        if (index.x >= tilesX || index.y >= tilesY) {
+            return false;
+        }
+        tiles->push_back(index);
+    }
+    return true;
+}
+
+std::vector<uint8_t> BuildResendReq(const std::vector<TileIndex>& tiles, uint16_t frameSeq) {
+    assert(4 + tiles.size() * 4 <= kMaxPayloadLen);
+
+    std::vector<uint8_t> packet;
+    packet.reserve(kHeaderSize + 4 + tiles.size() * 4);
+
+    PacketHeader header;
+    header.type = kTypeResendReq;
+    header.codec = kCodecRaw;
+    header.frameSeq = frameSeq;
+    header.payloadLen = static_cast<uint32_t>(4 + tiles.size() * 4);
+    WriteHeader(packet, header);
+
+    PutU32(packet, static_cast<uint32_t>(tiles.size()));
+    for (const TileIndex& index : tiles) {
+        PutU16(packet, index.x);
+        PutU16(packet, index.y);
+    }
+    return packet;
+}
+
+bool ParseTileBatch(const uint8_t* payload, size_t payloadLen, uint16_t tilesX, uint16_t tilesY,
+                    std::vector<TilePayload>* tiles) {
+    tiles->clear();
+    if (payloadLen < 4) {
+        return false;
+    }
+    const uint32_t count = GetU32(payload);
+    // 1 タイルあたり最低 8 バイト。これだけで払い出し前に count を弾ける
+    if (static_cast<size_t>(count) * 8 > payloadLen - 4) {
+        return false;
+    }
+
+    size_t offset = 4;
+    tiles->reserve(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        if (payloadLen - offset < 8) {
+            return false;
+        }
+        TilePayload tile;
+        tile.index.x = GetU16(payload + offset);
+        tile.index.y = GetU16(payload + offset + 2);
+        const uint32_t dataLen = GetU32(payload + offset + 4);
+        offset += 8;
+        if (tile.index.x >= tilesX || tile.index.y >= tilesY) {
+            return false;
+        }
+        if (dataLen > payloadLen - offset) {
+            return false;
+        }
+        tile.data.assign(payload + offset, payload + offset + dataLen);
+        offset += dataLen;
+        tiles->push_back(std::move(tile));
+    }
+    return offset == payloadLen;
+}
+
+bool ParseTileHashes(const uint8_t* payload, size_t payloadLen, std::vector<uint32_t>* hashes) {
+    hashes->clear();
+    if (payloadLen < 4) {
+        return false;
+    }
+    const uint32_t count = GetU32(payload);
+    if (payloadLen != 4 + static_cast<size_t>(count) * 4) {
+        return false;
+    }
+    hashes->reserve(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        hashes->push_back(GetU32(payload + 4 + static_cast<size_t>(i) * 4));
+    }
+    return true;
+}
+
+bool ParseConfig(const uint8_t* payload, size_t payloadLen, ConfigInfo* info) {
+    if (payloadLen != 12) {
+        return false;
+    }
+    info->width = GetU16(payload);
+    info->height = GetU16(payload + 2);
+    info->tileSize = GetU16(payload + 4);
+    info->tilesX = GetU16(payload + 6);
+    info->tilesY = GetU16(payload + 8);
+    return true;
+}
+
+}  // namespace qvdp

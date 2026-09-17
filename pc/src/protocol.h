@@ -1,0 +1,128 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
+// QVDP v1（docs/protocol.md）のパケット組み立てと解釈。
+// リトルエンディアン固定。Quest 側と同じ実装をそのまま移植できるよう、
+// OS 依存のヘッダは一切使わない。
+
+namespace qvdp {
+
+constexpr uint32_t kMagic = 0x50445651u;  // 'QVDP'
+constexpr size_t kHeaderSize = 16;
+constexpr uint32_t kMaxPayloadLen = 32u * 1024u * 1024u;  // 32MiB。超えたら接続を切る
+constexpr int kTileSize = 64;
+
+enum PacketType : uint8_t {
+    kTypeTileBatch = 0,
+    kTypeHevcFrame = 1,
+    kTypeResendReq = 2,
+    kTypeConfig = 3,
+    kTypeTileHashes = 4,
+};
+
+enum Codec : uint8_t {
+    kCodecRaw = 0,
+    kCodecLz4 = 1,
+};
+
+struct PacketHeader {
+    uint8_t type = 0;
+    uint8_t codec = 0;
+    uint16_t frameSeq = 0;
+    uint32_t payloadLen = 0;
+    uint32_t screenId = 0;  // 予約。現在は常に 0
+};
+
+struct TileIndex {
+    uint16_t x = 0;
+    uint16_t y = 0;
+
+    bool operator==(const TileIndex& other) const { return x == other.x && y == other.y; }
+    bool operator<(const TileIndex& other) const {
+        return y != other.y ? y < other.y : x < other.x;
+    }
+};
+
+// tile_batch に載せる 1 タイル分。data は codec に従って圧縮済み（raw ならそのまま）
+struct TilePayload {
+    TileIndex index;
+    std::vector<uint8_t> data;
+};
+
+// --- リトルエンディアンの読み書き ---
+
+inline void PutU8(std::vector<uint8_t>& out, uint8_t v) { out.push_back(v); }
+
+inline void PutU16(std::vector<uint8_t>& out, uint16_t v) {
+    out.push_back(static_cast<uint8_t>(v & 0xff));
+    out.push_back(static_cast<uint8_t>((v >> 8) & 0xff));
+}
+
+inline void PutU32(std::vector<uint8_t>& out, uint32_t v) {
+    out.push_back(static_cast<uint8_t>(v & 0xff));
+    out.push_back(static_cast<uint8_t>((v >> 8) & 0xff));
+    out.push_back(static_cast<uint8_t>((v >> 16) & 0xff));
+    out.push_back(static_cast<uint8_t>((v >> 24) & 0xff));
+}
+
+inline uint16_t GetU16(const uint8_t* p) {
+    return static_cast<uint16_t>(p[0] | (static_cast<uint16_t>(p[1]) << 8));
+}
+
+inline uint32_t GetU32(const uint8_t* p) {
+    return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+}
+
+// --- ヘッダ ---
+
+// out の末尾に 16 バイトのヘッダを追加する
+void WriteHeader(std::vector<uint8_t>& out, const PacketHeader& header);
+
+// 先頭 16 バイトをヘッダとして解釈する。magic 不一致と payload_len 超過は false
+bool ParseHeader(const uint8_t* data, size_t len, PacketHeader* header);
+
+// --- サーバー → クライアント ---
+
+// type=3 config
+std::vector<uint8_t> BuildConfig(uint16_t width, uint16_t height, uint16_t tileSize,
+                                 uint16_t tilesX, uint16_t tilesY, uint16_t frameSeq);
+
+// type=0 tile_batch。tiles[begin, end) を 1 パケットにまとめる
+std::vector<uint8_t> BuildTileBatch(const TilePayload* tiles, size_t count, uint8_t codec,
+                                    uint16_t frameSeq);
+
+// type=4 tile_hashes。hashes は行優先で tiles_x * tiles_y 個
+std::vector<uint8_t> BuildTileHashes(const std::vector<uint32_t>& hashes, uint16_t frameSeq);
+
+// --- クライアント → サーバー ---
+
+// type=2 resend_req。tilesX/tilesY を超えるタイル座標や長さの食い違いは false（＝接続を切る）
+bool ParseResendReq(const uint8_t* payload, size_t payloadLen, uint16_t tilesX, uint16_t tilesY,
+                    std::vector<TileIndex>* tiles);
+
+// テストとクライアント実装の確認用。サーバーは使わない
+std::vector<uint8_t> BuildResendReq(const std::vector<TileIndex>& tiles, uint16_t frameSeq);
+
+// tile_batch の payload を解釈する。往復テストとクライアント実装の確認用。
+// data_len が payload の残りを超える、tile_x/tile_y が範囲外、といった入力は false
+bool ParseTileBatch(const uint8_t* payload, size_t payloadLen, uint16_t tilesX, uint16_t tilesY,
+                    std::vector<TilePayload>* tiles);
+
+// tile_hashes の payload を解釈する。往復テスト用
+bool ParseTileHashes(const uint8_t* payload, size_t payloadLen, std::vector<uint32_t>* hashes);
+
+// config の payload を解釈する。往復テスト用
+struct ConfigInfo {
+    uint16_t width = 0;
+    uint16_t height = 0;
+    uint16_t tileSize = 0;
+    uint16_t tilesX = 0;
+    uint16_t tilesY = 0;
+};
+bool ParseConfig(const uint8_t* payload, size_t payloadLen, ConfigInfo* info);
+
+}  // namespace qvdp
