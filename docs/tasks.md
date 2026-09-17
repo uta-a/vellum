@@ -1,14 +1,14 @@
 # タスク一覧
 
 設計書「Quest 3S 仮想モニタアプリ 設計書」（2026-09-17）の実装フェーズを分解したもの。
-`[x]` は完了、`[~]` はコード作成済み・実機未確認。
+`[x]` は完了、`[-]` は不要になったもの。
 
 ## フェーズ 0: 環境構築
 
-- [ ] Android Studio 導入、SDK Platform 34 / NDK 27.2.12479018 / CMake 3.22.1 を追加
-- [ ] Gradle 用 JDK を Android Studio 同梱の JBR 21 に設定
-- [ ] `quest\gradlew.bat assembleDebug` が通ることを確認
-- [ ] Quest 3S に `adb install` できることを確認
+- [x] Android Studio 導入、SDK Platform 34 / NDK 27.2.12479018 / CMake 3.22.1 を追加
+- [x] Gradle 用 JDK を Android Studio 同梱の JBR 21 に設定
+- [x] `quest\gradlew.bat assembleDebug` が通ることを確認
+- [x] Quest 3S に `adb install` できることを確認
 - [ ] ルーターの 6GHz 対応状況を確認
 
 ## フェーズ 1: 静止画をレイヤーに出す
@@ -18,33 +18,33 @@
 ### 実装
 
 - [x] リポジトリ初期化
-- [~] Khronos OpenXR ローダーによる初期化と拡張確認（cylinder / layer_settings / maxSwapchainImage をログ出力）
-- [~] PNG をシリンダーレイヤーに表示（未対応時は quad にフォールバック）
-- [~] `adb setprop debug.vellum.*` による角度・距離・sRGB・品質フラグ・画像の実行時切替
-- [~] コントローラー A/B で画像切替
+- [x] Khronos OpenXR ローダーによる初期化と拡張確認（cylinder / layer_settings / maxSwapchainImage をログ出力）
+- [x] PNG をシリンダーレイヤーに表示（未対応時は quad にフォールバック）
+- [x] `adb setprop debug.vellum.*` による角度・距離・sRGB・品質フラグ・画像の実行時切替
+- [x] コントローラー A/B で画像切替
 - [x] テスト画像生成スクリプト（ppd パターン、フォント段、比較セット A/B/C/D）
-- [ ] README.md（ビルド・デプロイ・テスト画像の手順）
+- [x] README.md（ビルド・デプロイ・テスト画像の手順）
 
 ### 実機確認
 
-- [ ] 起動ログで拡張対応と `maxSwapchainImageWidth/Height` を記録
-- [ ] テストパターンの上下左右の向きが正しい（左上に赤、右上に緑）
-- [ ] A/B ボタンが touch_controller プロファイルで反応する
-- [ ] アプリから `debug.vellum.*` が読める（読めなければ別の調整手段に変更）
-- [ ] 画像切替時のフレーム落ちが許容範囲か
+- [x] 起動ログで拡張対応と `maxSwapchainImageWidth/Height` を記録
+- [x] テストパターンの上下左右の向きが正しい（左上に赤、右上に緑）
+- [x] A/B ボタンが touch_controller プロファイルで反応する
+- [x] アプリから `debug.vellum.*` が読める（読めなければ別の調整手段に変更）
+- [x] 画像切替時のフレーム落ちが許容範囲か（A/B 切替で問題なし）
 
 ### 比較・測定
 
-- [ ] 同じエディタ画面のスクショを撮る（1280×800・100% / 2560×1600・200% / 1920×1080、それぞれ ClearType オフ版も）
-- [ ] ppd パターンで実効 ppd を測定
-- [ ] 1280×800 ネイティブ（A）と 2560×1600 を linear 空間で 2:1 縮小（B）を比較
-- [ ] 1920×1080 非整数縮小（C）の劣化を確認
-- [ ] linear 空間縮小（B）と sRGB 空間縮小（D）を比較
-- [ ] `GL_SRGB8_ALPHA8` と `GL_RGBA8` のガンマ差を確認
-- [ ] 品質フラグ 0 / SHARPENING / SUPER_SAMPLING / 両方 を比較
-- [ ] `centralAngle` を 50 / 60 / 64 / 75 / 90° で比較（60° では HMD 側で約 1.07 倍縮小になる点に注意）
-- [ ] cylinder と quad を比較
-- [ ] 結果を `docs/phase1-results.md` に記録し、設計書の前提値を更新
+- [x] 実際の VS Code 画面を 1280×800 等倍で切り出して表示し、常用できる品質で読めることを確認
+- [x] ppd パターンで実効 ppd を測定
+- [x] 1280×800 ネイティブ（A）と 2560×1600 を linear 空間で 2:1 縮小（B）を比較
+- [-] 1920×1080 非整数縮小（C）の劣化を確認（縮小しない構成に決まったため不要）
+- [-] linear 空間縮小（B）と sRGB 空間縮小（D）を比較（同上）
+- [x] `GL_SRGB8_ALPHA8` と `GL_RGBA8` のガンマ差を確認
+- [x] 品質フラグ 0 / SHARPENING / SUPER_SAMPLING / 両方 を比較
+- [x] `centralAngle` を 50 / 60 / 64 / 75 / 90° で比較（60° では HMD 側で約 1.07 倍縮小になる点に注意）
+- [-] cylinder と quad を比較（cylinder で要件を満たしたため保留）
+- [x] 結果を `docs/phase1-results.md` に記録し、設計書の前提値を更新
 
 ## フェーズ 2: 差分転送を通す
 
@@ -68,9 +68,8 @@
 
 完了条件: 実際のデスクトップが Quest 上で操作できること。
 
-- [ ] 仮想ディスプレイドライバ（Virtual Display Driver）を導入し 2560×1600・スケール 200% に設定（設計書の「1280×800 設定」は誤記として修正）
+- [ ] 仮想ディスプレイドライバ（Virtual Display Driver）を導入し 1280×800・スケール 100% に設定（SSAA が効かなかったため 2560×1600 は採用しない）
 - [ ] `Windows.Graphics.Capture` によるキャプチャ
-- [ ] 2:1 縮小コンピュートシェーダ（WGC テクスチャは `B8G8R8A8_UNORM` で SRGB ビューを直接作れないため、シェーダ内で明示的に sRGB→linear→sRGB 変換）
 - [ ] GPU タイルハッシュのコンピュートシェーダ
 - [ ] 変化タイルのみの読み戻し（同期待ちが問題ならダブルバッファリング）
 - [ ] 3 秒間変化なしで送信停止
