@@ -1,0 +1,162 @@
+#include "params.h"
+
+#include <sys/system_properties.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <iterator>
+
+#include "log.h"
+
+namespace {
+
+// 値が設定されていれば true を返して value に格納する
+bool ReadProperty(const char* name, std::string* value) {
+    char buffer[PROP_VALUE_MAX] = {};
+    if (__system_property_get(name, buffer) <= 0) {
+        return false;
+    }
+    *value = buffer;
+    return true;
+}
+
+void ReadFloat(const char* name, float* value) {
+    std::string text;
+    if (!ReadProperty(name, &text)) {
+        return;
+    }
+    char* end = nullptr;
+    const float parsed = strtof(text.c_str(), &end);
+    // NaN / Inf はシリンダーの形状として無意味なので既定値のままにする
+    if (end != text.c_str() && *end == '\0' && std::isfinite(parsed)) {
+        *value = parsed;
+    }
+}
+
+void ReadInt(const char* name, int* value) {
+    std::string text;
+    if (!ReadProperty(name, &text)) {
+        return;
+    }
+    char* end = nullptr;
+    // 0x 付きの 16 進も受け付ける（flags 用）
+    const long parsed = strtol(text.c_str(), &end, 0);
+    if (end != text.c_str() && *end == '\0') {
+        *value = static_cast<int>(parsed);
+    }
+}
+
+bool CreateBooleanAction(XrInstance instance, XrActionSet actionSet, const char* name,
+                         const char* localizedName, XrAction* action) {
+    XrActionCreateInfo info{XR_TYPE_ACTION_CREATE_INFO};
+    strncpy(info.actionName, name, XR_MAX_ACTION_NAME_SIZE - 1);
+    strncpy(info.localizedActionName, localizedName, XR_MAX_LOCALIZED_ACTION_NAME_SIZE - 1);
+    info.actionType = XR_ACTION_TYPE_BOOLEAN_INPUT;
+    return XrCheck(instance, xrCreateAction(actionSet, &info, action), "xrCreateAction");
+}
+
+}  // namespace
+
+bool Params::operator==(const Params& other) const {
+    return angleDeg == other.angleDeg && radius == other.radius && srgb == other.srgb &&
+           flags == other.flags && image == other.image && quad == other.quad &&
+           recenter == other.recenter;
+}
+
+Params ReadParams() {
+    Params params;
+    ReadFloat("debug.vellum.angle", &params.angleDeg);
+    ReadFloat("debug.vellum.radius", &params.radius);
+    ReadInt("debug.vellum.srgb", &params.srgb);
+    ReadInt("debug.vellum.flags", &params.flags);
+    ReadInt("debug.vellum.image", &params.image);
+    ReadInt("debug.vellum.quad", &params.quad);
+    ReadProperty("debug.vellum.recenter", &params.recenter);
+
+    // シリンダーの centralAngle は (0, 2π]、radius は正である必要がある
+    params.angleDeg = std::clamp(params.angleDeg, 1.0f, 360.0f);
+    params.radius = std::clamp(params.radius, 0.1f, 100.0f);
+    return params;
+}
+
+bool ControllerInput::Init(XrInstance instance, XrSession session) {
+    instance_ = instance;
+    session_ = session;
+
+    XrActionSetCreateInfo setInfo{XR_TYPE_ACTION_SET_CREATE_INFO};
+    strncpy(setInfo.actionSetName, "viewer", XR_MAX_ACTION_SET_NAME_SIZE - 1);
+    strncpy(setInfo.localizedActionSetName, "Viewer", XR_MAX_LOCALIZED_ACTION_SET_NAME_SIZE - 1);
+    if (!XrCheck(instance_, xrCreateActionSet(instance_, &setInfo, &actionSet_), "xrCreateActionSet") ||
+        !CreateBooleanAction(instance_, actionSet_, "next_image", "Next image", &nextImage_) ||
+        !CreateBooleanAction(instance_, actionSet_, "prev_image", "Previous image", &prevImage_)) {
+        return false;
+    }
+
+    XrPath profile = XR_NULL_PATH;
+    XrPath aClick = XR_NULL_PATH;
+    XrPath bClick = XR_NULL_PATH;
+    if (!XrCheck(instance_, xrStringToPath(instance_, "/interaction_profiles/oculus/touch_controller", &profile),
+                 "xrStringToPath") ||
+        !XrCheck(instance_, xrStringToPath(instance_, "/user/hand/right/input/a/click", &aClick),
+                 "xrStringToPath") ||
+        !XrCheck(instance_, xrStringToPath(instance_, "/user/hand/right/input/b/click", &bClick),
+                 "xrStringToPath")) {
+        return false;
+    }
+
+    const XrActionSuggestedBinding bindings[] = {
+        {nextImage_, aClick},
+        {prevImage_, bClick},
+    };
+    XrInteractionProfileSuggestedBinding suggested{XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
+    suggested.interactionProfile = profile;
+    suggested.countSuggestedBindings = static_cast<uint32_t>(std::size(bindings));
+    suggested.suggestedBindings = bindings;
+    if (!XrCheck(instance_, xrSuggestInteractionProfileBindings(instance_, &suggested),
+                 "xrSuggestInteractionProfileBindings")) {
+        return false;
+    }
+
+    XrSessionActionSetsAttachInfo attachInfo{XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO};
+    attachInfo.countActionSets = 1;
+    attachInfo.actionSets = &actionSet_;
+    return XrCheck(instance_, xrAttachSessionActionSets(session_, &attachInfo), "xrAttachSessionActionSets");
+}
+
+void ControllerInput::Shutdown() {
+    // action は action set と一緒に破棄される
+    if (actionSet_ != XR_NULL_HANDLE) {
+        xrDestroyActionSet(actionSet_);
+        actionSet_ = XR_NULL_HANDLE;
+        nextImage_ = XR_NULL_HANDLE;
+        prevImage_ = XR_NULL_HANDLE;
+    }
+}
+
+int ControllerInput::PollImageStep(XrSessionState sessionState) {
+    if (actionSet_ == XR_NULL_HANDLE || sessionState != XR_SESSION_STATE_FOCUSED) {
+        return 0;
+    }
+
+    const XrActiveActionSet active{actionSet_, XR_NULL_PATH};
+    XrActionsSyncInfo syncInfo{XR_TYPE_ACTIONS_SYNC_INFO};
+    syncInfo.countActiveActionSets = 1;
+    syncInfo.activeActionSets = &active;
+    if (!XrCheck(instance_, xrSyncActions(session_, &syncInfo), "xrSyncActions")) {
+        return 0;
+    }
+    return (WasPressed(nextImage_) ? 1 : 0) - (WasPressed(prevImage_) ? 1 : 0);
+}
+
+bool ControllerInput::WasPressed(XrAction action) const {
+    XrActionStateGetInfo getInfo{XR_TYPE_ACTION_STATE_GET_INFO};
+    getInfo.action = action;
+    XrActionStateBoolean state{XR_TYPE_ACTION_STATE_BOOLEAN};
+    if (XR_FAILED(xrGetActionStateBoolean(session_, &getInfo, &state))) {
+        return false;
+    }
+    // 押し続けで連続送りしないよう、押した瞬間だけを拾う
+    return state.isActive && state.currentState && state.changedSinceLastSync;
+}

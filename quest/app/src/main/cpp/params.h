@@ -1,0 +1,42 @@
+#pragma once
+
+#include <string>
+
+#include "xr_context.h"
+
+// 実行時パラメータ。`adb shell setprop debug.vellum.<name> <value>` で変更する
+struct Params {
+    float angleDeg = 60.0f;      // debug.vellum.angle    centralAngle（度）
+    float radius = 2.0f;         // debug.vellum.radius   m
+    int srgb = 1;                // debug.vellum.srgb     1: GL_SRGB8_ALPHA8 / 0: GL_RGBA8
+    int flags = 0;               // debug.vellum.flags    bit0 SHARPENING, bit1 NORMAL_SUPER_SAMPLING
+    int image = 0;               // debug.vellum.image    画像 index
+    int quad = 0;                // debug.vellum.quad     1: quad レイヤーで表示
+    std::string recenter = "0";  // debug.vellum.recenter 値が変わったら再センタリング
+
+    bool operator==(const Params& other) const;
+    bool operator!=(const Params& other) const { return !(*this == other); }
+};
+
+// debug.vellum.* を読む。未設定・解釈できない値は既定値を使う
+Params ReadParams();
+
+// 右コントローラーの A/B ボタンで画像を送る（/interaction_profiles/oculus/touch_controller）
+class ControllerInput {
+public:
+    // session 生成後、最初の xrSyncActions より前に 1 回呼ぶ
+    bool Init(XrInstance instance, XrSession session);
+    void Shutdown();
+
+    // FOCUSED のときだけ入力を同期し、A の押下で +1、B の押下で -1 を返す
+    int PollImageStep(XrSessionState sessionState);
+
+private:
+    bool WasPressed(XrAction action) const;
+
+    XrInstance instance_ = XR_NULL_HANDLE;
+    XrSession session_ = XR_NULL_HANDLE;
+    XrActionSet actionSet_ = XR_NULL_HANDLE;
+    XrAction nextImage_ = XR_NULL_HANDLE;
+    XrAction prevImage_ = XR_NULL_HANDLE;
+};

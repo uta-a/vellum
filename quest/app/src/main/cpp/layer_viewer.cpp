@@ -1,0 +1,440 @@
+#include "layer_viewer.h"
+
+#include <GLES3/gl3.h>
+#include <dirent.h>
+#include <sys/stat.h>
+
+#include <algorithm>
+#include <cctype>
+#include <cerrno>
+#include <cmath>
+#include <cstring>
+
+#include "log.h"
+
+#define STB_IMAGE_IMPLEMENTATION
+#define STBI_ONLY_PNG
+// 壊れた・悪意のある PNG で巨大な確保をしないよう、Quest の swapchain 上限より十分大きい値で打ち切る
+#define STBI_MAX_DIMENSIONS 16384
+#include "third_party/stb_image.h"
+
+namespace {
+
+constexpr size_t kNotUploaded = static_cast<size_t>(-1);
+constexpr size_t kNoImage = static_cast<size_t>(-1);
+constexpr float kPi = 3.14159265358979f;
+
+bool HasPngExtension(const std::string& name) {
+    if (name.size() < 4) {
+        return false;
+    }
+    std::string ext = name.substr(name.size() - 4);
+    std::transform(ext.begin(), ext.end(), ext.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return ext == ".png";
+}
+
+// 上から下の行順（PNG / stb_image の並び）を、下から上の行順に並べ替える。
+//
+// OpenGL ES ではテクスチャの最初の行（glTexSubImage2D に渡すバッファの先頭行, t=0）が
+// テクスチャ座標の下端になる。OpenXR の GL / GLES swapchain もこの規約のまま扱われ、
+// ランタイムはイメージの t=0 側をレイヤーの下端として表示する
+// （hello_xr などの GL サンプルが Y 反転なしの射影でアイバッファを描いて正立表示されるのと同じ規約）。
+// そのため PNG の行順のまま載せると上下逆になるので、アップロード前に反転しておく。
+// 実機ではテストパターン左上の赤マーカーが左上に見えることで向きを確認できる。
+void FlipRows(std::vector<uint8_t>* rgba, int width, int height) {
+    const size_t rowBytes = static_cast<size_t>(width) * 4;
+    for (int top = 0, bottom = height - 1; top < bottom; ++top, --bottom) {
+        std::swap_ranges(rgba->begin() + top * rowBytes, rgba->begin() + (top + 1) * rowBytes,
+                         rgba->begin() + bottom * rowBytes);
+    }
+}
+
+const char* FormatName(int64_t format) {
+    switch (format) {
+        case GL_SRGB8_ALPHA8: return "GL_SRGB8_ALPHA8";
+        case GL_RGBA8: return "GL_RGBA8";
+        default: return "other";
+    }
+}
+
+}  // namespace
+
+XrPosef MakeYawOnlyPose(const XrPosef& head, float* yawDeg) {
+    // OpenXR は右手系・+Y 上・-Z 前方。頭部の前方ベクトル（回転後の -Z 軸）を水平面へ投影して yaw を求める
+    const XrQuaternionf& q = head.orientation;
+    const float forwardX = -2.0f * (q.x * q.z + q.w * q.y);
+    const float forwardZ = -(1.0f - 2.0f * (q.x * q.x + q.y * q.y));
+    // 真上・真下を向いていて水平成分が無い場合は yaw 0 とする
+    const float yaw = (std::hypot(forwardX, forwardZ) > 1e-4f) ? std::atan2(-forwardX, -forwardZ) : 0.0f;
+
+    XrPosef pose{};
+    pose.orientation = {0.0f, std::sin(yaw * 0.5f), 0.0f, std::cos(yaw * 0.5f)};
+    pose.position = head.position;
+    if (yawDeg != nullptr) {
+        *yawDeg = yaw * 180.0f / kPi;
+    }
+    return pose;
+}
+
+void LayerViewer::Init(XrSession session, uint32_t maxWidth, uint32_t maxHeight) {
+    session_ = session;
+    maxWidth_ = maxWidth;
+    maxHeight_ = maxHeight;
+
+    // 幅が 4 の倍数でない画像でも行がずれないように
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+
+    uint32_t count = 0;
+    if (XR_FAILED(xrEnumerateSwapchainFormats(session_, 0, &count, nullptr))) {
+        LOGW("xrEnumerateSwapchainFormats failed");
+        return;
+    }
+    std::vector<int64_t> formats(count);
+    if (XR_FAILED(xrEnumerateSwapchainFormats(session_, count, &count, formats.data()))) {
+        LOGW("xrEnumerateSwapchainFormats failed");
+        return;
+    }
+    for (int64_t format : {static_cast<int64_t>(GL_SRGB8_ALPHA8), static_cast<int64_t>(GL_RGBA8)}) {
+        const bool supported = std::find(formats.begin(), formats.end(), format) != formats.end();
+        LOGI("swapchain format %s: %s", FormatName(format), supported ? "supported" : "NOT supported");
+    }
+}
+
+void LayerViewer::LoadImages(const char* dir) {
+    images_.clear();
+    decoded_.clear();
+    decodedIndex_ = kNoImage;
+    decodeFailedIndex_ = kNoImage;
+
+    std::vector<std::string> names;
+    if (dir != nullptr) {
+        // 置き場所が分かるよう、無ければ作っておく（app-specific dir なので権限不要）
+        if (mkdir(dir, 0775) != 0 && errno != EEXIST) {
+            LOGW("mkdir %s failed: %s", dir, strerror(errno));
+        }
+        if (DIR* d = opendir(dir)) {
+            while (dirent* entry = readdir(d)) {
+                if (HasPngExtension(entry->d_name)) {
+                    names.emplace_back(entry->d_name);
+                }
+            }
+            closedir(d);
+        } else {
+            LOGW("opendir %s failed: %s", dir, strerror(errno));
+        }
+        std::sort(names.begin(), names.end());
+    }
+
+    // ここではヘッダーから寸法だけを読み、ピクセルは表示するときに EnsureDecoded で展開する
+    for (const std::string& name : names) {
+        const std::string path = std::string(dir) + "/" + name;
+        int width = 0;
+        int height = 0;
+        int channels = 0;
+        if (!stbi_info(path.c_str(), &width, &height, &channels)) {
+            LOGW("skip %s: not a readable PNG (%s)", path.c_str(), stbi_failure_reason());
+            continue;
+        }
+        if (width <= 0 || height <= 0 || width > STBI_MAX_DIMENSIONS || height > STBI_MAX_DIMENSIONS ||
+            (maxWidth_ > 0 && static_cast<uint32_t>(width) > maxWidth_) ||
+            (maxHeight_ > 0 && static_cast<uint32_t>(height) > maxHeight_)) {
+            LOGW("skip %s: %dx%d exceeds maxSwapchainImage %ux%u", path.c_str(), width, height, maxWidth_,
+                 maxHeight_);
+            continue;
+        }
+        Image image;
+        image.name = name;
+        image.path = path;
+        image.width = width;
+        image.height = height;
+        LOGI("image[%zu] %s %dx%d (channels=%d)", images_.size(), name.c_str(), width, height, channels);
+        images_.push_back(std::move(image));
+    }
+
+    if (images_.empty()) {
+        LOGI("no usable PNG in %s; showing the built-in test pattern", dir != nullptr ? dir : "(none)");
+        Image image;
+        image.name = "(test pattern)";
+        image.width = 1280;
+        image.height = 800;
+        images_.push_back(std::move(image));
+    }
+}
+
+bool LayerViewer::EnsureDecoded(size_t index) {
+    if (index == decodedIndex_) {
+        return true;
+    }
+    if (index == decodeFailedIndex_) {
+        return false;
+    }
+
+    // 前の画像を先に解放してから展開し、同時に 2 枚ぶんのメモリを持たないようにする
+    decoded_.clear();
+    decoded_.shrink_to_fit();
+    decodedIndex_ = kNoImage;
+
+    const Image& image = images_[index];
+    if (image.path.empty()) {
+        decoded_ = MakeTestPattern(image.width, image.height);
+    } else {
+        int width = 0;
+        int height = 0;
+        int channels = 0;
+        stbi_uc* pixels = stbi_load(image.path.c_str(), &width, &height, &channels, 4);
+        if (pixels == nullptr || width != image.width || height != image.height) {
+            // 列挙後にファイルが差し替えられた場合も含めて失敗扱いにする
+            LOGE("failed to decode %s: %s", image.path.c_str(),
+                 pixels == nullptr ? stbi_failure_reason() : "size changed after listing");
+            stbi_image_free(pixels);
+            decodeFailedIndex_ = index;
+            return false;
+        }
+        decoded_.assign(pixels, pixels + static_cast<size_t>(width) * height * 4);
+        stbi_image_free(pixels);
+        FlipRows(&decoded_, width, height);
+    }
+    decodedIndex_ = index;
+    decodeFailedIndex_ = kNoImage;
+    return true;
+}
+
+std::vector<uint8_t> LayerViewer::MakeTestPattern(int width, int height) {
+    std::vector<uint8_t> rgba(static_cast<size_t>(width) * height * 4);
+
+    const int steps = 16;
+    const int marker = 48;
+    for (int y = 0; y < height; ++y) {
+        for (int x = 0; x < width; ++x) {
+            uint8_t r;
+            uint8_t g;
+            uint8_t b;
+            if (y < height / 2) {
+                // 上半分: 1px チェッカー（コンポジタの再サンプリングでどれだけ潰れるかを見る）
+                r = g = b = ((x + y) % 2 == 0) ? 255 : 0;
+            } else {
+                // 下半分: 16 段のグレー階調（srgb 切替でガンマ差を見る）
+                const int step = x * steps / width;
+                r = g = b = static_cast<uint8_t>(step * 255 / (steps - 1));
+            }
+            // 向き確認用マーカー: 左上が赤、右上が緑
+            if (y < marker && x < marker) {
+                r = 255; g = 0; b = 0;
+            } else if (y < marker && x >= width - marker) {
+                r = 0; g = 255; b = 0;
+            }
+            uint8_t* p = &rgba[(static_cast<size_t>(y) * width + x) * 4];
+            p[0] = r;
+            p[1] = g;
+            p[2] = b;
+            p[3] = 255;
+        }
+    }
+    // 上から下の順で描いたので、PNG と同じく GL の行順へ直す
+    FlipRows(&rgba, width, height);
+    return rgba;
+}
+
+void LayerViewer::Shutdown() {
+    DestroySwapchain();
+}
+
+bool LayerViewer::CreateSwapchain(int width, int height, int64_t format) {
+    DestroySwapchain();
+
+    if (static_cast<uint32_t>(width) > maxWidth_ || static_cast<uint32_t>(height) > maxHeight_) {
+        LOGW("image %dx%d exceeds maxSwapchainImage %ux%u", width, height, maxWidth_, maxHeight_);
+    }
+
+    XrSwapchainCreateInfo createInfo{XR_TYPE_SWAPCHAIN_CREATE_INFO};
+    createInfo.usageFlags = XR_SWAPCHAIN_USAGE_SAMPLED_BIT | XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT |
+                            XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT;
+    createInfo.format = format;
+    createInfo.sampleCount = 1;
+    createInfo.width = static_cast<uint32_t>(width);
+    createInfo.height = static_cast<uint32_t>(height);
+    createInfo.faceCount = 1;
+    createInfo.arraySize = 1;
+    createInfo.mipCount = 1;
+    if (XR_FAILED(xrCreateSwapchain(session_, &createInfo, &swapchain_))) {
+        LOGE("xrCreateSwapchain %dx%d %s failed", width, height, FormatName(format));
+        swapchain_ = XR_NULL_HANDLE;
+        return false;
+    }
+
+    uint32_t count = 0;
+    if (XR_FAILED(xrEnumerateSwapchainImages(swapchain_, 0, &count, nullptr))) {
+        DestroySwapchain();
+        return false;
+    }
+    swapchainImages_.assign(count, XrSwapchainImageOpenGLESKHR{XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_ES_KHR});
+    if (XR_FAILED(xrEnumerateSwapchainImages(
+            swapchain_, count, &count,
+            reinterpret_cast<XrSwapchainImageBaseHeader*>(swapchainImages_.data())))) {
+        DestroySwapchain();
+        return false;
+    }
+
+    swapchainWidth_ = width;
+    swapchainHeight_ = height;
+    swapchainFormat_ = format;
+    uploadedImage_.assign(count, kNotUploaded);
+    LOGI("swapchain created: %dx%d %s images=%u", width, height, FormatName(format), count);
+    return true;
+}
+
+void LayerViewer::DestroySwapchain() {
+    if (swapchain_ != XR_NULL_HANDLE) {
+        xrDestroySwapchain(swapchain_);
+        swapchain_ = XR_NULL_HANDLE;
+    }
+    swapchainImages_.clear();
+    uploadedImage_.clear();
+    swapchainWidth_ = 0;
+    swapchainHeight_ = 0;
+    swapchainFormat_ = 0;
+}
+
+bool LayerViewer::PrepareFrame(size_t imageIndex, bool srgb) {
+    if (imageIndex >= images_.size()) {
+        return false;
+    }
+    if (!EnsureDecoded(imageIndex)) {
+        return false;
+    }
+    const Image& image = images_[imageIndex];
+    const int64_t format = srgb ? GL_SRGB8_ALPHA8 : GL_RGBA8;
+
+    // サイズかフォーマットが変わったときだけ作り直す
+    if (swapchain_ == XR_NULL_HANDLE || image.width != swapchainWidth_ || image.height != swapchainHeight_ ||
+        format != swapchainFormat_) {
+        if (image.width == failedWidth_ && image.height == failedHeight_ && format == failedFormat_) {
+            return false;
+        }
+        if (!CreateSwapchain(image.width, image.height, format)) {
+            failedWidth_ = image.width;
+            failedHeight_ = image.height;
+            failedFormat_ = format;
+            return false;
+        }
+        failedWidth_ = 0;
+        failedHeight_ = 0;
+        failedFormat_ = 0;
+    }
+
+    XrSwapchainImageAcquireInfo acquireInfo{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+    uint32_t index = 0;
+    if (XR_FAILED(xrAcquireSwapchainImage(swapchain_, &acquireInfo, &index))) {
+        LOGE("xrAcquireSwapchainImage failed");
+        return false;
+    }
+    XrSwapchainImageWaitInfo waitInfo{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+    waitInfo.timeout = XR_INFINITE_DURATION;
+    if (XR_FAILED(xrWaitSwapchainImage(swapchain_, &waitInfo))) {
+        // acquire 済みのイメージを release できない状態なので swapchain ごと捨て、次フレームで作り直す
+        LOGE("xrWaitSwapchainImage failed; recreating the swapchain");
+        DestroySwapchain();
+        return false;
+    }
+
+    // 静止画なので、各 swapchain イメージには画像が変わったときに 1 回だけ書き込めばよい。
+    // 書き込みは仕様上アプリがイメージを保持している acquire〜release の間に限られるため、
+    // 毎フレーム acquire したイメージが未書き込みならその場でアップロードする。
+    // swapchain のイメージ数ぶんのフレームが過ぎれば全イメージが揃い、以降はアップロードしない。
+    if (uploadedImage_[index] != imageIndex) {
+        // 以前の呼び出しで残ったエラーをアップロードの失敗と誤認しないよう、先に空にする
+        while (glGetError() != GL_NO_ERROR) {
+        }
+        glBindTexture(GL_TEXTURE_2D, swapchainImages_[index].image);
+        // 内部フォーマットが GL_SRGB8_ALPHA8 でも GL_RGBA8 でも、PNG の 8bit 値をそのまま書き込む。
+        // SRGB8_ALPHA8 ならコンポジタが sRGB→linear 変換して表示し、RGBA8 なら linear 値として扱われる
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, image.width, image.height, GL_RGBA, GL_UNSIGNED_BYTE,
+                        decoded_.data());
+        glBindTexture(GL_TEXTURE_2D, 0);
+        // release 後にコンポジタが読む前に書き込みを完了させる
+        glFinish();
+        const GLenum error = glGetError();
+        if (error != GL_NO_ERROR) {
+            LOGE("glTexSubImage2D failed: 0x%x", error);
+        } else {
+            uploadedImage_[index] = imageIndex;
+        }
+    }
+
+    XrSwapchainImageReleaseInfo releaseInfo{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+    if (XR_FAILED(xrReleaseSwapchainImage(swapchain_, &releaseInfo))) {
+        LOGE("xrReleaseSwapchainImage failed");
+        return false;
+    }
+    currentImage_ = imageIndex;
+    return uploadedImage_[index] == imageIndex;
+}
+
+const XrCompositionLayerBaseHeader* LayerViewer::BuildLayer(XrSpace space, const XrPosef& center,
+                                                            const LayerOptions& options) {
+    const Image& image = images_[currentImage_];
+
+    XrSwapchainSubImage subImage{};
+    subImage.swapchain = swapchain_;
+    subImage.imageRect.offset = {0, 0};
+    subImage.imageRect.extent = {image.width, image.height};
+    subImage.imageArrayIndex = 0;
+
+    const void* next = nullptr;
+    if (options.useLayerSettings) {
+        XrCompositionLayerSettingsFlagsFB flags = 0;
+        if (options.qualityFlags & 0x1) {
+            flags |= XR_COMPOSITION_LAYER_SETTINGS_NORMAL_SHARPENING_BIT_FB;
+        }
+        if (options.qualityFlags & 0x2) {
+            flags |= XR_COMPOSITION_LAYER_SETTINGS_NORMAL_SUPER_SAMPLING_BIT_FB;
+        }
+        settings_ = {XR_TYPE_COMPOSITION_LAYER_SETTINGS_FB};
+        settings_.layerFlags = flags;
+        next = &settings_;
+    }
+
+    // XR_COMPOSITION_LAYER_CORRECT_CHROMATIC_ABERRATION_BIT は openxr.h で非推奨
+    // （「should not be used」）とされているため付けない。
+    // アルファブレンドは不要（不透明な画像 1 枚）なので layerFlags は 0。
+    const float aspectRatio = static_cast<float>(image.width) / static_cast<float>(image.height);
+
+    if (options.useCylinder) {
+        // シリンダーは pose が円筒の中心で、その -Z 方向に radius 離れた位置へ画像の中心が来る
+        cylinder_ = {XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR};
+        cylinder_.next = next;
+        cylinder_.layerFlags = 0;
+        cylinder_.space = space;
+        cylinder_.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+        cylinder_.subImage = subImage;
+        cylinder_.pose = center;
+        cylinder_.radius = options.radius;
+        cylinder_.centralAngle = options.centralAngleRad;
+        // 高さ = radius * centralAngle / aspectRatio
+        cylinder_.aspectRatio = aspectRatio;
+        return reinterpret_cast<const XrCompositionLayerBaseHeader*>(&cylinder_);
+    }
+
+    // quad は pose が板の中心なので、center の yaw 方向に radius だけ前へ出す。
+    // center.orientation は yaw のみ (0, sin(θ/2), 0, cos(θ/2)) なので、-Z を回すと (-sinθ, 0, -cosθ)
+    const XrQuaternionf& q = center.orientation;
+    const float sinYaw = 2.0f * q.y * q.w;
+    const float cosYaw = 1.0f - 2.0f * q.y * q.y;
+    // シリンダーと同じ水平視野角を占める幅にする（中心付近の ppd は quad の方がわずかに高くなる）
+    // 180° に近づくと幅が発散するので 170° で頭打ちにする
+    const float quadAngle = std::min(options.centralAngleRad, 170.0f * kPi / 180.0f);
+    const float width = 2.0f * options.radius * std::tan(quadAngle * 0.5f);
+
+    quad_ = {XR_TYPE_COMPOSITION_LAYER_QUAD};
+    quad_.next = next;
+    quad_.layerFlags = 0;
+    quad_.space = space;
+    quad_.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+    quad_.subImage = subImage;
+    quad_.pose.orientation = center.orientation;
+    quad_.pose.position = {center.position.x - options.radius * sinYaw, center.position.y,
+                           center.position.z - options.radius * cosYaw};
+    quad_.size = {width, width / aspectRatio};
+    return reinterpret_cast<const XrCompositionLayerBaseHeader*>(&quad_);
+}
