@@ -97,7 +97,8 @@ u16 frame_seq        受信した tile_batch のヘッダの frame_seq
 u16 reserved = 0
 ```
 
-payload_len は常に 4。codec=0、screen_id=0。
+payload_len は常に 4。codec=0、screen_id=0。ヘッダの frame_seq は 0 を送り、サーバーは見ない
+（照合には payload の frame_seq を使う）。reserved は前方互換のため受信側では検査しない。
 
 サーバーは送った tile_batch を送信順に記録し、batch_ack を受けるたびに先頭から 1 つ取り除く
 （TCP なので順序は保たれる。frame_seq が先頭と一致しなければ仕様違反として切断する）。
@@ -123,7 +124,7 @@ tile_hashes、config、ping はこの制限を受けない。
 ### クライアント側の決めごと
 
 - 不一致タイルが全体の半数を超えたときは、個別列挙をやめて `count=0`（全画面再送）を送ってよい。
-- `frame_seq` は使わない。TCP なので順序は保証される。
+- `frame_seq` を順序の判断には使わない（TCP なので順序は保証される）。batch_ack では受信した tile_batch の値をそのまま返す。
 - `screen_id` が 0 以外のパケットは不正として切断する。
 
 ## 信頼境界
