@@ -327,6 +327,8 @@ void LayerViewer::SetNetMode(bool netMode) {
     // 切替前のイメージには前のモードの内容が残っているため、作り直して全イメージを書き直させる
     DestroySwapchain();
     netMode_ = netMode;
+    // 取り込んだまま提出していないタイルの時刻を、静止画モードをまたいで持ち越さない
+    netLatency_.Reset();
     LOGI("viewer mode: %s", netMode ? "network" : "still image");
 }
 
@@ -432,6 +434,9 @@ size_t LayerViewer::MergeNetTiles(const std::vector<NetTile>& tiles) {
         }
         tileGeneration_[static_cast<size_t>(tile.y) * netConfig_.tilesX + tile.x] = netGeneration_;
         ++merged;
+
+        // 遅延の統計用。提出したフレームの xrEndFrame の後に ReportNetLatency でまとめて報告する
+        netLatency_.Add(tile.receivedMicros);
     }
     return merged;
 }
@@ -447,13 +452,69 @@ void LayerViewer::UploadNetRegion(int x, int y, int width, int height) {
     glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
 }
 
+bool LayerViewer::AcquireNetImage(uint32_t* index) {
+    XrSwapchainImageAcquireInfo acquireInfo{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+    if (XR_FAILED(xrAcquireSwapchainImage(swapchain_, &acquireInfo, index))) {
+        // acquire はタイルの取り出しより前に行うので、失敗したまま return し続けると config の変更も
+        // 取り込めず回復しない。wait の失敗と同じく swapchain ごと捨て、次フレームで作り直す
+        LOGE("xrAcquireSwapchainImage failed; recreating the swapchain");
+        DestroySwapchain();
+        return false;
+    }
+    XrSwapchainImageWaitInfo waitInfo{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+    waitInfo.timeout = XR_INFINITE_DURATION;
+    if (XR_FAILED(xrWaitSwapchainImage(swapchain_, &waitInfo))) {
+        LOGE("xrWaitSwapchainImage failed; recreating the swapchain");
+        DestroySwapchain();
+        return false;
+    }
+    return true;
+}
+
+bool LayerViewer::ReleaseNetImage() {
+    XrSwapchainImageReleaseInfo releaseInfo{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+    if (XR_FAILED(xrReleaseSwapchainImage(swapchain_, &releaseInfo))) {
+        LOGE("xrReleaseSwapchainImage failed");
+        return false;
+    }
+    return true;
+}
+
 bool LayerViewer::PrepareNetFrame(NetClient* net, bool srgb) {
+    const int64_t format = srgb ? GL_SRGB8_ALPHA8 : GL_RGBA8;
+
+    // 保留タイルの取り出しは、このフレームで待たされうる処理をすべて済ませた後に行う。
+    //
+    // xrWaitFrame が返った時点でこのフレームの predictedDisplayTime は決まっていて、そこから
+    // xrEndFrame までの間に取り出したタイルはどれも同じ表示時刻に乗る。取り出しが遅いほど、
+    // それまでに届いたタイルを次のフレームへ回さずに済む（1 フレーム = 90Hz で 11ms 早く出せる）。
+    // 候補を早い順に並べると xrWaitFrame の直後 < xrBeginFrame の後 < xrAcquireSwapchainImage /
+    // xrWaitSwapchainImage の後で、最後の wait はコンポジタがイメージを返すまで待つことがある。
+    // 取り出した後に残るのは CPU 側コピーへの取り込みと変化した行ぶんの glTexSubImage2D だけで、
+    // 部分更新なら 1ms に満たないので、ここまで遅らせてもフレームの締切は逃さない。
+    // よって、今の構成の swapchain があれば先に acquire / wait を済ませてから取り出す。
+    // config が変わっていたらそのイメージは書かずに返して作り直す（config の変更はまれなので、
+    // そのフレームだけ acquire が 2 回になっても構わない）
+    uint32_t index = 0;
+    bool acquired = false;
+    if (netMode_ && swapchain_ != XR_NULL_HANDLE && netConfig_.width == swapchainWidth_ &&
+        netConfig_.height == swapchainHeight_ && format == swapchainFormat_) {
+        if (!AcquireNetImage(&index)) {
+            return false;
+        }
+        acquired = true;
+    }
+
     // netUpdate_ は使い回す。前フレームのタイルのバッファが NetClient 側で再利用される
     if (!net->TakeUpdate(&netUpdate_)) {
         // config 未受信（未接続を含む）。出せるものが無いのでレイヤーを提出しない。
         // 一度 config を受け取った後は切断中でも true が返り、最後の画面を出し続ける
+        if (acquired) {
+            ReleaseNetImage();
+        }
         return false;
     }
+    // acquire 済みなら既にネットワークモードなので、ここで swapchain が捨てられることはない
     SetNetMode(true);
 
     if (netUpdate_.configSeq != netConfigSeq_) {
@@ -463,7 +524,15 @@ bool LayerViewer::PrepareNetFrame(NetClient* net, bool srgb) {
             config.tilesY <= 0) {
             LOGE("ignoring an invalid net config: %dx%d tile=%d tiles=%dx%d", config.width, config.height,
                  config.tileSize, config.tilesX, config.tilesY);
+            if (acquired) {
+                ReleaseNetImage();
+            }
             return false;
+        }
+        if (acquired) {
+            // 前の構成のイメージには書かずに返す。swapchain は下で作り直す
+            ReleaseNetImage();
+            acquired = false;
         }
         // 画面サイズが変わったので、CPU 側のコピーと世代をすべて捨てて作り直す
         netConfigSeq_ = netUpdate_.configSeq;
@@ -472,6 +541,8 @@ bool LayerViewer::PrepareNetFrame(NetClient* net, bool srgb) {
         tileGeneration_.assign(netConfig_.TileCount(), 0);
         // 世代 1 は「まだタイルが 1 枚も届いていない（全面黒）」の状態
         netGeneration_ = 1;
+        // 前の構成で取り込んだまま提出していないタイルは、もう表示されない
+        netLatency_.Reset();
         DestroySwapchain();
     }
 
@@ -485,36 +556,26 @@ bool LayerViewer::PrepareNetFrame(NetClient* net, bool srgb) {
         }
     }
 
-    const int64_t format = srgb ? GL_SRGB8_ALPHA8 : GL_RGBA8;
-    if (swapchain_ == XR_NULL_HANDLE || netConfig_.width != swapchainWidth_ ||
-        netConfig_.height != swapchainHeight_ || format != swapchainFormat_) {
-        if (netConfig_.width == failedWidth_ && netConfig_.height == failedHeight_ &&
-            format == failedFormat_) {
+    if (!acquired) {
+        if (swapchain_ == XR_NULL_HANDLE || netConfig_.width != swapchainWidth_ ||
+            netConfig_.height != swapchainHeight_ || format != swapchainFormat_) {
+            if (netConfig_.width == failedWidth_ && netConfig_.height == failedHeight_ &&
+                format == failedFormat_) {
+                return false;
+            }
+            if (!CreateSwapchain(netConfig_.width, netConfig_.height, format)) {
+                failedWidth_ = netConfig_.width;
+                failedHeight_ = netConfig_.height;
+                failedFormat_ = format;
+                return false;
+            }
+            failedWidth_ = 0;
+            failedHeight_ = 0;
+            failedFormat_ = 0;
+        }
+        if (!AcquireNetImage(&index)) {
             return false;
         }
-        if (!CreateSwapchain(netConfig_.width, netConfig_.height, format)) {
-            failedWidth_ = netConfig_.width;
-            failedHeight_ = netConfig_.height;
-            failedFormat_ = format;
-            return false;
-        }
-        failedWidth_ = 0;
-        failedHeight_ = 0;
-        failedFormat_ = 0;
-    }
-
-    XrSwapchainImageAcquireInfo acquireInfo{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
-    uint32_t index = 0;
-    if (XR_FAILED(xrAcquireSwapchainImage(swapchain_, &acquireInfo, &index))) {
-        LOGE("xrAcquireSwapchainImage failed");
-        return false;
-    }
-    XrSwapchainImageWaitInfo waitInfo{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
-    waitInfo.timeout = XR_INFINITE_DURATION;
-    if (XR_FAILED(xrWaitSwapchainImage(swapchain_, &waitInfo))) {
-        LOGE("xrWaitSwapchainImage failed; recreating the swapchain");
-        DestroySwapchain();
-        return false;
     }
 
     const uint64_t applied = imageGeneration_[index];
@@ -572,14 +633,21 @@ bool LayerViewer::PrepareNetFrame(NetClient* net, bool srgb) {
         net->ReportApply(uploadedTiles, NowMicros() - start);
     }
 
-    XrSwapchainImageReleaseInfo releaseInfo{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
-    if (XR_FAILED(xrReleaseSwapchainImage(swapchain_, &releaseInfo))) {
-        LOGE("xrReleaseSwapchainImage failed");
+    if (!ReleaseNetImage()) {
         return false;
     }
     layerWidth_ = netConfig_.width;
     layerHeight_ = netConfig_.height;
     return imageGeneration_[index] != 0;
+}
+
+void LayerViewer::ReportNetLatency(NetClient* net, bool submitted, int64_t endMicros, bool hasDisplay,
+                                   int64_t displayMicros) {
+    // 提出しなかったフレームでは、取り込んだタイルはまだ表示されていない。次に提出したフレームで数える
+    if (!submitted || netLatency_.tiles() == 0) {
+        return;
+    }
+    net->ReportLatency(netLatency_.Take(endMicros, hasDisplay, displayMicros));
 }
 
 const XrCompositionLayerBaseHeader* LayerViewer::BuildLayer(XrSpace space, const XrPosef& center,

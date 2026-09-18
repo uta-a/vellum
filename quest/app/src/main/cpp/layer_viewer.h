@@ -41,8 +41,16 @@ public:
     bool PrepareFrame(size_t imageIndex, bool srgb);
 
     // ネットワークモード。net から config と保留タイルを取り出し、swapchain を config のサイズで
-    // 用意したうえで、acquire したイメージに未適用のタイルだけを適用する。提出可能なら true
+    // 用意したうえで、acquire したイメージに未適用のタイルだけを適用する。提出可能なら true。
+    // 取り出しは swapchain イメージの acquire / wait の後（到着したタイルをこのフレームに乗せるため）
     bool PrepareNetFrame(NetClient* net, bool srgb);
+
+    // ネットワークモードで xrEndFrame の直後に呼ぶ。submitted はこのフレームでレイヤーを提出したか。
+    // 提出していれば、前回の報告以降に取り込んだタイルについて、受信から endMicros（xrEndFrame の後）と
+    // displayMicros（predictedDisplayTime）までの遅延を net の統計へ渡す。
+    // 時刻はどちらも CLOCK_MONOTONIC のマイクロ秒。displayMicros が無ければ hasDisplay を false にする
+    void ReportNetLatency(NetClient* net, bool submitted, int64_t endMicros, bool hasDisplay,
+                          int64_t displayMicros);
 
     // PrepareFrame が true を返したフレームで呼ぶ。戻り値は次の PrepareFrame/BuildLayer まで有効
     const XrCompositionLayerBaseHeader* BuildLayer(XrSpace space, const XrPosef& center,
@@ -67,6 +75,9 @@ private:
     size_t MergeNetTiles(const std::vector<NetTile>& tiles);
     // netPixels_ の一部を、acquire 済みのテクスチャへ glTexSubImage2D で貼る
     void UploadNetRegion(int x, int y, int width, int height);
+    // 今の swapchain のイメージを acquire して wait する。失敗したら swapchain を捨てて false
+    bool AcquireNetImage(uint32_t* index);
+    bool ReleaseNetImage();
 
     std::vector<Image> images_;
     // 表示中の画像のピクセル（RGBA8、行は下から上の順 = GL のテクスチャ行順）。切替時に前の画像は解放する
@@ -104,6 +115,8 @@ private:
     uint64_t netGeneration_ = 0;
     std::vector<uint64_t> tileGeneration_;
     std::vector<uint64_t> imageGeneration_;
+    // 取り込んだがまだ提出を報告していないタイルの受信時刻（遅延の統計用）
+    LatencyAccumulator netLatency_;
 
     // 作成に失敗した組み合わせ。毎フレーム作成を再試行してログが溢れないようにする
     int failedWidth_ = 0;

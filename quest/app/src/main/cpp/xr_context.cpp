@@ -4,10 +4,13 @@
 #include <GLES3/gl3.h>
 #include <android_native_app_glue.h>
 
+#include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <vector>
 
+#include "display_timing.h"
 #include "log.h"
 
 namespace {
@@ -28,6 +31,15 @@ const char* SessionStateName(XrSessionState state) {
 
 const XrPosef kIdentityPose = {{0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f}};
 
+// Khronos ローダーの .so は拡張関数をエクスポートしないため、xrGetInstanceProcAddr で取得する
+template <typename Fn>
+bool GetInstanceProc(XrInstance instance, const char* name, Fn* fn) {
+    *fn = nullptr;
+    return XrCheck(instance, xrGetInstanceProcAddr(instance, name, reinterpret_cast<PFN_xrVoidFunction*>(fn)),
+                   name) &&
+           *fn != nullptr;
+}
+
 }  // namespace
 
 bool XrCheck(XrInstance instance, XrResult result, const char* what) {
@@ -43,7 +55,11 @@ bool XrCheck(XrInstance instance, XrResult result, const char* what) {
 }
 
 bool XrContext::Init(android_app* app) {
-    return InitLoader(app) && CreateInstance(app) && InitSystem() && InitEgl() && CreateSession();
+    if (!(InitLoader(app) && CreateInstance(app) && InitSystem() && InitEgl() && CreateSession())) {
+        return false;
+    }
+    InitOptionalExtensions();
+    return true;
 }
 
 bool XrContext::InitLoader(android_app* app) {
@@ -94,6 +110,9 @@ bool XrContext::CreateInstance(android_app* app) {
     const bool hasOpenGles = supported(XR_KHR_OPENGL_ES_ENABLE_EXTENSION_NAME);
     hasCylinder = supported(XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME);
     hasLayerSettings = supported(XR_FB_COMPOSITION_LAYER_SETTINGS_EXTENSION_NAME);
+    // 遅延の削減と計測に使う。どちらも無くても表示はできる
+    hasRefreshRate = supported(XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME);
+    hasConvertTimespec = supported(XR_KHR_CONVERT_TIMESPEC_TIME_EXTENSION_NAME);
 
     if (!hasAndroidCreateInstance || !hasOpenGles) {
         LOGE("required extensions are missing");
@@ -101,6 +120,13 @@ bool XrContext::CreateInstance(android_app* app) {
     }
     if (!hasCylinder) {
         LOGW("cylinder layer is unavailable; falling back to quad layer");
+    }
+    if (!hasRefreshRate) {
+        LOGW("display refresh rate cannot be changed; staying at the runtime default");
+    }
+    if (!hasConvertTimespec) {
+        // predictedDisplayTime（XrTime）と受信時刻（CLOCK_MONOTONIC）を同じ時計に揃えられない
+        LOGW("XrTime cannot be converted to CLOCK_MONOTONIC; latency_display is omitted from the net stats");
     }
 
     std::vector<const char*> enabled = {
@@ -112,6 +138,12 @@ bool XrContext::CreateInstance(android_app* app) {
     }
     if (hasLayerSettings) {
         enabled.push_back(XR_FB_COMPOSITION_LAYER_SETTINGS_EXTENSION_NAME);
+    }
+    if (hasRefreshRate) {
+        enabled.push_back(XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME);
+    }
+    if (hasConvertTimespec) {
+        enabled.push_back(XR_KHR_CONVERT_TIMESPEC_TIME_EXTENSION_NAME);
     }
 
     XrInstanceCreateInfoAndroidKHR androidInfo{XR_TYPE_INSTANCE_CREATE_INFO_ANDROID_KHR};
@@ -261,6 +293,97 @@ bool XrContext::CreateSession() {
                    "xrCreateReferenceSpace(VIEW)");
 }
 
+void XrContext::InitOptionalExtensions() {
+    if (hasConvertTimespec &&
+        !GetInstanceProc(instance, "xrConvertTimeToTimespecTimeKHR", &convertTimeToTimespec_)) {
+        hasConvertTimespec = false;
+        LOGW("xrConvertTimeToTimespecTimeKHR is unavailable; latency_display is omitted from the net stats");
+    }
+
+    if (!hasRefreshRate) {
+        return;
+    }
+    if (!GetInstanceProc(instance, "xrEnumerateDisplayRefreshRatesFB", &enumerateRefreshRates_) ||
+        !GetInstanceProc(instance, "xrGetDisplayRefreshRateFB", &getRefreshRate_) ||
+        !GetInstanceProc(instance, "xrRequestDisplayRefreshRateFB", &requestRefreshRate_)) {
+        hasRefreshRate = false;
+        LOGW("XR_FB_display_refresh_rate functions are unavailable; staying at the runtime default");
+        return;
+    }
+    uint32_t count = 0;
+    if (XrCheck(instance, enumerateRefreshRates_(session, 0, &count, nullptr),
+                "xrEnumerateDisplayRefreshRatesFB") &&
+        count > 0) {
+        refreshRates_.assign(count, 0.0f);
+        if (XrCheck(instance, enumerateRefreshRates_(session, count, &count, refreshRates_.data()),
+                    "xrEnumerateDisplayRefreshRatesFB")) {
+            refreshRates_.resize(count);
+        } else {
+            refreshRates_.clear();
+        }
+    }
+    XrCheck(instance, getRefreshRate_(session, &displayRefreshRate), "xrGetDisplayRefreshRateFB");
+
+    std::string list;
+    for (const float rate : refreshRates_) {
+        char text[16];
+        snprintf(text, sizeof(text), "%s%.1f", list.empty() ? "" : " ", rate);
+        list += text;
+    }
+    LOGI("display refresh rates: [%s]Hz (current %.1fHz)", list.empty() ? "none" : list.c_str(),
+         displayRefreshRate);
+}
+
+void XrContext::RequestRefreshRate(int requestedHz) {
+    if (requestedHz == requestedRefreshHz_) {
+        return;
+    }
+    requestedRefreshHz_ = requestedHz;
+    ApplyRefreshRate();
+}
+
+void XrContext::ApplyRefreshRate() {
+    if (!hasRefreshRate || refreshRates_.empty() || requestedRefreshHz_ < 0) {
+        return;
+    }
+    // 表示の周期がそのまま「届いたタイルが次のフレームに乗るまでの待ち」と「フレームの開始から
+    // 表示までの時間」になるので、既定では対応する最大（Quest 3S なら 90 か 120）を使う
+    bool matched = false;
+    const float target = SelectRefreshRate(refreshRates_, requestedRefreshHz_, &matched);
+    if (!matched) {
+        LOGW("debug.vellum.refresh=%d is not supported; requesting the maximum %.1fHz", requestedRefreshHz_,
+             target);
+    }
+
+    float current = 0.0f;
+    if (XR_SUCCEEDED(getRefreshRate_(session, &current))) {
+        displayRefreshRate = current;
+    }
+    if (std::fabs(current - target) < 0.01f) {
+        LOGI("display refresh rate: %.1fHz (debug.vellum.refresh=%d)", current, requestedRefreshHz_);
+        return;
+    }
+    // 切り替えは非同期。反映されると XR_TYPE_EVENT_DATA_DISPLAY_REFRESH_RATE_CHANGED_FB が届く
+    if (XrCheck(instance, requestRefreshRate_(session, target), "xrRequestDisplayRefreshRateFB")) {
+        LOGI("display refresh rate requested: %.1fHz (current %.1fHz, debug.vellum.refresh=%d)", target,
+             current, requestedRefreshHz_);
+    }
+}
+
+bool XrContext::ToMonotonicMicros(XrTime time, int64_t* micros) const {
+    if (convertTimeToTimespec_ == nullptr) {
+        return false;
+    }
+    // XR_KHR_convert_timespec_time の timespec は CLOCK_MONOTONIC。
+    // Android の libc++ の steady_clock も CLOCK_MONOTONIC なので、受信側の時刻とそのまま比べられる
+    timespec ts{};
+    if (XR_FAILED(convertTimeToTimespec_(instance, time, &ts))) {
+        return false;
+    }
+    *micros = static_cast<int64_t>(ts.tv_sec) * 1000000 + static_cast<int64_t>(ts.tv_nsec) / 1000;
+    return true;
+}
+
 void XrContext::Shutdown() {
     if (viewSpace_ != XR_NULL_HANDLE) {
         xrDestroySpace(viewSpace_);
@@ -315,6 +438,13 @@ void XrContext::PollEvents() {
                 HandleSessionStateChanged(changed.state);
                 break;
             }
+            case XR_TYPE_EVENT_DATA_DISPLAY_REFRESH_RATE_CHANGED_FB: {
+                const auto& changed = *reinterpret_cast<const XrEventDataDisplayRefreshRateChangedFB*>(&event);
+                LOGI("display refresh rate changed: %.1fHz -> %.1fHz", changed.fromDisplayRefreshRate,
+                     changed.toDisplayRefreshRate);
+                displayRefreshRate = changed.toDisplayRefreshRate;
+                break;
+            }
             case XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING: {
                 const auto& changed = *reinterpret_cast<const XrEventDataReferenceSpaceChangePending*>(&event);
                 if (changed.referenceSpaceType == XR_REFERENCE_SPACE_TYPE_LOCAL) {
@@ -339,6 +469,8 @@ void XrContext::HandleSessionStateChanged(XrSessionState state) {
             beginInfo.primaryViewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
             if (XrCheck(instance, xrBeginSession(session, &beginInfo), "xrBeginSession")) {
                 sessionRunning = true;
+                // スリープ復帰などでセッションを開始し直すと既定のレートへ戻ることがあるので、要求し直す
+                ApplyRefreshRate();
             }
             break;
         }

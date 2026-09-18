@@ -33,6 +33,13 @@ void OnAppCmd(android_app* /*app*/, int32_t cmd) {
     }
 }
 
+// steady_clock（Android の libc++ では CLOCK_MONOTONIC）。受信スレッドの時刻と同じ時計
+int64_t NowMicros() {
+    return std::chrono::duration_cast<std::chrono::microseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
 // 負の値も含めて [0, count) に折り返す
 size_t WrapIndex(long value, size_t count) {
     const long n = static_cast<long>(count);
@@ -45,12 +52,13 @@ void LogState(const char* reason, const Params& params, size_t imageIndex, const
     const bool cylinder = xr.hasCylinder && params.quad == 0;
     LOGI("state(%s): image=%zu/%zu \"%s\" %dx%d angle=%.1f radius=%.2f srgb=%d flags=0x%x"
          "[sharpen=%d supersample=%d settings_ext=%d] layer=%s recenter=%s "
-         "net=%s(%s:%d) tiles=%llu resend=%llu connect_attempts=%llu",
+         "refresh=%d(%.1fHz) net=%s(%s:%d) tiles=%llu resend=%llu connect_attempts=%llu",
          reason, imageIndex, viewer.ImageCount(), viewer.ImageName(imageIndex).c_str(),
          viewer.ImageWidth(imageIndex), viewer.ImageHeight(imageIndex), params.angleDeg, params.radius,
          params.srgb, params.flags, (params.flags & 0x1) ? 1 : 0, (params.flags & 0x2) ? 1 : 0,
          xr.hasLayerSettings ? 1 : 0, cylinder ? "cylinder" : "quad", params.recenter.c_str(),
-         net.StatusText(), params.host.empty() ? "-" : params.host.c_str(), params.port,
+         params.refresh, xr.displayRefreshRate, net.StatusText(),
+         params.host.empty() ? "-" : params.host.c_str(), params.port,
          static_cast<unsigned long long>(net.ReceivedTiles()),
          static_cast<unsigned long long>(net.ResendRequests()),
          static_cast<unsigned long long>(net.ReconnectAttempts()));
@@ -102,6 +110,7 @@ void android_main(android_app* app) {
     size_t imageIndex = initialized ? WrapIndex(params.image, viewer.ImageCount()) : 0;
     if (initialized) {
         net.SetEndpoint(params.host, params.port);
+        xr.RequestRefreshRate(params.refresh);
         LogState("start", params, imageIndex, viewer, xr, net);
     }
     auto nextParamsPoll = std::chrono::steady_clock::now() + kParamsPollInterval;
@@ -176,6 +185,7 @@ void android_main(android_app* app) {
                 }
                 params = latest;
                 net.SetEndpoint(params.host, params.port);
+                xr.RequestRefreshRate(params.refresh);
                 stateChanged = true;
             }
         }
@@ -238,7 +248,16 @@ void android_main(android_app* app) {
         endInfo.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
         endInfo.layerCount = (layer != nullptr) ? 1 : 0;
         endInfo.layers = (layer != nullptr) ? &layer : nullptr;
-        XrCheck(xr.instance, xrEndFrame(xr.session, &endInfo), "xrEndFrame");
+        const bool ended = XrCheck(xr.instance, xrEndFrame(xr.session, &endInfo), "xrEndFrame");
+
+        if (netMode) {
+            // 受信からこのフレームの xrEndFrame / 表示予定時刻までの遅延を統計に渡す
+            const int64_t endMicros = NowMicros();
+            int64_t displayMicros = 0;
+            const bool hasDisplay = xr.ToMonotonicMicros(frameState.predictedDisplayTime, &displayMicros);
+            viewer.ReportNetLatency(&net, ended && layer != nullptr, endMicros, hasDisplay, displayMicros);
+            net.ReportDisplayPeriod(frameState.predictedDisplayPeriod);
+        }
     }
 
     // 受信スレッドは viewer が参照するので、先に止めてから GL 資源を解放する

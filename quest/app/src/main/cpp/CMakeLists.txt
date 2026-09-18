@@ -19,6 +19,7 @@ add_library(vellum SHARED
     layer_viewer.cpp
     net_client.cpp
     net_protocol.cpp
+    display_timing.cpp
     params.cpp
     # LZ4 r1.10.0 の単一ファイル実装（lib/lz4.c, lib/lz4.h をそのまま取り込んだもの）
     third_party/lz4.c)

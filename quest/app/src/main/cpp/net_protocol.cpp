@@ -33,6 +33,10 @@ uint32_t GetU32(const uint8_t* p) {
            (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
 }
 
+uint64_t GetU64(const uint8_t* p) {
+    return static_cast<uint64_t>(GetU32(p)) | (static_cast<uint64_t>(GetU32(p + 4)) << 32);
+}
+
 void PutU16(uint8_t* p, uint16_t value) {
     p[0] = static_cast<uint8_t>(value & 0xff);
     p[1] = static_cast<uint8_t>(value >> 8);
@@ -43,6 +47,11 @@ void PutU32(uint8_t* p, uint32_t value) {
     p[1] = static_cast<uint8_t>((value >> 8) & 0xff);
     p[2] = static_cast<uint8_t>((value >> 16) & 0xff);
     p[3] = static_cast<uint8_t>((value >> 24) & 0xff);
+}
+
+void PutU64(uint8_t* p, uint64_t value) {
+    PutU32(p, static_cast<uint32_t>(value & 0xffffffffu));
+    PutU32(p + 4, static_cast<uint32_t>(value >> 32));
 }
 
 uint32_t Fnv1a(const uint8_t* data, size_t size) {
@@ -242,6 +251,31 @@ void BuildResendReq(const std::vector<uint32_t>& tiles, int tilesX, std::vector<
         PutU16(entry, static_cast<uint16_t>(tiles[i] % static_cast<uint32_t>(tilesX)));
         PutU16(entry + 2, static_cast<uint16_t>(tiles[i] / static_cast<uint32_t>(tilesX)));
     }
+}
+
+bool ParsePing(const uint8_t* payload, size_t size, uint8_t codec, uint64_t* serverTimeUs,
+               std::string* error) {
+    // 仕様上 ping は常に codec=0。それ以外を黙って受け入れるとサーバー側の不具合を見逃す
+    if (codec != kCodecRaw) {
+        return Fail(error, "ping codec %u is not raw", codec);
+    }
+    if (size != kPingPayloadSize) {
+        return Fail(error, "ping payload is %zu bytes (expected %zu)", size, kPingPayloadSize);
+    }
+    *serverTimeUs = GetU64(payload);
+    return true;
+}
+
+void BuildPong(uint64_t serverTimeUs, std::vector<uint8_t>* packet) {
+    packet->assign(kHeaderSize + kPingPayloadSize, 0);
+    uint8_t* p = packet->data();
+    PutU32(&p[0], kMagic);
+    p[4] = kTypePong;
+    p[5] = kCodecRaw;
+    PutU16(&p[6], 0);
+    PutU32(&p[8], static_cast<uint32_t>(kPingPayloadSize));
+    PutU32(&p[12], 0);
+    PutU64(&p[kHeaderSize], serverTimeUs);
 }
 
 }  // namespace qvdp

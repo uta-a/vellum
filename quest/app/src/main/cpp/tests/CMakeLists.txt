@@ -1,4 +1,5 @@
-# Quest 側のパケット解析（net_protocol）をホストで動かして検証するための独立プロジェクト。
+# Quest 側のパケット解析（net_protocol）と表示タイミングの計算（display_timing）を
+# ホストで動かして検証するための独立プロジェクト。
 # APK 側の ../CMakeLists.txt からは参照しないので、Gradle のビルドには影響しない。
 #
 #   cmake -S quest/app/src/main/cpp/tests -B <build dir>
@@ -25,11 +26,15 @@ add_library(vellum_net_protocol STATIC ${VELLUM_CPP_DIR}/net_protocol.cpp)
 target_include_directories(vellum_net_protocol PUBLIC ${VELLUM_CPP_DIR})
 target_link_libraries(vellum_net_protocol PUBLIC lz4)
 
+# display_timing（リフレッシュレートの選択と遅延の集計）も GL / OpenXR に依存しない
+add_library(vellum_display_timing STATIC ${VELLUM_CPP_DIR}/display_timing.cpp)
+target_include_directories(vellum_display_timing PUBLIC ${VELLUM_CPP_DIR})
+
 enable_testing()
 
 # テストフレームワークは使わない。assert が落ちなければ成功（Release でも assert を有効にする）
-foreach(name test_net_protocol)
+foreach(name test_net_protocol test_display_timing)
     add_executable(${name} ${name}.cpp)
-    target_link_libraries(${name} PRIVATE vellum_net_protocol)
+    target_link_libraries(${name} PRIVATE vellum_net_protocol vellum_display_timing)
     add_test(NAME ${name} COMMAND ${name})
 endforeach()

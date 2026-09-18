@@ -26,6 +26,8 @@ constexpr uint8_t kTypeHevcFrame = 1;
 constexpr uint8_t kTypeResendReq = 2;
 constexpr uint8_t kTypeConfig = 3;
 constexpr uint8_t kTypeTileHashes = 4;
+constexpr uint8_t kTypePing = 5;
+constexpr uint8_t kTypePong = 6;
 
 constexpr uint8_t kCodecRaw = 0;
 constexpr uint8_t kCodecLz4 = 1;
@@ -42,6 +44,8 @@ constexpr int kMaxTileSize = 256;
 constexpr size_t kConfigPayloadSize = 12;
 // 1 タイルのエントリは最低でも u16+u16+u32+1 バイト
 constexpr size_t kMinTileEntrySize = 9;
+// ping / pong の payload は u64 server_time_us だけ
+constexpr size_t kPingPayloadSize = 8;
 
 struct PacketHeader {
     uint8_t type = 0;
@@ -73,8 +77,10 @@ struct ScreenConfig {
 
 uint16_t GetU16(const uint8_t* p);
 uint32_t GetU32(const uint8_t* p);
+uint64_t GetU64(const uint8_t* p);
 void PutU16(uint8_t* p, uint16_t value);
 void PutU32(uint8_t* p, uint32_t value);
+void PutU64(uint8_t* p, uint64_t value);
 
 // 仕様どおり FNV-1a 32bit。サーバー側と同じ実装であること
 uint32_t Fnv1a(const uint8_t* data, size_t size);
@@ -122,5 +128,13 @@ bool ParseTileHashes(const uint8_t* payload, size_t size, size_t tileCount, std:
 
 // tiles はタイル番号（行優先）。空なら count=0（全画面再送）として組み立てる
 void BuildResendReq(const std::vector<uint32_t>& tiles, int tilesX, std::vector<uint8_t>* packet);
+
+// payload は 8 バイトちょうどで、codec は raw。serverTime はサーバーの時計なので、
+// クライアントは解釈せずに返すだけ
+bool ParsePing(const uint8_t* payload, size_t size, uint8_t codec, uint64_t* serverTimeUs,
+               std::string* error);
+
+// ping の payload（server_time_us）をそのまま返す pong を組み立てる
+void BuildPong(uint64_t serverTimeUs, std::vector<uint8_t>* packet);
 
 }  // namespace qvdp

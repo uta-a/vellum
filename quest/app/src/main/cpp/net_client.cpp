@@ -6,6 +6,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -21,6 +22,8 @@ namespace {
 
 constexpr int kReconnectDelayMs = 1000;  // 指数バックオフはしない
 constexpr int kConnectTimeoutMs = 3000;
+// poll の締切。データが届けば poll はその場で返るので、これはタイルの反映を遅らせない。
+// 停止・再送要求は wake パイプで起こすので、締切で拾うのは無通信の検出と統計ログだけ
 constexpr int kPollIntervalMs = 200;
 // 接続先が未設定の間は poll するだけ無駄なので長めに待つ（SetEndpoint が wake で起こす）
 constexpr int kIdlePollIntervalMs = 5000;
@@ -51,6 +54,8 @@ const char* TypeName(uint8_t type) {
         case qvdp::kTypeResendReq: return "resend_req";
         case qvdp::kTypeConfig: return "config";
         case qvdp::kTypeTileHashes: return "tile_hashes";
+        case qvdp::kTypePing: return "ping";
+        case qvdp::kTypePong: return "pong";
         default: return "unknown";
     }
 }
@@ -149,6 +154,18 @@ void NetClient::RequestFullResend() {
 void NetClient::ReportApply(size_t tiles, int64_t micros) {
     appliedTiles_.fetch_add(tiles, std::memory_order_relaxed);
     applyMicros_.fetch_add(static_cast<uint64_t>(micros < 0 ? 0 : micros), std::memory_order_relaxed);
+}
+
+void NetClient::ReportLatency(const NetLatency& latency) {
+    if (latency.tiles == 0) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(latencyMutex_);
+    latency_.Merge(latency);
+}
+
+void NetClient::ReportDisplayPeriod(int64_t periodNs) {
+    displayPeriodNs_.store(periodNs, std::memory_order_relaxed);
 }
 
 const char* NetClient::StatusText() const {
@@ -282,9 +299,15 @@ bool NetClient::Connect(const Endpoint& endpoint) {
             }
         }
         if (ok) {
-            // タイルは小さいので、Nagle で 40ms 単位にまとめられると入力遅延がそのまま増える
+            // クライアントが送るのは pong と resend_req だけで、どれも小さい。
+            // Nagle で未 ACK のデータがある間まとめて待たされると、pong の RTT と再送要求がそのぶん遅れる
             int one = 1;
-            setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+            if (setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)) != 0) {
+                LOGW("TCP_NODELAY failed: %s; pong may be delayed by Nagle", strerror(errno));
+            }
+            // SO_RCVBUF は変えない（カーネルの自動調整に任せる）。小さく固定すると帯域が頭打ちになり、
+            // キーフレームの転送が延びる。受信スレッドが追いついていればバッファは空のままなので、
+            // 大きさ自体は遅延にならない。溜まっているかどうかは統計ログの rxq_max で見る
             socket_ = fd;
             freeaddrinfo(results);
             LOGI("connected to %s:%d", endpoint.host.c_str(), endpoint.port);
@@ -456,6 +479,12 @@ void NetClient::RunSession() {
         if (header.payloadLen > 0 && !ReadExact(payload_.data(), header.payloadLen)) {
             return;
         }
+        // 遅延の起点。パケットを読み終えた時刻をタイルに付けて、表示までの時間を測る
+        packetReceivedMicros_ = NowMicros();
+        int queued = 0;
+        if (ioctl(socket_, FIONREAD, &queued) == 0 && queued > 0) {
+            statsRxQueueMax_ = std::max(statsRxQueueMax_, static_cast<uint64_t>(queued));
+        }
 
         bool ok = true;
         switch (header.type) {
@@ -467,6 +496,10 @@ void NetClient::RunSession() {
                 break;
             case qvdp::kTypeTileHashes:
                 ok = HandleTileHashes(payload_.data(), payload_.size());
+                break;
+            case qvdp::kTypePing:
+                statsPingBytes_ += qvdp::kHeaderSize + header.payloadLen;
+                ok = HandlePing(payload_.data(), payload_.size(), header.codec);
                 break;
             default:
                 // hevc_frame（フェーズ4）や将来の型は読み飛ばす。payload は上限内なので安全
@@ -576,6 +609,21 @@ bool NetClient::HandleTileHashes(const uint8_t* payload, size_t size) {
     return SendResendRequest(mismatched);
 }
 
+bool NetClient::HandlePing(const uint8_t* payload, size_t size, uint8_t codec) {
+    uint64_t serverTimeUs = 0;
+    if (!qvdp::ParsePing(payload, size, codec, &serverTimeUs, &error_)) {
+        LOGE("%s; dropping the connection", error_.c_str());
+        return false;
+    }
+    // レンダースレッドを待たずにここで返す。RTT に描画のフレーム待ちを混ぜない
+    qvdp::BuildPong(serverTimeUs, &sendScratch_);
+    if (!SendExact(sendScratch_.data(), sendScratch_.size())) {
+        return false;
+    }
+    ++statsPongs_;
+    return true;
+}
+
 void NetClient::PushTile(int tileX, int tileY, int width, int height, const uint8_t* bgra) {
     std::lock_guard<std::mutex> lock(queueMutex_);
     const size_t index = static_cast<size_t>(tileY) * config_.tilesX + tileX;
@@ -601,6 +649,8 @@ void NetClient::PushTile(int tileX, int tileY, int width, int height, const uint
     tile.y = tileY;
     tile.width = width;
     tile.height = height;
+    // 同じタイルを置き換えたときは新しい方の時刻にする（表示されるのは新しい内容なので）
+    tile.receivedMicros = packetReceivedMicros_;
     tile.rgba.resize(static_cast<size_t>(width) * height * 4);
 
     // BGRA・上から下の行順で届くので、RGBA・GL のテクスチャ行順（下から上）へ 1 回の走査で直す。
@@ -627,9 +677,14 @@ void NetClient::LogStats(bool reset) {
         nextStatsLogMs_ = now + kStatsIntervalMs;
         statsTiles_ = 0;
         statsBytes_ = 0;
+        statsPingBytes_ = 0;
         statsTileMicros_ = 0;
+        statsPongs_ = 0;
+        statsRxQueueMax_ = 0;
         appliedTiles_.exchange(0, std::memory_order_relaxed);
         applyMicros_.exchange(0, std::memory_order_relaxed);
+        std::lock_guard<std::mutex> lock(latencyMutex_);
+        latency_ = NetLatency();
         return;
     }
     if (now < nextStatsLogMs_) {
@@ -639,18 +694,52 @@ void NetClient::LogStats(bool reset) {
 
     const uint64_t applied = appliedTiles_.exchange(0, std::memory_order_relaxed);
     const uint64_t applyMicros = applyMicros_.exchange(0, std::memory_order_relaxed);
-    // 何も動いていない間はログを埋めない
-    if (statsTiles_ == 0 && statsBytes_ == 0 && applied == 0) {
+    NetLatency latency;
+    {
+        std::lock_guard<std::mutex> lock(latencyMutex_);
+        latency = latency_;
+        latency_ = NetLatency();
+    }
+    // 何も動いていない間はログを埋めない（1 秒ごとの ping だけでは出さない）
+    if (statsTiles_ == 0 && statsBytes_ == statsPingBytes_ && applied == 0 && latency.tiles == 0) {
+        statsBytes_ = 0;
+        statsPingBytes_ = 0;
+        statsPongs_ = 0;
+        statsRxQueueMax_ = 0;
         return;
     }
-    // tile_cpu は展開・ハッシュ・RGBA 変換（受信スレッド）、apply は GL へのアップロード（レンダースレッド）
-    LOGI("net: tiles=%llu/s bytes=%llu/s (%.2fMbps) tile_cpu=%.2fms apply=%.2fms/%llu tiles "
-         "reconnect_attempts=%llu",
+
+    // latency_end は受信から xrEndFrame まで、latency_display は受信から predictedDisplayTime まで
+    // （どちらもタイルごとの平均/最大）。display は時計を揃えられないときは出さない
+    char latencyText[128];
+    if (latency.tiles == 0) {
+        snprintf(latencyText, sizeof(latencyText), "latency=-");
+    } else {
+        const int length = snprintf(latencyText, sizeof(latencyText), "latency_end=%.1f/%.1fms",
+                                    latency.EndAverageMs(), static_cast<double>(latency.endMaxMicros) / 1000.0);
+        if (latency.displayTiles > 0 && length > 0 && static_cast<size_t>(length) < sizeof(latencyText)) {
+            snprintf(latencyText + length, sizeof(latencyText) - static_cast<size_t>(length),
+                     " latency_display=%.1f/%.1fms", latency.DisplayAverageMs(),
+                     static_cast<double>(latency.displayMaxMicros) / 1000.0);
+        }
+    }
+    const int64_t periodNs = displayPeriodNs_.load(std::memory_order_relaxed);
+    const double refreshHz = periodNs > 0 ? 1e9 / static_cast<double>(periodNs) : 0.0;
+
+    // tile_cpu は展開・ハッシュ・RGBA 変換（受信スレッド）、apply は GL へのアップロード（レンダースレッド）。
+    // rxq_max はパケットを読み終えた時点でカーネルに残っていた未読バイト数の最大（追いつけていれば 0 付近）
+    LOGI("net: tiles=%llu/s bytes=%llu/s (%.2fMbps) tile_cpu=%.2fms apply=%.2fms/%llu tiles %s "
+         "refresh=%.1fHz rxq_max=%lluKB pongs=%llu reconnect_attempts=%llu",
          static_cast<unsigned long long>(statsTiles_), static_cast<unsigned long long>(statsBytes_),
          static_cast<double>(statsBytes_) * 8.0 / 1e6, static_cast<double>(statsTileMicros_) / 1000.0,
-         static_cast<double>(applyMicros) / 1000.0, static_cast<unsigned long long>(applied),
+         static_cast<double>(applyMicros) / 1000.0, static_cast<unsigned long long>(applied), latencyText,
+         refreshHz, static_cast<unsigned long long>(statsRxQueueMax_ / 1024),
+         static_cast<unsigned long long>(statsPongs_),
          static_cast<unsigned long long>(reconnectAttempts_.load(std::memory_order_relaxed)));
     statsTiles_ = 0;
     statsBytes_ = 0;
+    statsPingBytes_ = 0;
     statsTileMicros_ = 0;
+    statsPongs_ = 0;
+    statsRxQueueMax_ = 0;
 }

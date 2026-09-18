@@ -7,6 +7,7 @@
 #include <thread>
 #include <vector>
 
+#include "display_timing.h"
 #include "net_protocol.h"
 
 // QVDP v1（docs/protocol.md）の受信クライアント。
@@ -24,6 +25,8 @@ struct NetTile {
     int y = 0;
     int width = 0;  // ピクセル。端のタイルは切り詰められる
     int height = 0;
+    // このタイルを含むパケットを読み終えた時刻（steady_clock のマイクロ秒 = CLOCK_MONOTONIC）。遅延の統計用
+    int64_t receivedMicros = 0;
     std::vector<uint8_t> rgba;
 };
 
@@ -58,6 +61,10 @@ public:
 
     // レンダースレッドからタイル適用の実測を渡す（統計ログ用）
     void ReportApply(size_t tiles, int64_t micros);
+    // レンダースレッドから表示したタイルの遅延を渡す（統計ログ用）
+    void ReportLatency(const NetLatency& latency);
+    // レンダースレッドから毎フレームの predictedDisplayPeriod を渡す（統計ログのリフレッシュレート）
+    void ReportDisplayPeriod(int64_t periodNs);
 
     // 状態ログ用。いずれもレンダースレッドから呼べる
     const char* StatusText() const;
@@ -102,6 +109,8 @@ private:
     bool HandleConfig(const uint8_t* payload, size_t size);
     bool HandleTileBatch(const uint8_t* payload, size_t size, uint8_t codec);
     bool HandleTileHashes(const uint8_t* payload, size_t size);
+    // ping を受けたら描画を待たずにこのスレッドから pong を返す
+    bool HandlePing(const uint8_t* payload, size_t size, uint8_t codec);
     void PushTile(int tileX, int tileY, int width, int height, const uint8_t* bgra);
 
     // tiles はタイル番号（行優先）。空なら count=0（全画面再送）として送る
@@ -151,6 +160,8 @@ private:
     std::vector<uint32_t> hashScratch_;
     std::vector<uint8_t> sendScratch_;
     std::string error_;
+    // いま処理しているパケットを読み終えた時刻。PushTile がタイルに付ける
+    int64_t packetReceivedMicros_ = 0;
 
     // 保留タイルキュー。受信スレッドが積み、レンダースレッドが TakeUpdate で取り出す
     std::mutex queueMutex_;
@@ -167,8 +178,16 @@ private:
     std::atomic<uint64_t> reconnectAttempts_{0};
     std::atomic<uint64_t> appliedTiles_{0};
     std::atomic<uint64_t> applyMicros_{0};
+    std::atomic<int64_t> displayPeriodNs_{0};
+    std::mutex latencyMutex_;
+    NetLatency latency_;
     uint64_t statsTiles_ = 0;
     uint64_t statsBytes_ = 0;
+    uint64_t statsPingBytes_ = 0;  // ping のぶん。ping だけの秒は「何も動いていない」とみなす
     uint64_t statsTileMicros_ = 0;  // 展開＋ハッシュ＋RGBA 変換にかけた時間
+    uint64_t statsPongs_ = 0;
+    // パケットを読み終えた時点でソケットに残っていた未読バイト数の最大。
+    // 受信スレッドが追いつけずにカーネルのバッファへ溜まると、そのぶんがそのまま遅延になる
+    uint64_t statsRxQueueMax_ = 0;
     int64_t nextStatsLogMs_ = 0;
 };

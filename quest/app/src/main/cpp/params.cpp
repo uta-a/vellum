@@ -74,7 +74,8 @@ bool CreateBooleanAction(XrInstance instance, XrActionSet actionSet, const char*
 bool Params::operator==(const Params& other) const {
     return angleDeg == other.angleDeg && radius == other.radius && srgb == other.srgb &&
            flags == other.flags && image == other.image && quad == other.quad &&
-           recenter == other.recenter && host == other.host && port == other.port;
+           recenter == other.recenter && host == other.host && port == other.port &&
+           refresh == other.refresh;
 }
 
 Params ReadParams() {
@@ -88,6 +89,7 @@ Params ReadParams() {
     ReadProperty("debug.vellum.recenter", &params.recenter);
     ReadProperty("debug.vellum.host", &params.host);
     ReadInt("debug.vellum.port", &params.port);
+    ReadInt("debug.vellum.refresh", &params.refresh);
 
     // シリンダーの centralAngle は (0, 2π]、radius は正である必要がある
     params.angleDeg = std::clamp(params.angleDeg, 1.0f, 360.0f);
@@ -102,6 +104,8 @@ Params ReadParams() {
         params.host.clear();
     }
     params.port = std::clamp(params.port, 1, 65535);
+    // 負の値は既定（最大）として扱う。対応しない値は XrContext 側で最大に置き換える
+    params.refresh = std::max(params.refresh, 0);
     return params;
 }
 

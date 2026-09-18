@@ -1,4 +1,4 @@
-// Quest 側の受信パス（ヘッダ・config・tile_batch・tile_hashes の解析）を、
+// Quest 側の受信パス（ヘッダ・config・tile_batch・tile_hashes・ping の解析）を、
 // ソケットなしでホスト上から検証する。untrusted なバイト列を弾けることが主目的
 #undef NDEBUG
 #include <cassert>
@@ -500,6 +500,53 @@ void TestBuildResendReq() {
     assert(GetU16(entries + 12) == 19 && GetU16(entries + 14) == 12);
 }
 
+void TestPingPong() {
+    std::string error;
+    uint64_t serverTime = 0;
+
+    // payload はリトルエンディアンの u64。上位 32bit まで取りこぼさない
+    const uint64_t sent = 0x0123456789abcdefull;
+    std::vector<uint8_t> payload;
+    AppendU32(&payload, static_cast<uint32_t>(sent & 0xffffffffu));
+    AppendU32(&payload, static_cast<uint32_t>(sent >> 32));
+    assert(payload.size() == kPingPayloadSize);
+    assert(ParsePing(payload.data(), payload.size(), kCodecRaw, &serverTime, &error));
+    assert(serverTime == sent);
+
+    // pong はヘッダとして妥当で、ping の payload をバイト単位でそのまま返す
+    std::vector<uint8_t> packet;
+    BuildPong(serverTime, &packet);
+    assert(packet.size() == kHeaderSize + kPingPayloadSize);
+    PacketHeader header;
+    assert(ParseHeader(packet.data(), packet.size(), &header, &error));
+    assert(header.type == kTypePong);
+    assert(header.codec == kCodecRaw);
+    assert(header.frameSeq == 0);
+    assert(header.payloadLen == kPingPayloadSize);
+    assert(header.screenId == 0);
+    assert(std::memcmp(packet.data() + kHeaderSize, payload.data(), kPingPayloadSize) == 0);
+    assert(GetU64(packet.data() + kHeaderSize) == sent);
+
+    // payload_len は常に 8。短くても長くても弾き、出力は書き換えない
+    serverTime = 42;
+    AssertRejected(ParsePing(payload.data(), kPingPayloadSize - 1, kCodecRaw, &serverTime, &error), error,
+                   "ping payload is 7 bytes (expected 8)");
+    std::vector<uint8_t> longer = payload;
+    longer.push_back(0);
+    AssertRejected(ParsePing(longer.data(), longer.size(), kCodecRaw, &serverTime, &error), error,
+                   "ping payload is 9 bytes (expected 8)");
+    AssertRejected(ParsePing(nullptr, 0, kCodecRaw, &serverTime, &error), error, "ping payload is 0 bytes");
+    // codec は常に raw。長さが正しくても lz4 なら弾く
+    AssertRejected(ParsePing(payload.data(), payload.size(), kCodecLz4, &serverTime, &error), error,
+                   "ping codec 1 is not raw");
+    assert(serverTime == 42);
+
+    // ping ヘッダ自体も通常の検証を通る
+    const std::vector<uint8_t> pingHeader = MakeHeaderBytes(kTypePing, kCodecRaw, 8, 0, 0);
+    assert(ParseHeader(pingHeader.data(), pingHeader.size(), &header, &error));
+    assert(header.type == kTypePing && header.payloadLen == kPingPayloadSize);
+}
+
 }  // namespace
 
 int main() {
@@ -511,6 +558,7 @@ int main() {
     TestTileBatchRejectsBadInput();
     TestTileHashes();
     TestBuildResendReq();
+    TestPingPong();
     std::printf("test_net_protocol: ok\n");
     return 0;
 }
