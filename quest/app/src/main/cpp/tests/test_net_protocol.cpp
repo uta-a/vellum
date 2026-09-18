@@ -547,6 +547,41 @@ void TestPingPong() {
     assert(header.type == kTypePing && header.payloadLen == kPingPayloadSize);
 }
 
+void TestBatchAck() {
+    std::string error;
+    std::vector<uint8_t> packet;
+
+    // frame_seq は u16 のまま、リトルエンディアンで返す。reserved は 0
+    BuildBatchAck(0xabcd, &packet);
+    assert(packet.size() == kHeaderSize + kBatchAckPayloadSize);
+    PacketHeader header;
+    assert(ParseHeader(packet.data(), packet.size(), &header, &error));
+    assert(header.type == kTypeBatchAck);
+    assert(header.codec == kCodecRaw);
+    assert(header.frameSeq == 0);
+    assert(header.payloadLen == kBatchAckPayloadSize);
+    assert(header.screenId == 0);
+    assert(packet[kHeaderSize] == 0xcd && packet[kHeaderSize + 1] == 0xab);
+    assert(GetU16(packet.data() + kHeaderSize) == 0xabcd);
+    assert(GetU16(packet.data() + kHeaderSize + 2) == 0);
+
+    // ラップ前後の値もそのまま載る
+    BuildBatchAck(0xffff, &packet);
+    assert(GetU16(packet.data() + kHeaderSize) == 0xffff);
+    BuildBatchAck(0, &packet);
+    assert(GetU16(packet.data() + kHeaderSize) == 0);
+    assert(packet.size() == kHeaderSize + kBatchAckPayloadSize);
+
+    // 前に大きなパケット（pong より長い）を組み立てたバッファを使い回しても、長さと中身は作り直す
+    std::vector<uint8_t> reused(64, 0xee);
+    BuildBatchAck(7, &reused);
+    assert(reused.size() == kHeaderSize + kBatchAckPayloadSize);
+    assert(ParseHeader(reused.data(), reused.size(), &header, &error));
+    assert(header.type == kTypeBatchAck && header.payloadLen == kBatchAckPayloadSize);
+    assert(GetU16(reused.data() + kHeaderSize) == 7);
+    assert(GetU16(reused.data() + kHeaderSize + 2) == 0);
+}
+
 }  // namespace
 
 int main() {
@@ -559,6 +594,7 @@ int main() {
     TestTileHashes();
     TestBuildResendReq();
     TestPingPong();
+    TestBatchAck();
     std::printf("test_net_protocol: ok\n");
     return 0;
 }

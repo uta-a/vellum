@@ -189,6 +189,12 @@ AcceptResult Server::WaitForClient(std::string* error) {
         rtt_ = RttStats();
         pings_ = PingHistory();
     }
+    {
+        std::lock_guard<std::mutex> lock(ackMutex_);
+        acks_.Clear();
+        flow_ = FlowStats();
+    }
+    ackedPackets_.store(0);
     clientSocket_ = static_cast<uintptr_t>(client);
     connected_.store(true);
     receiveThread_ = std::thread([this] { ReceiveLoop(); });
@@ -217,6 +223,77 @@ bool Server::Send(const std::vector<uint8_t>& packet) {
         sent += static_cast<size_t>(n);
     }
     bytesSent_.fetch_add(packet.size());
+    return true;
+}
+
+bool Server::SendTileBatches(const std::vector<std::vector<uint8_t>>& packets,
+                             uint16_t frameSeq) {
+    if (packets.empty()) {
+        return true;
+    }
+    std::vector<size_t> packetBytes;
+    packetBytes.reserve(packets.size());
+    for (const std::vector<uint8_t>& packet : packets) {
+        packetBytes.push_back(packet.size());
+    }
+    {
+        // 送る前に記録する。送った直後に届いた batch_ack を「記録が空」と取り違えない
+        std::lock_guard<std::mutex> lock(ackMutex_);
+        acks_.AddFrame(frameSeq, packetBytes);
+        flow_.maxUnackedFrames = std::max<size_t>(flow_.maxUnackedFrames, acks_.UnackedFrames());
+        flow_.maxUnackedBytes = std::max<size_t>(flow_.maxUnackedBytes, acks_.UnackedBytes());
+    }
+    for (const std::vector<uint8_t>& packet : packets) {
+        if (!Send(packet)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+size_t Server::UnackedFrames() {
+    std::lock_guard<std::mutex> lock(ackMutex_);
+    return acks_.UnackedFrames();
+}
+
+void Server::TakeFlowStats(FlowStats* stats) {
+    std::lock_guard<std::mutex> lock(ackMutex_);
+    *stats = flow_;
+    // 送らなかった区間でも、残っている未確認ぶんは最大に含める
+    flow_.maxUnackedFrames = acks_.UnackedFrames();
+    flow_.maxUnackedBytes = acks_.UnackedBytes();
+}
+
+bool Server::RecordBatchAck(uint16_t frameSeq) {
+    char reason[96] = "";
+    bool unblocked = false;
+    {
+        std::lock_guard<std::mutex> lock(ackMutex_);
+        const size_t framesBefore = acks_.UnackedFrames();
+        if (acks_.UnackedPackets() == 0) {
+            std::snprintf(reason, sizeof(reason),
+                          "batch_ack (frame_seq %u) without a pending tile_batch",
+                          static_cast<unsigned>(frameSeq));
+        } else if (!acks_.Ack(frameSeq)) {
+            std::snprintf(reason, sizeof(reason),
+                          "batch_ack frame_seq %u does not match the oldest tile_batch",
+                          static_cast<unsigned>(frameSeq));
+        } else {
+            unblocked = framesBefore >= kMaxUnackedFrames &&
+                        acks_.UnackedFrames() < kMaxUnackedFrames;
+        }
+    }
+    if (reason[0] != '\0') {
+        // TCP なので順序は崩れない。食い違うのは相手の実装が仕様どおりでないとき
+        FailConnection(reason);
+        return false;
+    }
+    ackedPackets_.fetch_add(1);
+    // 未確認が上限以上から上限未満に戻った瞬間だけ、送りを見送って眠っているメインスレッドを
+    // 起こす。それ以外の ack では送れるかどうかが変わらないので起こさない
+    if (unblocked && wakeNotify_) {
+        wakeNotify_();
+    }
     return true;
 }
 
@@ -310,7 +387,7 @@ void Server::ReceiveLoop() {
         const RecvResult result = RecvExact(socket, headerBytes, kHeaderSize, &received, &wsaError);
         if (result == RecvResult::kTimeout) {
             if (received == 0) {
-                // クライアントは resend_req が要るときと pong しか送ってこない。
+                // クライアントは resend_req が要るときと pong・batch_ack しか送ってこない。
                 // パケットの切れ目で黙っているのは正常なので待ち直す
                 continue;
             }
@@ -337,7 +414,7 @@ void Server::ReceiveLoop() {
             grid = grid_;
             gridGeneration = gridGeneration_.load();
         }
-        // resend_req と pong 以外は受け付けないので、払い出すバッファはこの上限で足りる。
+        // resend_req・pong・batch_ack 以外は受け付けないので、払い出すバッファはこの上限で足りる。
         // payload_len が 32MiB 以下でも、ここを超えていれば不正として切る
         const size_t maxPayload = 4 + static_cast<size_t>(grid.TileCount()) * 4;
 
@@ -347,11 +424,12 @@ void Server::ReceiveLoop() {
             FailConnection("malformed packet header");
             return;
         }
-        if (header.type != kTypeResendReq && header.type != kTypePong) {
+        if (header.type != kTypeResendReq && header.type != kTypePong &&
+            header.type != kTypeBatchAck) {
             FailConnection("unexpected packet type from client");
             return;
         }
-        // resend_req も pong も非圧縮、screen_id は予約（docs/protocol.md）
+        // resend_req・pong・batch_ack は非圧縮、screen_id は予約（docs/protocol.md）
         if (header.codec != kCodecRaw) {
             FailConnection("unexpected codec from client");
             return;
@@ -363,6 +441,11 @@ void Server::ReceiveLoop() {
         // pong の payload_len は 8 ちょうど。本体を読む前に弾く
         if (header.type == kTypePong && header.payloadLen != kPingPayloadLen) {
             FailConnection("malformed pong");
+            return;
+        }
+        // batch_ack の payload_len は 4 ちょうど
+        if (header.type == kTypeBatchAck && header.payloadLen != kBatchAckPayloadLen) {
+            FailConnection("malformed batch_ack");
             return;
         }
         if (header.payloadLen > maxPayload) {
@@ -397,6 +480,17 @@ void Server::ReceiveLoop() {
                 return;
             }
             RecordPong(serverTimeUs);
+            continue;
+        }
+        if (header.type == kTypeBatchAck) {
+            uint16_t ackedSeq = 0;
+            if (!ParseBatchAck(payload.data(), payload.size(), &ackedSeq)) {
+                FailConnection("malformed batch_ack");
+                return;
+            }
+            if (!RecordBatchAck(ackedSeq)) {
+                return;
+            }
             continue;
         }
 

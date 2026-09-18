@@ -278,4 +278,17 @@ void BuildPong(uint64_t serverTimeUs, std::vector<uint8_t>* packet) {
     PutU64(&p[kHeaderSize], serverTimeUs);
 }
 
+void BuildBatchAck(uint16_t frameSeq, std::vector<uint8_t>* packet) {
+    packet->assign(kHeaderSize + kBatchAckPayloadSize, 0);
+    uint8_t* p = packet->data();
+    PutU32(&p[0], kMagic);
+    p[4] = kTypeBatchAck;
+    p[5] = kCodecRaw;
+    PutU16(&p[6], 0);
+    PutU32(&p[8], static_cast<uint32_t>(kBatchAckPayloadSize));
+    PutU32(&p[12], 0);
+    PutU16(&p[kHeaderSize], frameSeq);
+    PutU16(&p[kHeaderSize + 2], 0);  // reserved
+}
+
 }  // namespace qvdp

@@ -28,6 +28,7 @@ constexpr uint8_t kTypeConfig = 3;
 constexpr uint8_t kTypeTileHashes = 4;
 constexpr uint8_t kTypePing = 5;
 constexpr uint8_t kTypePong = 6;
+constexpr uint8_t kTypeBatchAck = 7;
 
 constexpr uint8_t kCodecRaw = 0;
 constexpr uint8_t kCodecLz4 = 1;
@@ -46,6 +47,8 @@ constexpr size_t kConfigPayloadSize = 12;
 constexpr size_t kMinTileEntrySize = 9;
 // ping / pong の payload は u64 server_time_us だけ
 constexpr size_t kPingPayloadSize = 8;
+// batch_ack の payload は u16 frame_seq + u16 reserved
+constexpr size_t kBatchAckPayloadSize = 4;
 
 struct PacketHeader {
     uint8_t type = 0;
@@ -136,5 +139,8 @@ bool ParsePing(const uint8_t* payload, size_t size, uint8_t codec, uint64_t* ser
 
 // ping の payload（server_time_us）をそのまま返す pong を組み立てる
 void BuildPong(uint64_t serverTimeUs, std::vector<uint8_t>* packet);
+
+// 受信し終えた tile_batch のヘッダの frame_seq を返す batch_ack を組み立てる（流量制御）
+void BuildBatchAck(uint16_t frameSeq, std::vector<uint8_t>* packet);
 
 }  // namespace qvdp

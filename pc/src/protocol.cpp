@@ -158,6 +158,67 @@ bool PingHistory::Match(uint64_t serverTimeUs, uint64_t nowUs, uint64_t* rttUs) 
     return false;
 }
 
+bool ParseBatchAck(const uint8_t* payload, size_t payloadLen, uint16_t* frameSeq) {
+    if (payloadLen != kBatchAckPayloadLen) {
+        return false;
+    }
+    *frameSeq = GetU16(payload);
+    return true;
+}
+
+std::vector<uint8_t> BuildBatchAck(uint16_t frameSeq) {
+    std::vector<uint8_t> packet;
+    packet.reserve(kHeaderSize + kBatchAckPayloadLen);
+
+    PacketHeader header;
+    header.type = kTypeBatchAck;
+    header.codec = kCodecRaw;
+    header.frameSeq = 0;  // サーバーが照合するのは payload の frame_seq だけ
+    header.payloadLen = kBatchAckPayloadLen;
+    WriteHeader(packet, header);
+
+    PutU16(packet, frameSeq);
+    PutU16(packet, 0);  // reserved
+    return packet;
+}
+
+void BatchAckTracker::AddFrame(uint16_t frameSeq, const std::vector<size_t>& packetBytes) {
+    if (packetBytes.empty()) {
+        return;
+    }
+    const uint64_t frame = nextFrame_++;
+    for (size_t bytes : packetBytes) {
+        Entry entry;
+        entry.frameSeq = frameSeq;
+        entry.bytes = bytes;
+        entry.frame = frame;
+        packets_.push_back(entry);
+        bytes_ += bytes;
+    }
+}
+
+bool BatchAckTracker::Ack(uint16_t frameSeq) {
+    if (packets_.empty() || packets_.front().frameSeq != frameSeq) {
+        return false;
+    }
+    bytes_ -= packets_.front().bytes;
+    packets_.pop_front();
+    return true;
+}
+
+size_t BatchAckTracker::UnackedFrames() const {
+    if (packets_.empty()) {
+        return 0;
+    }
+    // 同じフレームのパケットは続けて並ぶので、先頭と末尾の通し番号の差で数えられる
+    return static_cast<size_t>(packets_.back().frame - packets_.front().frame + 1);
+}
+
+void BatchAckTracker::Clear() {
+    packets_.clear();
+    bytes_ = 0;
+}
+
 bool ParseResendReq(const uint8_t* payload, size_t payloadLen, uint16_t tilesX, uint16_t tilesY,
                     std::vector<TileIndex>* tiles) {
     tiles->clear();

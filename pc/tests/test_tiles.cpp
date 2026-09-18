@@ -1,6 +1,7 @@
 // FNV-1a の値と、タイル分割（端の切り詰め）を確認する
 #undef NDEBUG
 #include <cassert>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -464,6 +465,143 @@ void TestHashMarkedTiles() {
     assert(stale == std::vector<uint32_t>(count, 7));
 }
 
+// 1 タイルちょうどの矩形
+PixelRect TileRect(int tx, int ty) {
+    PixelRect rect;
+    rect.x = tx * kTileSize;
+    rect.y = ty * kTileSize;
+    rect.width = kTileSize;
+    rect.height = kTileSize;
+    return rect;
+}
+
+void TestPendingChangesUnion() {
+    const TileGrid grid = MakeTileGrid(1000, 700);  // 16x11
+    const size_t count = static_cast<size_t>(grid.TileCount());
+    PendingChanges pending;
+    assert(!pending.Updated());
+
+    // 更新のないフレームは何も溜めない
+    const std::vector<PixelRect> first = {TileRect(1, 0)};
+    pending.Add(grid, false, &first);
+    assert(!pending.Updated());
+
+    // 2 フレームぶんの変化領域は和になる
+    const std::vector<PixelRect> second = {TileRect(2, 3), TileRect(1, 0)};
+    const std::vector<PixelRect> third = {TileRect(15, 10)};
+    pending.Add(grid, true, &second);
+    pending.Add(grid, true, &third);
+    assert(pending.Updated());
+    std::vector<uint8_t> expected(count, 0);
+    expected[static_cast<size_t>(0) * grid.tilesX + 1] = 1;
+    expected[static_cast<size_t>(3) * grid.tilesX + 2] = 1;
+    expected[static_cast<size_t>(10) * grid.tilesX + 15] = 1;
+    assert(pending.Candidates() == expected);
+
+    // 空の変化領域（更新はあったが範囲なし）は印を増やさない
+    const std::vector<PixelRect> none;
+    pending.Add(grid, true, &none);
+    assert(pending.Candidates() == expected);
+}
+
+void TestPendingChangesAll() {
+    const TileGrid grid = MakeTileGrid(1000, 700);
+    const std::vector<PixelRect> rects = {TileRect(4, 4)};
+
+    // 範囲不明のフレームが 1 つでもあれば全タイル（空の印）。
+    // 後から範囲の分かるフレームが来ても戻らない
+    PendingChanges pending;
+    pending.Add(grid, true, &rects);
+    pending.Add(grid, true, nullptr);
+    assert(pending.Updated());
+    assert(pending.Candidates().empty());
+    pending.Add(grid, true, &rects);
+    assert(pending.Candidates().empty());
+
+    // 最初のフレームが範囲不明でも同じ
+    PendingChanges unknownFirst;
+    unknownFirst.Add(grid, true, nullptr);
+    assert(unknownFirst.Updated());
+    assert(unknownFirst.Candidates().empty());
+
+    // タイル数が変わった（grid が変わった）なら全タイル
+    PendingChanges resized;
+    resized.Add(grid, true, &rects);
+    assert(resized.Candidates().size() == static_cast<size_t>(grid.TileCount()));
+    const TileGrid smaller = MakeTileGrid(130, 70);
+    const std::vector<PixelRect> small = {TileRect(0, 0)};
+    resized.Add(smaller, true, &small);
+    assert(resized.Updated());
+    assert(resized.Candidates().empty());
+}
+
+void TestPendingChangesReset() {
+    using Clock = std::chrono::steady_clock;
+    const TileGrid grid = MakeTileGrid(1000, 700);
+    PendingChanges pending;
+    pending.Add(grid, true, nullptr);
+
+    // 見送ったフレームの時刻は最初のものだけを残す
+    const Clock::time_point base = Clock::now();
+    Clock::time_point captured;
+    Clock::time_point arrived;
+    assert(!pending.SkippedFrameTiming(&captured, &arrived));
+    pending.NoteSkippedFrame(base, base + std::chrono::milliseconds(2));
+    pending.NoteSkippedFrame(base + std::chrono::milliseconds(20),
+                             base + std::chrono::milliseconds(22));
+    assert(pending.SkippedFrameTiming(&captured, &arrived));
+    assert(captured == base);
+    assert(arrived == base + std::chrono::milliseconds(2));
+
+    // Reset 後は何も溜まっていない（全タイルの印も時刻も消える）
+    pending.Reset();
+    assert(!pending.Updated());
+    assert(pending.Candidates().empty());
+    assert(!pending.SkippedFrameTiming(&captured, &arrived));
+
+    // Reset 後は範囲の分かるフレームで印を作り直せる（全タイルのまま残らない）
+    const std::vector<PixelRect> rects = {TileRect(3, 2)};
+    pending.Add(grid, true, &rects);
+    std::vector<uint8_t> expected(static_cast<size_t>(grid.TileCount()), 0);
+    expected[static_cast<size_t>(2) * grid.tilesX + 3] = 1;
+    assert(pending.Candidates() == expected);
+}
+
+void TestPendingChangesWithUpdateChangedTiles() {
+    const TileGrid grid = MakeTileGrid(1000, 700);
+    const size_t count = static_cast<size_t>(grid.TileCount());
+    std::vector<uint8_t> frame = MakeFrame(grid);
+    std::vector<uint8_t> previous;
+    std::vector<uint8_t> changed;
+    UpdateChangedTiles(frame, grid, {}, &previous, &changed);  // 送った画面
+    auto pixel = [&](int x, int y) { return (static_cast<size_t>(y) * grid.width + x) * 4; };
+
+    // 見送った 2 フレームで別々のタイルが変わった。previous は更新しない
+    PendingChanges pending;
+    frame[pixel(5 * 64 + 1, 1 * 64 + 1)] ^= 0x01;  // (5, 1)
+    const std::vector<PixelRect> first = {TileRect(5, 1)};
+    pending.Add(grid, true, &first);
+    frame[pixel(999, 699)] ^= 0x01;  // (15, 10)
+    frame[pixel(0, 0)] ^= 0x01;      // (0, 0)
+    const std::vector<PixelRect> second = {TileRect(15, 10), TileRect(0, 0)};
+    pending.Add(grid, true, &second);
+
+    // 溜めた印で比べると、2 フレームぶんの変化（印の和）がそのまま changed になる
+    assert(UpdateChangedTiles(frame, grid, pending.Candidates(), &previous, &changed) == 3);
+    assert(changed == pending.Candidates());
+    assert(previous == frame);
+
+    // 印があっても内容が変わっていないタイル（8, 8）は changed に入らない
+    pending.Reset();
+    frame[pixel(64 * 7, 64 * 7)] ^= 0x01;  // (7, 7)
+    const std::vector<PixelRect> changedBack = {TileRect(7, 7), TileRect(8, 8)};
+    pending.Add(grid, true, &changedBack);
+    assert(UpdateChangedTiles(frame, grid, pending.Candidates(), &previous, &changed) == 1);
+    std::vector<uint8_t> expected(count, 0);
+    expected[static_cast<size_t>(7) * grid.tilesX + 7] = 1;
+    assert(changed == expected);
+}
+
 }  // namespace
 
 int main() {
@@ -478,6 +616,10 @@ int main() {
     TestMarkedTileRuns();
     TestUpdateChangedTiles();
     TestHashMarkedTiles();
+    TestPendingChangesUnion();
+    TestPendingChangesAll();
+    TestPendingChangesReset();
+    TestPendingChangesWithUpdateChangedTiles();
     std::printf("test_tiles: ok\n");
     return 0;
 }

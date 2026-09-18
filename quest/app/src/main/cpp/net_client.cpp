@@ -56,6 +56,7 @@ const char* TypeName(uint8_t type) {
         case qvdp::kTypeTileHashes: return "tile_hashes";
         case qvdp::kTypePing: return "ping";
         case qvdp::kTypePong: return "pong";
+        case qvdp::kTypeBatchAck: return "batch_ack";
         default: return "unknown";
     }
 }
@@ -299,8 +300,9 @@ bool NetClient::Connect(const Endpoint& endpoint) {
             }
         }
         if (ok) {
-            // クライアントが送るのは pong と resend_req だけで、どれも小さい。
-            // Nagle で未 ACK のデータがある間まとめて待たされると、pong の RTT と再送要求がそのぶん遅れる
+            // クライアントが送るのは pong・batch_ack・resend_req だけで、どれも小さい。
+            // Nagle で未 ACK のデータがある間まとめて待たされると、pong の RTT・batch_ack・再送要求が
+            // そのぶん遅れる（batch_ack が遅れるとサーバーは次のフレームを送れない）
             int one = 1;
             if (setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)) != 0) {
                 LOGW("TCP_NODELAY failed: %s; pong may be delayed by Nagle", strerror(errno));
@@ -492,7 +494,7 @@ void NetClient::RunSession() {
                 ok = HandleConfig(payload_.data(), payload_.size());
                 break;
             case qvdp::kTypeTileBatch:
-                ok = HandleTileBatch(payload_.data(), payload_.size(), header.codec);
+                ok = HandleTileBatch(payload_.data(), payload_.size(), header.codec, header.frameSeq);
                 break;
             case qvdp::kTypeTileHashes:
                 ok = HandleTileHashes(payload_.data(), payload_.size());
@@ -559,7 +561,7 @@ void NetClient::QueueSink::OnTile(int tileX, int tileY, int width, int height, c
     owner_->PushTile(tileX, tileY, width, height, bgra);
 }
 
-bool NetClient::HandleTileBatch(const uint8_t* payload, size_t size, uint8_t codec) {
+bool NetClient::HandleTileBatch(const uint8_t* payload, size_t size, uint8_t codec, uint16_t frameSeq) {
     if (!configValid_) {
         LOGE("tile_batch before config; dropping the connection");
         return false;
@@ -576,6 +578,15 @@ bool NetClient::HandleTileBatch(const uint8_t* payload, size_t size, uint8_t cod
     }
     statsTiles_ += tileCount;
     receivedTiles_.fetch_add(tileCount, std::memory_order_relaxed);
+
+    // 流量制御。サーバーは未確認の tile_batch が 2 フレーム分残っている間は次を送らないので、
+    // 描画を待たずにこのスレッドから返す。展開の後に返すので、こちらの処理が追いつかないときも
+    // サーバーは送りを控える。送れなければセッションを終える（pong と同じ扱い）
+    qvdp::BuildBatchAck(frameSeq, &sendScratch_);
+    if (!SendExact(sendScratch_.data(), sendScratch_.size())) {
+        return false;
+    }
+    ++statsAcks_;
     return true;
 }
 
@@ -680,6 +691,7 @@ void NetClient::LogStats(bool reset) {
         statsPingBytes_ = 0;
         statsTileMicros_ = 0;
         statsPongs_ = 0;
+        statsAcks_ = 0;
         statsRxQueueMax_ = 0;
         appliedTiles_.exchange(0, std::memory_order_relaxed);
         applyMicros_.exchange(0, std::memory_order_relaxed);
@@ -705,6 +717,7 @@ void NetClient::LogStats(bool reset) {
         statsBytes_ = 0;
         statsPingBytes_ = 0;
         statsPongs_ = 0;
+        statsAcks_ = 0;
         statsRxQueueMax_ = 0;
         return;
     }
@@ -727,19 +740,21 @@ void NetClient::LogStats(bool reset) {
     const double refreshHz = periodNs > 0 ? 1e9 / static_cast<double>(periodNs) : 0.0;
 
     // tile_cpu は展開・ハッシュ・RGBA 変換（受信スレッド）、apply は GL へのアップロード（レンダースレッド）。
-    // rxq_max はパケットを読み終えた時点でカーネルに残っていた未読バイト数の最大（追いつけていれば 0 付近）
+    // rxq_max はパケットを読み終えた時点でカーネルに残っていた未読バイト数の最大（追いつけていれば 0 付近）。
+    // acks は返した batch_ack の数（受け取った tile_batch のパケット数と同じ）
     LOGI("net: tiles=%llu/s bytes=%llu/s (%.2fMbps) tile_cpu=%.2fms apply=%.2fms/%llu tiles %s "
-         "refresh=%.1fHz rxq_max=%lluKB pongs=%llu reconnect_attempts=%llu",
+         "refresh=%.1fHz rxq_max=%lluKB pongs=%llu acks=%llu reconnect_attempts=%llu",
          static_cast<unsigned long long>(statsTiles_), static_cast<unsigned long long>(statsBytes_),
          static_cast<double>(statsBytes_) * 8.0 / 1e6, static_cast<double>(statsTileMicros_) / 1000.0,
          static_cast<double>(applyMicros) / 1000.0, static_cast<unsigned long long>(applied), latencyText,
          refreshHz, static_cast<unsigned long long>(statsRxQueueMax_ / 1024),
-         static_cast<unsigned long long>(statsPongs_),
+         static_cast<unsigned long long>(statsPongs_), static_cast<unsigned long long>(statsAcks_),
          static_cast<unsigned long long>(reconnectAttempts_.load(std::memory_order_relaxed)));
     statsTiles_ = 0;
     statsBytes_ = 0;
     statsPingBytes_ = 0;
     statsTileMicros_ = 0;
     statsPongs_ = 0;
+    statsAcks_ = 0;
     statsRxQueueMax_ = 0;
 }

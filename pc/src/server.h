@@ -12,9 +12,16 @@
 #include "tiles.h"
 
 // QVDP の TCP サーバー。フェーズ2 では同時に 1 クライアントだけ扱う。
-// 送信は呼び出し側（メインスレッド）、受信は専用スレッドで、受信側は resend_req と pong しか解釈しない。
+// 送信は呼び出し側（メインスレッド）、受信は専用スレッドで、受信側は resend_req・pong・batch_ack
+// しか解釈しない。
 
 namespace qvdp {
+
+// 流量制御（batch_ack）の統計。前回 TakeFlowStats を呼んでからの最大
+struct FlowStats {
+    size_t maxUnackedFrames = 0;
+    size_t maxUnackedBytes = 0;
+};
 
 // accept の結果。一過性のエラーでプロセスを終わらせないよう、致命的かどうかを分ける
 enum class AcceptResult {
@@ -47,11 +54,26 @@ public:
     // パケットを 1 つ送る。落ちたら false（呼び出し側は Disconnect して accept に戻る）
     bool Send(const std::vector<uint8_t>& packet);
 
+    // 1 フレームぶんの tile_batch（packets）を送る。送る前に未確認として記録し、
+    // 受信スレッドが batch_ack を受けるたびに先頭から取り除く。落ちたら false
+    bool SendTileBatches(const std::vector<std::vector<uint8_t>>& packets, uint16_t frameSeq);
+
+    // 未確認の tile_batch が残っているフレームの数。
+    // kMaxUnackedFrames 以上なら新しいフレームは送らない
+    size_t UnackedFrames();
+
+    // この接続で受けた batch_ack の数（ack が進んでいるかを見る）
+    uint64_t AckedPackets() const { return ackedPackets_.load(); }
+
+    // 未確認の tile_batch の最大を取り出し、今の値から数え直す
+    void TakeFlowStats(FlowStats* stats);
+
     // 画面サイズが変わったときに呼ぶ（config を送り直す前）。以降の resend_req は新しい
     // タイル数で検証する。溜まっている再送要求と、古い grid で解釈中の再送要求は捨てる
     void SetGrid(const TileGrid& grid);
 
-    // 再送要求を積んだとき・接続を切ったときに呼ぶ関数（フレーム待ちのメインスレッドを起こす）。
+    // 再送要求を積んだとき・batch_ack で未確認が kMaxUnackedFrames 未満に戻ったとき・
+    // 接続を切ったときに呼ぶ関数（フレーム待ちのメインスレッドを起こす）。
     // 受信スレッドからもメインスレッドからも呼ばれる。WaitForClient より前に 1 回だけ設定する
     void SetWakeNotifier(std::function<void()> notify) { wakeNotify_ = std::move(notify); }
 
@@ -73,6 +95,8 @@ private:
     void ReceiveLoop();
     // pong の時刻から往復時間を出して積む（受信スレッド）
     void RecordPong(uint64_t serverTimeUs);
+    // batch_ack を送った順の記録と照合する（受信スレッド）。仕様違反なら切断して false
+    bool RecordBatchAck(uint16_t frameSeq);
     // 相手が閉じるか不正なパケットを送ってきたときに呼ぶ。理由をログに出す
     void FailConnection(const char* reason);
 
@@ -95,6 +119,11 @@ private:
     std::mutex rttMutex_;
     RttStats rtt_;
     PingHistory pings_;  // 送った ping の時刻。一致した pong だけを往復時間に数える
+
+    std::mutex ackMutex_;
+    BatchAckTracker acks_;  // 送った tile_batch。batch_ack で先頭から取り除く
+    FlowStats flow_;
+    std::atomic<uint64_t> ackedPackets_{0};
 };
 
 }  // namespace qvdp

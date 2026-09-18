@@ -107,7 +107,8 @@ private:
     bool Aborted() const;
 
     bool HandleConfig(const uint8_t* payload, size_t size);
-    bool HandleTileBatch(const uint8_t* payload, size_t size, uint8_t codec);
+    // 展開してキューに積んだら、このスレッドから batch_ack を返す（流量制御）
+    bool HandleTileBatch(const uint8_t* payload, size_t size, uint8_t codec, uint16_t frameSeq);
     bool HandleTileHashes(const uint8_t* payload, size_t size);
     // ping を受けたら描画を待たずにこのスレッドから pong を返す
     bool HandlePing(const uint8_t* payload, size_t size, uint8_t codec);
@@ -186,6 +187,7 @@ private:
     uint64_t statsPingBytes_ = 0;  // ping のぶん。ping だけの秒は「何も動いていない」とみなす
     uint64_t statsTileMicros_ = 0;  // 展開＋ハッシュ＋RGBA 変換にかけた時間
     uint64_t statsPongs_ = 0;
+    uint64_t statsAcks_ = 0;  // 返した batch_ack の数
     // パケットを読み終えた時点でソケットに残っていた未読バイト数の最大。
     // 受信スレッドが追いつけずにカーネルのバッファへ溜まると、そのぶんがそのまま遅延になる
     uint64_t statsRxQueueMax_ = 0;

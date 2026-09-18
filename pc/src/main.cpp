@@ -42,6 +42,8 @@ constexpr auto kStatInterval = std::chrono::seconds(1);
 constexpr auto kPingInterval = std::chrono::seconds(1);  // 遅延計測の ping の間隔
 // resend_req に応える間隔の下限。count=0 を連打されても全画面の送信が上限なく回らないようにする
 constexpr auto kResendInterval = std::chrono::milliseconds(10);
+// 流量制御で見送ったまま、これだけ batch_ack が 1 つも届かなければ警告を出す（切断はしない）
+constexpr auto kAckStallWarning = std::chrono::seconds(5);
 
 // --width/--height（合成パターン・連番 PNG）の上限。config の width/height は u16
 constexpr int kMaxScreenSize = 16384;
@@ -239,6 +241,14 @@ void RefreshStaleHashes(const std::vector<uint8_t>& frame, const qvdp::TileGrid&
     std::fill(stale->begin(), stale->end(), static_cast<uint8_t>(0));
 }
 
+// 最後に送った画面（previousFrame）が今の grid のものか。解像度が変わってから、流量制御で
+// 全タイルの tile_batch を見送っている間は空。その間は tile_hashes に載せるハッシュがない
+bool HasSentScreen(const std::vector<uint8_t>& previousFrame, const qvdp::TileGrid& grid) {
+    return !previousFrame.empty() &&
+           previousFrame.size() ==
+               static_cast<size_t>(grid.width) * static_cast<size_t>(grid.height) * 4;
+}
+
 std::vector<uint8_t> MakeConfig(const qvdp::TileGrid& grid, uint16_t frameSeq) {
     return qvdp::BuildConfig(static_cast<uint16_t>(grid.width), static_cast<uint16_t>(grid.height),
                              static_cast<uint16_t>(grid.tileSize),
@@ -269,8 +279,10 @@ SessionEnd RunSession(qvdp::Server& server, qvdp::FrameSource& source, const Opt
     std::vector<uint8_t> previousFrame;
     std::vector<uint32_t> hashes;
     std::vector<uint8_t> hashStale;
+    // 流量制御で送りを見送っている間は previousFrame を更新しない。見送った間に変わりうる
+    // タイルは pending に溜める
+    qvdp::PendingChanges pending;
     std::vector<uint8_t> changed;
-    std::vector<uint8_t> candidates;
     std::vector<qvdp::PixelRect> dirtyRects;
     std::vector<uint8_t> marks;
     std::vector<qvdp::TileIndex> tiles;
@@ -291,12 +303,20 @@ SessionEnd RunSession(qvdp::Server& server, qvdp::FrameSource& source, const Opt
     Clock::time_point lastResend = start - kResendInterval;
     // kResendInterval の間隔待ちで再送要求を取り出さなかった。次の起床時刻に含める
     bool resendDeferred = false;
+    // 流量制御で見送り始めた時刻と、そのときまでに受けた batch_ack の数。ack が進めば数え直す。
+    // kAckStallWarning のあいだ進まなければ、この接続で 1 回だけ警告する
+    bool ackStallTracking = false;
+    uint64_t ackStallCount = 0;
+    Clock::time_point ackStallSince = start;
+    bool ackStallWarned = false;
 
     size_t statFrames = 0;
     size_t statChangedTiles = 0;
     size_t statRawBytes = 0;
     size_t statEncodedBytes = 0;
     size_t statPacketBytes = 0;
+    // 流量制御で tile_batch を見送ったフレームの数（画面が更新されたのに送らなかった周回）
+    size_t statSkippedFrames = 0;
     // 遅延の内訳。cap: フレームの合成（SystemRelativeTime）から処理開始まで、
     // wait: FrameArrived から処理開始まで、diff: 差分検出、enc: 圧縮、send: 送信、
     // total: FrameArrived から送信完了まで、e2e: 合成から送信完了まで（total と e2e は送ったフレームだけ）、
@@ -315,7 +335,8 @@ SessionEnd RunSession(qvdp::Server& server, qvdp::FrameSource& source, const Opt
         std::this_thread::sleep_until(nextFrame);
         if (frameDriven) {
             // フレームが届くまで待つ。tile_hashes・統計・ping（config の後だけ）・後回しにした
-            // 再送要求の時刻には起きる。再送要求の到着と切断は受信スレッドが Wake で起こす
+            // 再送要求の時刻には起きる。再送要求の到着、batch_ack で未確認のフレームが片付いたとき、
+            // 切断は受信スレッドが Wake で起こす
             Clock::time_point deadline =
                 std::min(lastHashes + kHashInterval, lastStat + kStatInterval);
             if (configSent) {
@@ -345,10 +366,6 @@ SessionEnd RunSession(qvdp::Server& server, qvdp::FrameSource& source, const Opt
         }
 
         const std::vector<uint8_t>& frame = source.Frame(frameIndex++);
-        // 上限の間隔はフレームを処理したときだけ数える（届かない間の起床では進めない）
-        if (frameDriven && source.Updated()) {
-            nextFrame = now + period;
-        }
 
         const qvdp::SourceState state = source.State();
         if (state == qvdp::SourceState::kFailed) {
@@ -369,7 +386,7 @@ SessionEnd RunSession(qvdp::Server& server, qvdp::FrameSource& source, const Opt
             // config を送る前でも時刻は進める（WaitForFrame の起床時刻が過去のまま空回りしない）
             if (now - lastHashes >= kHashInterval) {
                 lastHashes = now;
-                if (configSent) {
+                if (configSent && HasSentScreen(previousFrame, grid)) {
                     RefreshStaleHashes(previousFrame, grid, &hashStale, &hashes);
                     if (!server.Send(qvdp::BuildTileHashes(hashes, frameSeq))) {
                         return SessionEnd::kDisconnected;
@@ -403,9 +420,11 @@ SessionEnd RunSession(qvdp::Server& server, qvdp::FrameSource& source, const Opt
             }
             configSent = true;
             keyframe = true;
-            // 前の画面と比べず、全タイルを変化扱いにしてハッシュも作り直す
+            // 前の画面と比べず、全タイルを変化扱いにしてハッシュも作り直す。
+            // 溜めていた変化の印は古い grid のものなので捨てる（全タイルを送るので要らない）
             previousFrame.clear();
             hashStale.assign(static_cast<size_t>(grid.TileCount()), 1);
+            pending.Reset();
             resized = true;
         }
 
@@ -416,20 +435,61 @@ SessionEnd RunSession(qvdp::Server& server, qvdp::FrameSource& source, const Opt
             statWait.Add(now - timing.arrived);
         }
 
+        // 流量制御（docs/protocol.md の batch_ack）。未確認の tile_batch が kMaxUnackedFrames
+        // フレーム分以上残っていれば、このフレームの tile_batch は送らない（キーフレームと
+        // 再送要求への応答も含む）。previousFrame・keyframe・再送要求はそのまま残し、変わりうる
+        // タイルの印だけを溜める。batch_ack で未確認が減ると受信スレッドが Wake で起こすので、
+        // そのときの画面を溜まった変化ごとまとめて送る（途中のフレームは飛ばす）
+        const bool flowBlocked = server.UnackedFrames() >= qvdp::kMaxUnackedFrames;
+        pending.Add(grid, source.Updated(),
+                    source.DirtyRects(&dirtyRects) ? &dirtyRects : nullptr);
+        if (flowBlocked) {
+            const uint64_t acked = server.AckedPackets();
+            if (!ackStallTracking || acked != ackStallCount) {
+                ackStallTracking = true;
+                ackStallCount = acked;
+                ackStallSince = now;
+            } else if (!ackStallWarned && now - ackStallSince >= kAckStallWarning) {
+                std::printf("waiting for batch_ack; the client may not support flow control\n");
+                std::fflush(stdout);
+                ackStallWarned = true;
+            }
+        } else {
+            ackStallTracking = false;
+        }
+
         // 差分検出。前に送った画面と memcmp で比べる。キャプチャは画面が変わったときしか
         // 更新されないので、更新がなければ比べない。変化領域が分かればそのタイルだけを比べる
+        // total / e2e の起点。見送ったフレームがあれば、その最初のフレームから数える
+        // （見送りで遅れたぶんを統計に含める）
+        bool originTimed = timed;
+        Clock::time_point originCaptured = timing.captured;
+        Clock::time_point originArrived = timing.arrived;
         const Clock::time_point diffStart = Clock::now();
         bool diffed = false;
-        if (source.Updated() || resized || previousFrame.size() != frame.size()) {
-            candidates.clear();
-            if (!resized && source.DirtyRects(&dirtyRects)) {
-                qvdp::MarkTilesInRects(grid, dirtyRects, &candidates);
+        if (flowBlocked) {
+            if (source.Updated()) {
+                ++statSkippedFrames;
             }
-            qvdp::UpdateChangedTiles(frame, grid, candidates, &previousFrame, &changed);
+            if (timed) {
+                pending.NoteSkippedFrame(timing.captured, timing.arrived);
+            }
+        } else if (pending.Updated() || resized || previousFrame.size() != frame.size()) {
+            if (pending.SkippedFrameTiming(&originCaptured, &originArrived)) {
+                originTimed = true;
+            }
+            qvdp::UpdateChangedTiles(frame, grid, pending.Candidates(), &previousFrame, &changed);
             for (size_t i = 0; i < changed.size() && i < hashStale.size(); ++i) {
                 hashStale[i] |= changed[i];
             }
+            pending.Reset();
             diffed = true;
+            // 上限の間隔は画面を比べた周回だけ数える。届かない間の起床と、見送った周回では進めない
+            // （batch_ack の直後に溜まった変化を送るとき、上限の待ちを乗せない）。見送り中に
+            // 読み戻すのは WGC のフレームが届いたときだけなので、回数はリフレッシュレートで頭打ち
+            if (frameDriven) {
+                nextFrame = now + period;
+            }
         } else {
             changed.assign(static_cast<size_t>(grid.TileCount()), 0);
         }
@@ -437,7 +497,11 @@ SessionEnd RunSession(qvdp::Server& server, qvdp::FrameSource& source, const Opt
         // 再送要求は kResendInterval に 1 回だけ取り出す。残りは受信スレッド側に溜まったまま
         std::vector<qvdp::TileIndex> resendTiles;
         bool resendAll = false;
-        if (now - lastResend >= kResendInterval) {
+        if (flowBlocked) {
+            // 見送っている間は取り出さない（送れるようになってから応える）。
+            // 起きるのは batch_ack の Wake なので、再送の間隔待ちの時刻では起きなくてよい
+            resendDeferred = false;
+        } else if (now - lastResend >= kResendInterval) {
             server.TakeResendRequests(&resendTiles, &resendAll);
             if (resendAll || !resendTiles.empty()) {
                 lastResend = now;
@@ -448,9 +512,12 @@ SessionEnd RunSession(qvdp::Server& server, qvdp::FrameSource& source, const Opt
         }
 
         size_t changedCount = 0;
-        qvdp::CollectTiles(grid, changed, keyframe, resendTiles, resendAll, &marks, &tiles,
-                           &changedCount);
-        keyframe = false;
+        tiles.clear();
+        if (!flowBlocked) {
+            qvdp::CollectTiles(grid, changed, keyframe, resendTiles, resendAll, &marks, &tiles,
+                               &changedCount);
+            keyframe = false;
+        }
         if (diffed) {
             statDiff.Add(Clock::now() - diffStart);
         }
@@ -464,16 +531,15 @@ SessionEnd RunSession(qvdp::Server& server, qvdp::FrameSource& source, const Opt
                 qvdp::EncodeTileBatches(frame, grid, tiles, frameSeq, &encodeStats);
             const Clock::time_point sendStart = Clock::now();
             statEncode.Add(sendStart - encodeStart);
-            for (const std::vector<uint8_t>& packet : packets) {
-                if (!server.Send(packet)) {
-                    return SessionEnd::kDisconnected;
-                }
+            // 未確認の記録に積んでから送る。batch_ack が追いつくまで次のフレームは送らない
+            if (!server.SendTileBatches(packets, frameSeq)) {
+                return SessionEnd::kDisconnected;
             }
             const Clock::time_point sent = Clock::now();
             statSend.Add(sent - sendStart);
-            if (timed) {
-                statTotal.Add(sent - timing.arrived);
-                statEndToEnd.Add(sent - timing.captured);
+            if (originTimed) {
+                statTotal.Add(sent - originArrived);
+                statEndToEnd.Add(sent - originCaptured);
             }
         }
 
@@ -482,13 +548,18 @@ SessionEnd RunSession(qvdp::Server& server, qvdp::FrameSource& source, const Opt
             lastChange = now;
         }
 
+        // tile_hashes は流量制御の対象外。previousFrame（最後に送った画面）のハッシュを送るので、
+        // 見送っている間の変化は載らない（載せると Quest が送る予定のタイルまで再送要求してくる）。
+        // 解像度が変わってから最初の tile_batch を見送っている間は、載せる画面がないので送らない
         if (now - lastHashes >= kHashInterval) {
             lastHashes = now;
-            const Clock::time_point hashStart = Clock::now();
-            RefreshStaleHashes(previousFrame, grid, &hashStale, &hashes);
-            statHash.Add(Clock::now() - hashStart);
-            if (!server.Send(qvdp::BuildTileHashes(hashes, frameSeq))) {
-                return SessionEnd::kDisconnected;
+            if (HasSentScreen(previousFrame, grid)) {
+                const Clock::time_point hashStart = Clock::now();
+                RefreshStaleHashes(previousFrame, grid, &hashStale, &hashes);
+                statHash.Add(Clock::now() - hashStart);
+                if (!server.Send(qvdp::BuildTileHashes(hashes, frameSeq))) {
+                    return SessionEnd::kDisconnected;
+                }
             }
         }
 
@@ -531,13 +602,21 @@ SessionEnd RunSession(qvdp::Server& server, qvdp::FrameSource& source, const Opt
                 std::snprintf(rttText, sizeof(rttText), " rtt=%.2fms(max %.2f)",
                               rtt.totalMs / static_cast<double>(rtt.count), rtt.maxMs);
             }
-            std::printf("[stat] fps=%.1f tiles=%.1f/%d sent=%.1f KiB/s ratio=%.2fx%s%s%s\n",
+            // 流量制御。skipped: 見送ったフレーム数、unacked_max: 未確認の tile_batch の最大
+            // （フレーム数とバイト数）
+            qvdp::FlowStats flow;
+            server.TakeFlowStats(&flow);
+            char flowText[80];
+            std::snprintf(flowText, sizeof(flowText), " skipped=%zu unacked_max=%zu(%.1f KiB)",
+                          statSkippedFrames, flow.maxUnackedFrames,
+                          static_cast<double>(flow.maxUnackedBytes) / 1024.0);
+            std::printf("[stat] fps=%.1f tiles=%.1f/%d sent=%.1f KiB/s ratio=%.2fx%s%s%s%s\n",
                         static_cast<double>(statFrames) / seconds,
                         statFrames > 0 ? static_cast<double>(statChangedTiles) /
                                              static_cast<double>(statFrames)
                                        : 0.0,
                         grid.TileCount(), static_cast<double>(statPacketBytes) / 1024.0 / seconds,
-                        ratio, captureText, rttText, idle ? " (idle)" : "");
+                        ratio, captureText, rttText, flowText, idle ? " (idle)" : "");
             // 遅延の内訳（ミリ秒、平均(max 最大)）
             std::string latency = "[lat]";
             AppendTiming(&latency, "cap", statCaptureLatency);
@@ -557,6 +636,7 @@ SessionEnd RunSession(qvdp::Server& server, qvdp::FrameSource& source, const Opt
             statRawBytes = 0;
             statEncodedBytes = 0;
             statPacketBytes = 0;
+            statSkippedFrames = 0;
             statCaptureLatency = TimingStat();
             statWait = TimingStat();
             statDiff = TimingStat();
@@ -645,7 +725,8 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "%s\n", error.c_str());
         return 1;
     }
-    // フレームの到着を待っている間に再送要求や切断があったら、次のフレームを待たずに起きる。
+    // フレームの到着を待っている間に再送要求・batch_ack（未確認のフレームが片付いた）・切断が
+    // あったら、次のフレームを待たずに起きる。
     // server は source より先に壊れる（受信スレッドも Server のデストラクタで止まる）
     qvdp::FrameSource* const waiter = source.get();
     server.SetWakeNotifier([waiter] { waiter->Wake(); });

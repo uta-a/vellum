@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cassert>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -124,5 +125,42 @@ void CollectTiles(const TileGrid& grid, const std::vector<uint8_t>& changed, boo
                   const std::vector<TileIndex>& resendTiles, bool resendAll,
                   std::vector<uint8_t>* marks, std::vector<TileIndex>* tiles,
                   size_t* changedCount);
+
+// 最後に画面を比べてから変わりうるタイル。流量制御（batch_ack）で tile_batch を見送る間は
+// 前フレーム（最後に送った画面）を更新せず、ここに印だけを溜める。送れるようになったら
+// Candidates() を UpdateChangedTiles に渡せば、見送った間の変化がすべて拾える
+class PendingChanges {
+public:
+    using TimePoint = std::chrono::steady_clock::time_point;
+
+    // 1 フレームぶんの変化を足す。updated が false なら何もしない。
+    // rects はそのフレームで変わりうる範囲（画素）。nullptr なら範囲不明で、以降は全タイルを比べる。
+    // 溜めている印とタイル数が違う（grid が変わった）ときも全タイルにする
+    void Add(const TileGrid& grid, bool updated, const std::vector<PixelRect>* rects);
+
+    // 見送ったフレームの時刻を覚える（遅延の統計用）。Reset までに最初に呼んだものだけを残し、
+    // 再開して送ったときの起点にする（見送った遅れを統計に含める）
+    void NoteSkippedFrame(TimePoint captured, TimePoint arrived);
+
+    // 前回 Reset してから画面が更新されたか
+    bool Updated() const { return updated_; }
+    // UpdateChangedTiles に渡す印。空なら全タイル（範囲不明のフレームがあった）
+    const std::vector<uint8_t>& Candidates() const { return candidates_; }
+    // NoteSkippedFrame で覚えた最初の時刻。なければ false
+    bool SkippedFrameTiming(TimePoint* captured, TimePoint* arrived) const;
+
+    void Reset();
+
+private:
+    void SetAll();
+
+    bool updated_ = false;
+    bool all_ = false;                  // 範囲不明のフレームがあった
+    std::vector<uint8_t> candidates_;  // all_ でなければ、比べるタイルの印（行優先）
+    std::vector<uint8_t> marks_;       // 作業用
+    bool skippedTimed_ = false;
+    TimePoint skippedCaptured_;
+    TimePoint skippedArrived_;
+};
 
 }  // namespace qvdp

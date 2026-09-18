@@ -281,4 +281,57 @@ void CollectTiles(const TileGrid& grid, const std::vector<uint8_t>& changed, boo
     }
 }
 
+void PendingChanges::Add(const TileGrid& grid, bool updated, const std::vector<PixelRect>* rects) {
+    if (!updated) {
+        return;
+    }
+    if (all_ || rects == nullptr) {
+        SetAll();
+        return;
+    }
+    MarkTilesInRects(grid, *rects, &marks_);
+    if (!updated_) {
+        candidates_ = marks_;
+    } else if (candidates_.size() == marks_.size()) {
+        for (size_t i = 0; i < marks_.size(); ++i) {
+            candidates_[i] |= marks_[i];
+        }
+    } else {
+        SetAll();
+        return;
+    }
+    updated_ = true;
+}
+
+void PendingChanges::NoteSkippedFrame(TimePoint captured, TimePoint arrived) {
+    if (skippedTimed_) {
+        return;
+    }
+    skippedTimed_ = true;
+    skippedCaptured_ = captured;
+    skippedArrived_ = arrived;
+}
+
+bool PendingChanges::SkippedFrameTiming(TimePoint* captured, TimePoint* arrived) const {
+    if (!skippedTimed_) {
+        return false;
+    }
+    *captured = skippedCaptured_;
+    *arrived = skippedArrived_;
+    return true;
+}
+
+void PendingChanges::Reset() {
+    updated_ = false;
+    all_ = false;
+    candidates_.clear();
+    skippedTimed_ = false;
+}
+
+void PendingChanges::SetAll() {
+    updated_ = true;
+    all_ = true;
+    candidates_.clear();  // UpdateChangedTiles は空の印を「全タイル」と読む
+}
+
 }  // namespace qvdp

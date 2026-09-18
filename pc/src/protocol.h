@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <vector>
 
 // QVDP v1（docs/protocol.md）のパケット組み立てと解釈。
@@ -15,6 +16,9 @@ constexpr size_t kHeaderSize = 16;
 constexpr uint32_t kMaxPayloadLen = 32u * 1024u * 1024u;  // 32MiB。超えたら接続を切る
 constexpr int kTileSize = 64;
 constexpr uint32_t kPingPayloadLen = 8;  // ping / pong の payload_len は常に 8
+constexpr uint32_t kBatchAckPayloadLen = 4;  // batch_ack の payload_len は常に 4
+// 未確認の tile_batch がこのフレーム数以上残っている間は、新しいフレームの tile_batch を送らない
+constexpr size_t kMaxUnackedFrames = 2;
 
 enum PacketType : uint8_t {
     kTypeTileBatch = 0,
@@ -24,6 +28,7 @@ enum PacketType : uint8_t {
     kTypeTileHashes = 4,
     kTypePing = 5,
     kTypePong = 6,
+    kTypeBatchAck = 7,
 };
 
 enum Codec : uint8_t {
@@ -138,6 +143,46 @@ private:
     uint64_t times_[kPingHistory] = {};
     bool valid_[kPingHistory] = {};
     size_t next_ = 0;
+};
+
+// type=7 batch_ack の payload を解釈する。payload_len が 4 でなければ false（＝接続を切る）。
+// reserved は見ない
+bool ParseBatchAck(const uint8_t* payload, size_t payloadLen, uint16_t* frameSeq);
+
+// テストとクライアント実装の確認用。サーバーは使わない
+std::vector<uint8_t> BuildBatchAck(uint16_t frameSeq);
+
+// 送った tile_batch を送信順に覚えておき、batch_ack と先頭から照合する（流量制御）。
+// 1 フレームの tile_batch は複数パケットに分かれうる（lz4 と raw、32MiB での分割）。
+// batch_ack はパケットごとに 1 つ返るので、フレーム数はパケットの並びから数える
+class BatchAckTracker {
+public:
+    // 1 フレームぶんの tile_batch を記録する。packetBytes はパケットごとのバイト数（ヘッダ込み）。
+    // 送る前に呼ぶこと（送った後だと、先に届いた batch_ack を「記録が空」と取り違える）。
+    // packetBytes が空なら何もしない
+    void AddFrame(uint16_t frameSeq, const std::vector<size_t>& packetBytes);
+
+    // batch_ack を 1 つ照合して、先頭のパケットを取り除く。
+    // 記録が空か、先頭の frame_seq と一致しなければ false（何も変えない。呼び出し側は接続を切る）
+    bool Ack(uint16_t frameSeq);
+
+    size_t UnackedPackets() const { return packets_.size(); }
+    // 未確認のパケットが残っているフレームの数
+    size_t UnackedFrames() const;
+    size_t UnackedBytes() const { return bytes_; }
+
+    void Clear();
+
+private:
+    struct Entry {
+        uint16_t frameSeq = 0;
+        size_t bytes = 0;
+        // AddFrame の通し番号。frame_seq はラップするので、フレームの区切りはこちらで数える
+        uint64_t frame = 0;
+    };
+    std::deque<Entry> packets_;
+    size_t bytes_ = 0;
+    uint64_t nextFrame_ = 0;
 };
 
 // type=2 resend_req。tilesX/tilesY を超えるタイル座標や長さの食い違いは false（＝接続を切る）

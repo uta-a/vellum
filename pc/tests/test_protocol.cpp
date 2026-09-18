@@ -255,6 +255,132 @@ void TestPingHistory() {
     assert(rtt == 20000 - (10000 + kPingHistory));
 }
 
+void TestBatchAck() {
+    const std::vector<uint8_t> packet = BuildBatchAck(0xabcd);
+    PacketHeader header;
+    assert(ParseHeader(packet.data(), packet.size(), &header));
+    assert(header.type == kTypeBatchAck);
+    assert(header.codec == kCodecRaw);
+    assert(header.payloadLen == kBatchAckPayloadLen);
+    assert(header.screenId == 0);
+    assert(packet.size() == kHeaderSize + kBatchAckPayloadLen);
+    // frame_seq（リトルエンディアン）に続けて reserved=0
+    assert(packet[kHeaderSize] == 0xcd && packet[kHeaderSize + 1] == 0xab);
+    assert(packet[kHeaderSize + 2] == 0 && packet[kHeaderSize + 3] == 0);
+
+    uint16_t frameSeq = 0;
+    assert(ParseBatchAck(packet.data() + kHeaderSize, kBatchAckPayloadLen, &frameSeq));
+    assert(frameSeq == 0xabcd);
+
+    // payload_len は 4 ちょうどでなければ不正。失敗しても出力は書き換えない
+    frameSeq = 7;
+    assert(!ParseBatchAck(packet.data() + kHeaderSize, kBatchAckPayloadLen - 1, &frameSeq));
+    std::vector<uint8_t> longer(packet.begin() + kHeaderSize, packet.end());
+    longer.push_back(0);
+    assert(!ParseBatchAck(longer.data(), longer.size(), &frameSeq));
+    assert(!ParseBatchAck(nullptr, 0, &frameSeq));
+    assert(frameSeq == 7);
+}
+
+void TestBatchAckTrackerInOrder() {
+    BatchAckTracker tracker;
+    assert(tracker.UnackedFrames() == 0);
+    assert(tracker.UnackedPackets() == 0);
+    assert(tracker.UnackedBytes() == 0);
+
+    tracker.AddFrame(10, {100});
+    tracker.AddFrame(11, {200});
+    assert(tracker.UnackedFrames() == 2);
+    assert(tracker.UnackedPackets() == 2);
+    assert(tracker.UnackedBytes() == 300);
+
+    // 送った順に確認される
+    assert(tracker.Ack(10));
+    assert(tracker.UnackedFrames() == 1);
+    assert(tracker.UnackedBytes() == 200);
+    assert(tracker.Ack(11));
+    assert(tracker.UnackedFrames() == 0);
+    assert(tracker.UnackedPackets() == 0);
+    assert(tracker.UnackedBytes() == 0);
+
+    // パケットのないフレームは記録しない
+    tracker.AddFrame(12, {});
+    assert(tracker.UnackedFrames() == 0);
+    assert(tracker.UnackedPackets() == 0);
+}
+
+void TestBatchAckTrackerRejects() {
+    BatchAckTracker tracker;
+    // 何も送っていないのに届いた batch_ack は仕様違反
+    assert(!tracker.Ack(0));
+
+    tracker.AddFrame(5, {64});
+    tracker.AddFrame(6, {32});
+    // 先頭（5）を飛ばした batch_ack は仕様違反。記録はそのまま残る
+    assert(!tracker.Ack(6));
+    assert(tracker.UnackedFrames() == 2);
+    assert(tracker.UnackedPackets() == 2);
+    assert(tracker.UnackedBytes() == 96);
+    assert(tracker.Ack(5));
+    assert(tracker.Ack(6));
+    // 取り除いた後の余分な batch_ack も仕様違反
+    assert(!tracker.Ack(6));
+
+    // 切断で捨てたら、以前の frame_seq の batch_ack は受け付けない
+    tracker.AddFrame(7, {10, 20});
+    tracker.Clear();
+    assert(tracker.UnackedFrames() == 0);
+    assert(tracker.UnackedBytes() == 0);
+    assert(!tracker.Ack(7));
+}
+
+void TestBatchAckTrackerWrap() {
+    BatchAckTracker tracker;
+    // frame_seq は u16 でラップする。0xffff の次の 0 は別のフレーム
+    tracker.AddFrame(0xffff, {1});
+    tracker.AddFrame(0, {2});
+    assert(tracker.UnackedFrames() == 2);
+    assert(!tracker.Ack(0));
+    assert(tracker.Ack(0xffff));
+    assert(tracker.UnackedFrames() == 1);
+    assert(tracker.Ack(0));
+    assert(tracker.UnackedFrames() == 0);
+
+    // 65536 フレーム離れて frame_seq が同じでも、別のフレームとして数える
+    tracker.AddFrame(3, {1});
+    tracker.AddFrame(3, {1});
+    assert(tracker.UnackedFrames() == 2);
+    assert(tracker.Ack(3));
+    assert(tracker.UnackedFrames() == 1);
+    assert(tracker.Ack(3));
+    assert(tracker.UnackedFrames() == 0);
+}
+
+void TestBatchAckTrackerSplitFrame() {
+    BatchAckTracker tracker;
+    // 1 フレームが lz4 と raw の 2 パケットに分かれた。batch_ack はパケットごとに 1 つ
+    tracker.AddFrame(20, {1000, 4000});
+    assert(tracker.UnackedFrames() == 1);
+    assert(tracker.UnackedPackets() == 2);
+    assert(tracker.UnackedBytes() == 5000);
+    tracker.AddFrame(21, {300});
+    assert(tracker.UnackedFrames() == 2);
+
+    // 1 つ目の batch_ack ではフレーム 20 はまだ残る
+    assert(tracker.Ack(20));
+    assert(tracker.UnackedFrames() == 2);
+    assert(tracker.UnackedPackets() == 2);
+    assert(tracker.UnackedBytes() == 4300);
+    // 2 つ目で 20 が片付く
+    assert(tracker.Ack(20));
+    assert(tracker.UnackedFrames() == 1);
+    assert(tracker.UnackedBytes() == 300);
+    // 20 の 3 つ目はない
+    assert(!tracker.Ack(20));
+    assert(tracker.Ack(21));
+    assert(tracker.UnackedFrames() == 0);
+}
+
 }  // namespace
 
 int main() {
@@ -265,6 +391,11 @@ int main() {
     TestResendReqRoundTrip();
     TestPingPong();
     TestPingHistory();
+    TestBatchAck();
+    TestBatchAckTrackerInOrder();
+    TestBatchAckTrackerRejects();
+    TestBatchAckTrackerWrap();
+    TestBatchAckTrackerSplitFrame();
     std::printf("test_protocol: ok\n");
     return 0;
 }
