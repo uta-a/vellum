@@ -48,6 +48,18 @@ void ReadInt(const char* name, int* value) {
     }
 }
 
+// setprop の値をそのまま getaddrinfo に渡さないよう、ホスト名 / IPv4 / IPv6 リテラルに現れる文字だけ通す
+bool IsPlausibleHost(const std::string& host) {
+    for (const char c : host) {
+        const bool allowed = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                             c == '.' || c == ':' || c == '-' || c == '_';
+        if (!allowed) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool CreateBooleanAction(XrInstance instance, XrActionSet actionSet, const char* name,
                          const char* localizedName, XrAction* action) {
     XrActionCreateInfo info{XR_TYPE_ACTION_CREATE_INFO};
@@ -62,7 +74,7 @@ bool CreateBooleanAction(XrInstance instance, XrActionSet actionSet, const char*
 bool Params::operator==(const Params& other) const {
     return angleDeg == other.angleDeg && radius == other.radius && srgb == other.srgb &&
            flags == other.flags && image == other.image && quad == other.quad &&
-           recenter == other.recenter;
+           recenter == other.recenter && host == other.host && port == other.port;
 }
 
 Params ReadParams() {
@@ -74,10 +86,22 @@ Params ReadParams() {
     ReadInt("debug.vellum.image", &params.image);
     ReadInt("debug.vellum.quad", &params.quad);
     ReadProperty("debug.vellum.recenter", &params.recenter);
+    ReadProperty("debug.vellum.host", &params.host);
+    ReadInt("debug.vellum.port", &params.port);
 
     // シリンダーの centralAngle は (0, 2π]、radius は正である必要がある
     params.angleDeg = std::clamp(params.angleDeg, 1.0f, 360.0f);
     params.radius = std::clamp(params.radius, 0.1f, 100.0f);
+    if (!params.host.empty() && !IsPlausibleHost(params.host)) {
+        // 500ms ごとに読み直すので、同じ値で警告を出し続けないよう前回の値を覚えておく
+        static std::string rejectedHost;
+        if (rejectedHost != params.host) {
+            rejectedHost = params.host;
+            LOGW("debug.vellum.host contains unexpected characters; ignoring it");
+        }
+        params.host.clear();
+    }
+    params.port = std::clamp(params.port, 1, 65535);
     return params;
 }
 

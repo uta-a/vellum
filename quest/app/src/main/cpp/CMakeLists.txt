@@ -17,7 +17,11 @@ add_library(vellum SHARED
     main.cpp
     xr_context.cpp
     layer_viewer.cpp
-    params.cpp)
+    net_client.cpp
+    net_protocol.cpp
+    params.cpp
+    # LZ4 r1.10.0 の単一ファイル実装（lib/lz4.c, lib/lz4.h をそのまま取り込んだもの）
+    third_party/lz4.c)
 
 target_include_directories(vellum PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 

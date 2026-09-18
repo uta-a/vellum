@@ -1,0 +1,35 @@
+# Quest 側のパケット解析（net_protocol）をホストで動かして検証するための独立プロジェクト。
+# APK 側の ../CMakeLists.txt からは参照しないので、Gradle のビルドには影響しない。
+#
+#   cmake -S quest/app/src/main/cpp/tests -B <build dir>
+#   cmake --build <build dir>
+#   ctest --test-dir <build dir> --output-on-failure
+cmake_minimum_required(VERSION 3.22.1)
+project(vellum_quest_tests CXX C)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+if(MSVC)
+    # ソースは UTF-8（コメントが日本語）。/utf-8 がないと MSVC が既定のコードページで読む
+    add_compile_options(/utf-8)
+endif()
+
+set(VELLUM_CPP_DIR ${CMAKE_CURRENT_SOURCE_DIR}/..)
+
+add_library(lz4 STATIC ${VELLUM_CPP_DIR}/third_party/lz4.c)
+target_include_directories(lz4 PUBLIC ${VELLUM_CPP_DIR})
+
+# net_protocol はソケットにも Android にも依存しないので、そのままホストでビルドできる
+add_library(vellum_net_protocol STATIC ${VELLUM_CPP_DIR}/net_protocol.cpp)
+target_include_directories(vellum_net_protocol PUBLIC ${VELLUM_CPP_DIR})
+target_link_libraries(vellum_net_protocol PUBLIC lz4)
+
+enable_testing()
+
+# テストフレームワークは使わない。assert が落ちなければ成功（Release でも assert を有効にする）
+foreach(name test_net_protocol)
+    add_executable(${name} ${name}.cpp)
+    target_link_libraries(${name} PRIVATE vellum_net_protocol)
+    add_test(NAME ${name} COMMAND ${name})
+endforeach()

@@ -13,6 +13,8 @@ struct Params {
     int image = 0;               // debug.vellum.image    画像 index
     int quad = 0;                // debug.vellum.quad     1: quad レイヤーで表示
     std::string recenter = "0";  // debug.vellum.recenter 値が変わったら再センタリング
+    std::string host;            // debug.vellum.host     QVDP サーバー。空なら静止画モード
+    int port = 9631;             // debug.vellum.port     QVDP サーバーのポート
 
     bool operator==(const Params& other) const;
     bool operator!=(const Params& other) const { return !(*this == other); }

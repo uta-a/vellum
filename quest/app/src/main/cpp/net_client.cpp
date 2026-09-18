@@ -1,0 +1,656 @@
+#include "net_client.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+
+#include "log.h"
+#include "third_party/lz4.h"
+
+namespace {
+
+constexpr int kReconnectDelayMs = 1000;  // 指数バックオフはしない
+constexpr int kConnectTimeoutMs = 3000;
+constexpr int kPollIntervalMs = 200;
+// 接続先が未設定の間は poll するだけ無駄なので長めに待つ（SetEndpoint が wake で起こす）
+constexpr int kIdlePollIntervalMs = 5000;
+// tile_hashes が 5 秒ごとに来るので、これだけ何も届かなければ相手が落ちたとみなす
+constexpr int64_t kIdleTimeoutMs = 15000;
+// 送信が進まないまま放置するとシャットダウンの join が止まるので、全体の締切を設ける
+constexpr int64_t kSendDeadlineMs = 2000;
+constexpr int64_t kStatsIntervalMs = 1000;
+// 相手が落ちている間、1 秒ごとの接続失敗ログで logcat を埋めないよう間引く
+constexpr uint64_t kConnectFailureLogInterval = 30;
+
+int64_t NowMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+int64_t NowMicros() {
+    return std::chrono::duration_cast<std::chrono::microseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+const char* TypeName(uint8_t type) {
+    switch (type) {
+        case qvdp::kTypeTileBatch: return "tile_batch";
+        case qvdp::kTypeHevcFrame: return "hevc_frame";
+        case qvdp::kTypeResendReq: return "resend_req";
+        case qvdp::kTypeConfig: return "config";
+        case qvdp::kTypeTileHashes: return "tile_hashes";
+        default: return "unknown";
+    }
+}
+
+}  // namespace
+
+bool NetClient::Init(uint32_t maxWidth, uint32_t maxHeight) {
+    maxWidth_ = maxWidth;
+    maxHeight_ = maxHeight;
+    // poll を抜けさせるための自己パイプ。接続先変更・停止・再送要求で 1 バイト書く
+    if (pipe2(wakeFds_, O_NONBLOCK | O_CLOEXEC) != 0) {
+        LOGE("pipe2 failed: %s; the network client stays disabled", strerror(errno));
+        wakeFds_[0] = -1;
+        wakeFds_[1] = -1;
+        return false;
+    }
+    LOGI("net client: LZ4 %s", LZ4_versionString());
+    available_ = true;
+    thread_ = std::thread(&NetClient::ThreadMain, this);
+    return true;
+}
+
+void NetClient::Shutdown() {
+    stop_.store(true, std::memory_order_relaxed);
+    Wake();
+    if (thread_.joinable()) {
+        thread_.join();
+    }
+    // スレッド停止後に残っている fd をすべて閉じる
+    Disconnect();
+    for (int& fd : wakeFds_) {
+        if (fd >= 0) {
+            close(fd);
+            fd = -1;
+        }
+    }
+    available_ = false;
+}
+
+void NetClient::SetEndpoint(const std::string& host, int port) {
+    {
+        std::lock_guard<std::mutex> lock(endpointMutex_);
+        if (host_ == host && port_ == port) {
+            return;
+        }
+        host_ = host;
+        port_ = port;
+        // seq も同じロックの中で進め、受信スレッドが host/port と seq をずれた組で読まないようにする
+        endpointSeq_.fetch_add(1, std::memory_order_release);
+    }
+    if (host.empty()) {
+        LOGI("net endpoint cleared; falling back to the still image mode");
+    } else {
+        LOGI("net endpoint: %s:%d", host.c_str(), port);
+    }
+    Wake();
+}
+
+NetClient::Endpoint NetClient::CurrentEndpoint() const {
+    Endpoint endpoint;
+    std::lock_guard<std::mutex> lock(endpointMutex_);
+    endpoint.seq = endpointSeq_.load(std::memory_order_acquire);
+    endpoint.host = host_;
+    endpoint.port = port_;
+    return endpoint;
+}
+
+bool NetClient::Aborted() const {
+    return stop_.load(std::memory_order_relaxed) ||
+           endpointSeq_.load(std::memory_order_acquire) != sessionSeq_;
+}
+
+bool NetClient::TakeUpdate(NetUpdate* update) {
+    std::lock_guard<std::mutex> lock(queueMutex_);
+    if (!hasConfig_) {
+        return false;
+    }
+    // 前フレームで渡したバッファを回収してから入れ替える。タイルごとの確保をここで断ち切る
+    for (NetTile& tile : update->tiles) {
+        tile.rgba.clear();
+        tilePool_.push_back(std::move(tile));
+    }
+    update->tiles.clear();
+    update->configSeq = configSeq_;
+    update->config = queuedConfig_;
+    update->tiles.swap(pending_);
+    std::fill(pendingSlot_.begin(), pendingSlot_.end(), -1);
+    return true;
+}
+
+void NetClient::RequestFullResend() {
+    fullResendRequested_.store(true, std::memory_order_relaxed);
+    Wake();
+}
+
+void NetClient::ReportApply(size_t tiles, int64_t micros) {
+    appliedTiles_.fetch_add(tiles, std::memory_order_relaxed);
+    applyMicros_.fetch_add(static_cast<uint64_t>(micros < 0 ? 0 : micros), std::memory_order_relaxed);
+}
+
+const char* NetClient::StatusText() const {
+    switch (status_.load(std::memory_order_relaxed)) {
+        case kConnecting: return "connecting";
+        case kConnected: return "connected";
+        default: return "disabled";
+    }
+}
+
+void NetClient::Wake() {
+    if (wakeFds_[1] < 0) {
+        return;
+    }
+    const uint8_t byte = 1;
+    // パイプが詰まっている＝既に起こす予定があるので、書けなくても構わない
+    const ssize_t written = write(wakeFds_[1], &byte, 1);
+    (void)written;
+}
+
+void NetClient::DrainWake() {
+    if (wakeFds_[0] < 0) {
+        return;
+    }
+    uint8_t buffer[64];
+    while (read(wakeFds_[0], buffer, sizeof(buffer)) > 0) {
+    }
+}
+
+void NetClient::WaitIdle(int timeoutMs) {
+    if (wakeFds_[0] < 0) {
+        return;
+    }
+    pollfd fd{wakeFds_[0], POLLIN, 0};
+    poll(&fd, 1, timeoutMs);
+    DrainWake();
+}
+
+void NetClient::ThreadMain() {
+    uint64_t knownSeq = 0;
+
+    while (!stop_.load(std::memory_order_relaxed)) {
+        const Endpoint endpoint = CurrentEndpoint();
+        if (endpoint.seq != knownSeq) {
+            knownSeq = endpoint.seq;
+            connectFailures_ = 0;
+        }
+        sessionSeq_ = endpoint.seq;
+        if (endpoint.host.empty()) {
+            status_.store(kDisabled, std::memory_order_relaxed);
+            WaitIdle(kIdlePollIntervalMs);
+            continue;
+        }
+
+        status_.store(kConnecting, std::memory_order_relaxed);
+        if (Connect(endpoint)) {
+            connectFailures_ = 0;
+            status_.store(kConnected, std::memory_order_relaxed);
+            RunSession();
+        } else {
+            ++connectFailures_;
+        }
+        Disconnect();
+        status_.store(kConnecting, std::memory_order_relaxed);
+        reconnectAttempts_.fetch_add(1, std::memory_order_relaxed);
+
+        // 切断しても config と最後の画面はそのまま残す（描画側は最後のフレームを出し続ける）。
+        // 同じ config で繋ぎ直せば HandleConfig 側が無視するので、再接続で黒画面を挟まない。
+        // 保留中のタイルも今の config のものなのでそのまま残す
+
+        // 接続先が変わっていれば待たずに繋ぎ直す。同じ相手なら 1 秒おきに再接続する
+        if (!stop_.load(std::memory_order_relaxed) && CurrentEndpoint().seq == endpoint.seq) {
+            WaitIdle(kReconnectDelayMs);
+        }
+    }
+    status_.store(kDisabled, std::memory_order_relaxed);
+}
+
+bool NetClient::Connect(const Endpoint& endpoint) {
+    const bool logFailure = connectFailures_ % kConnectFailureLogInterval == 0;
+
+    char portText[16];
+    snprintf(portText, sizeof(portText), "%d", endpoint.port);
+
+    addrinfo hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    addrinfo* results = nullptr;
+    // getaddrinfo は中断できないが、接続先は LAN の IP かホスト名なので長くはブロックしない
+    const int rc = getaddrinfo(endpoint.host.c_str(), portText, &hints, &results);
+    if (rc != 0 || results == nullptr) {
+        if (logFailure) {
+            // rc == 0 でも結果が空なら gai_strerror(0) が "Success" になってしまうので分ける
+            LOGW("getaddrinfo %s:%d failed: %s", endpoint.host.c_str(), endpoint.port,
+                 rc != 0 ? gai_strerror(rc) : "no address returned");
+        }
+        if (results != nullptr) {
+            freeaddrinfo(results);
+        }
+        return false;
+    }
+    // 名前解決の間に停止要求や接続先変更が入っているかもしれない
+    if (Aborted()) {
+        freeaddrinfo(results);
+        return false;
+    }
+
+    for (addrinfo* ai = results; ai != nullptr; ai = ai->ai_next) {
+        const int fd = socket(ai->ai_family, ai->ai_socktype | SOCK_CLOEXEC | SOCK_NONBLOCK, ai->ai_protocol);
+        if (fd < 0) {
+            continue;
+        }
+        bool ok = connect(fd, ai->ai_addr, ai->ai_addrlen) == 0;
+        bool woken = false;
+        if (!ok && errno == EINPROGRESS) {
+            pollfd fds[2] = {{fd, POLLOUT, 0}, {wakeFds_[0], POLLIN, 0}};
+            const int ready = poll(fds, 2, kConnectTimeoutMs);
+            DrainWake();
+            if (ready > 0 && (fds[0].revents & POLLOUT) != 0) {
+                int error = 0;
+                socklen_t length = sizeof(error);
+                ok = getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length) == 0 && error == 0;
+                if (!ok) {
+                    errno = error;
+                }
+            } else if (ready > 0 && (fds[1].revents & POLLIN) != 0) {
+                // 停止・接続先変更で起こされただけ。errno は接続の失敗理由ではない
+                woken = true;
+            } else if (ready == 0) {
+                errno = ETIMEDOUT;
+            }
+        }
+        if (ok) {
+            // タイルは小さいので、Nagle で 40ms 単位にまとめられると入力遅延がそのまま増える
+            int one = 1;
+            setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+            socket_ = fd;
+            freeaddrinfo(results);
+            LOGI("connected to %s:%d", endpoint.host.c_str(), endpoint.port);
+            return true;
+        }
+        close(fd);
+        if (woken || Aborted()) {
+            freeaddrinfo(results);
+            return false;
+        }
+        if (logFailure) {
+            LOGW("connect %s:%d failed: %s", endpoint.host.c_str(), endpoint.port, strerror(errno));
+        }
+    }
+    freeaddrinfo(results);
+    return false;
+}
+
+void NetClient::Disconnect() {
+    if (socket_ >= 0) {
+        close(socket_);
+        socket_ = -1;
+    }
+}
+
+int NetClient::WaitReadable() {
+    pollfd fds[2] = {{socket_, POLLIN, 0}, {wakeFds_[0], POLLIN, 0}};
+    const int ready = poll(fds, 2, kPollIntervalMs);
+    if (ready < 0) {
+        if (errno == EINTR) {
+            return 0;
+        }
+        LOGW("poll failed: %s", strerror(errno));
+        return -1;
+    }
+    DrainWake();
+    if (Aborted()) {
+        return -1;
+    }
+    if (!FlushRequests()) {
+        return -1;
+    }
+    LogStats(false);
+    if (ready == 0) {
+        return 0;
+    }
+    if ((fds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+        LOGI("connection closed by the peer");
+        return -1;
+    }
+    return (fds[0].revents & POLLIN) != 0 ? 1 : 0;
+}
+
+bool NetClient::ReadExact(void* buffer, size_t size) {
+    uint8_t* out = static_cast<uint8_t*>(buffer);
+    size_t done = 0;
+    int64_t lastProgressMs = NowMs();
+    // TCP は境界を保たないので、1 パケットぶんが揃うまで部分受信を繰り返し読む
+    while (done < size) {
+        const int ready = WaitReadable();
+        if (ready < 0) {
+            return false;
+        }
+        if (ready == 0) {
+            if (NowMs() - lastProgressMs > kIdleTimeoutMs) {
+                LOGW("no data for %lldms; reconnecting", static_cast<long long>(kIdleTimeoutMs));
+                return false;
+            }
+            continue;
+        }
+        const ssize_t received = recv(socket_, out + done, size - done, 0);
+        if (received == 0) {
+            LOGI("server closed the connection");
+            return false;
+        }
+        if (received < 0) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+                continue;
+            }
+            LOGW("recv failed: %s", strerror(errno));
+            return false;
+        }
+        done += static_cast<size_t>(received);
+        statsBytes_ += static_cast<uint64_t>(received);
+        lastProgressMs = NowMs();
+    }
+    return true;
+}
+
+bool NetClient::SendExact(const void* buffer, size_t size) {
+    const uint8_t* in = static_cast<const uint8_t*>(buffer);
+    size_t done = 0;
+    // 送信バッファが詰まったまま戻らないと Shutdown の join が止まるので、締切を切って諦める
+    const int64_t deadlineMs = NowMs() + kSendDeadlineMs;
+    while (done < size) {
+        // MSG_NOSIGNAL: 相手が閉じた後の send で SIGPIPE を受けてプロセスごと落ちないようにする
+        const ssize_t sent = send(socket_, in + done, size - done, MSG_NOSIGNAL);
+        if (sent > 0) {
+            done += static_cast<size_t>(sent);
+            continue;
+        }
+        if (sent < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
+            if (Aborted()) {
+                return false;
+            }
+            if (NowMs() >= deadlineMs) {
+                LOGW("send stalled for %lldms; dropping the connection",
+                     static_cast<long long>(kSendDeadlineMs));
+                return false;
+            }
+            pollfd fds[2] = {{socket_, POLLOUT, 0}, {wakeFds_[0], POLLIN, 0}};
+            if (poll(fds, 2, kPollIntervalMs) < 0 && errno != EINTR) {
+                LOGW("poll failed while sending: %s", strerror(errno));
+                return false;
+            }
+            DrainWake();
+            continue;
+        }
+        LOGW("send failed: %s", strerror(errno));
+        return false;
+    }
+    return true;
+}
+
+bool NetClient::FlushRequests() {
+    if (socket_ < 0) {
+        return true;
+    }
+    if (!fullResendRequested_.exchange(false, std::memory_order_relaxed)) {
+        return true;
+    }
+    if (SendResendRequest({})) {
+        return true;
+    }
+    // 送れなかった要求は繋ぎ直した後にもう一度送る（要求を落としたまま回り続けない）
+    fullResendRequested_.store(true, std::memory_order_relaxed);
+    return false;
+}
+
+bool NetClient::SendResendRequest(const std::vector<uint32_t>& tiles) {
+    qvdp::BuildResendReq(tiles, configValid_ ? config_.tilesX : 1, &sendScratch_);
+    if (!SendExact(sendScratch_.data(), sendScratch_.size())) {
+        return false;
+    }
+    resendRequests_.fetch_add(1, std::memory_order_relaxed);
+    LOGI("resend_req sent: count=%zu%s", tiles.size(), tiles.empty() ? " (full screen)" : "");
+    return true;
+}
+
+void NetClient::RunSession() {
+    // 復帰直後に接続した場合でも、最初の tile_batch を待たずにキーフレームを要求できるようにする
+    if (!FlushRequests()) {
+        return;
+    }
+    LogStats(true);
+
+    uint8_t headerBytes[qvdp::kHeaderSize];
+    for (;;) {
+        if (!ReadExact(headerBytes, sizeof(headerBytes))) {
+            return;
+        }
+        qvdp::PacketHeader header;
+        if (!qvdp::ParseHeader(headerBytes, sizeof(headerBytes), &header, &error_)) {
+            LOGE("%s; dropping the connection", error_.c_str());
+            return;
+        }
+
+        payload_.resize(header.payloadLen);
+        if (header.payloadLen > 0 && !ReadExact(payload_.data(), header.payloadLen)) {
+            return;
+        }
+
+        bool ok = true;
+        switch (header.type) {
+            case qvdp::kTypeConfig:
+                ok = HandleConfig(payload_.data(), payload_.size());
+                break;
+            case qvdp::kTypeTileBatch:
+                ok = HandleTileBatch(payload_.data(), payload_.size(), header.codec);
+                break;
+            case qvdp::kTypeTileHashes:
+                ok = HandleTileHashes(payload_.data(), payload_.size());
+                break;
+            default:
+                // hevc_frame（フェーズ4）や将来の型は読み飛ばす。payload は上限内なので安全
+                LOGW("ignoring packet type %u (%s) with %u bytes", header.type, TypeName(header.type),
+                     header.payloadLen);
+                break;
+        }
+        if (!ok) {
+            return;
+        }
+    }
+}
+
+bool NetClient::HandleConfig(const uint8_t* payload, size_t size) {
+    qvdp::ScreenConfig config;
+    if (!qvdp::ParseConfig(payload, size, maxWidth_, maxHeight_, &config, &error_)) {
+        LOGE("%s; dropping the connection", error_.c_str());
+        return false;
+    }
+    // 同じ内容の config は無視する。再接続のたびに作り直すと画面が一瞬黒くなるうえ、
+    // サーバーが config を連投してきた場合に swapchain の作り直しが止まらなくなる
+    if (configValid_ && config == config_) {
+        return true;
+    }
+
+    config_ = config;
+    configValid_ = true;
+    const size_t tileCount = config.TileCount();
+    tileHashes_.assign(tileCount, 0);
+    tileValid_.assign(tileCount, 0);
+    scratch_.assign(static_cast<size_t>(config.tileSize) * config.tileSize * 4, 0);
+
+    {
+        std::lock_guard<std::mutex> lock(queueMutex_);
+        hasConfig_ = true;
+        ++configSeq_;
+        queuedConfig_ = config;
+        // 前の構成で積んだタイルは座標の意味が変わるので捨てる
+        for (NetTile& tile : pending_) {
+            tile.rgba.clear();
+            tilePool_.push_back(std::move(tile));
+        }
+        pending_.clear();
+        pendingSlot_.assign(tileCount, -1);
+    }
+    LOGI("config: %dx%d tile=%d tiles=%dx%d (seq=%llu)", config.width, config.height, config.tileSize,
+         config.tilesX, config.tilesY, static_cast<unsigned long long>(configSeq_));
+    return true;
+}
+
+void NetClient::QueueSink::OnTile(int tileX, int tileY, int width, int height, const uint8_t* bgra,
+                                  size_t bytes) {
+    // ハッシュは仕様どおり「タイルの生バイト列」＝ BGRA のまま、RGBA へ直す前に取る
+    const size_t index = static_cast<size_t>(tileY) * owner_->config_.tilesX + tileX;
+    owner_->tileHashes_[index] = qvdp::Fnv1a(bgra, bytes);
+    owner_->tileValid_[index] = 1;
+    owner_->PushTile(tileX, tileY, width, height, bgra);
+}
+
+bool NetClient::HandleTileBatch(const uint8_t* payload, size_t size, uint8_t codec) {
+    if (!configValid_) {
+        LOGE("tile_batch before config; dropping the connection");
+        return false;
+    }
+    const int64_t start = NowMicros();
+    QueueSink sink(this);
+    uint32_t tileCount = 0;
+    const bool ok = qvdp::ParseTileBatch(payload, size, codec, config_, scratch_.data(), scratch_.size(),
+                                         &sink, &tileCount, &error_);
+    statsTileMicros_ += static_cast<uint64_t>(NowMicros() - start);
+    if (!ok) {
+        LOGE("%s; dropping the connection", error_.c_str());
+        return false;
+    }
+    statsTiles_ += tileCount;
+    receivedTiles_.fetch_add(tileCount, std::memory_order_relaxed);
+    return true;
+}
+
+bool NetClient::HandleTileHashes(const uint8_t* payload, size_t size) {
+    if (!configValid_) {
+        LOGE("tile_hashes before config; dropping the connection");
+        return false;
+    }
+    const size_t tileCount = tileHashes_.size();
+    if (!qvdp::ParseTileHashes(payload, size, tileCount, &hashScratch_, &error_)) {
+        LOGE("%s; dropping the connection", error_.c_str());
+        return false;
+    }
+
+    std::vector<uint32_t> mismatched;
+    for (size_t i = 0; i < tileCount; ++i) {
+        // まだ受け取っていないタイルも取りこぼしとして再要求する
+        if (tileValid_[i] == 0 || tileHashes_[i] != hashScratch_[i]) {
+            mismatched.push_back(static_cast<uint32_t>(i));
+        }
+    }
+    if (mismatched.empty()) {
+        return true;
+    }
+    LOGI("tile_hashes: %zu/%zu tiles differ", mismatched.size(), tileCount);
+    // 大半が食い違うなら個別に並べるより全画面再送のほうが小さい
+    if (mismatched.size() * 2 > tileCount) {
+        mismatched.clear();
+    }
+    // 再要求したタイルのハッシュはそのまま残す。届かなければ次の tile_hashes でまた要求する
+    return SendResendRequest(mismatched);
+}
+
+void NetClient::PushTile(int tileX, int tileY, int width, int height, const uint8_t* bgra) {
+    std::lock_guard<std::mutex> lock(queueMutex_);
+    const size_t index = static_cast<size_t>(tileY) * config_.tilesX + tileX;
+    if (index >= pendingSlot_.size()) {
+        return;
+    }
+    // 同じタイルが 2 回来たら新しい方で置き換える。保留キューは最大でも画面 1 枚ぶんに収まる
+    int32_t slot = pendingSlot_[index];
+    if (slot < 0) {
+        slot = static_cast<int32_t>(pending_.size());
+        pendingSlot_[index] = slot;
+        if (tilePool_.empty()) {
+            pending_.emplace_back();
+        } else {
+            // レンダースレッドから返ってきたバッファを使い回し、タイルごとの確保をなくす
+            pending_.push_back(std::move(tilePool_.back()));
+            tilePool_.pop_back();
+        }
+    }
+
+    NetTile& tile = pending_[static_cast<size_t>(slot)];
+    tile.x = tileX;
+    tile.y = tileY;
+    tile.width = width;
+    tile.height = height;
+    tile.rgba.resize(static_cast<size_t>(width) * height * 4);
+
+    // BGRA・上から下の行順で届くので、RGBA・GL のテクスチャ行順（下から上）へ 1 回の走査で直す。
+    // GL_EXT_texture_format_BGRA8888 があっても GL_BGRA_EXT を TexSubImage2D の format に使えるのは
+    // テクスチャの内部フォーマットが GL_BGRA_EXT のときだけで、OpenXR の swapchain は
+    // GL_SRGB8_ALPHA8 / GL_RGBA8 なので使えない。よって受信スレッド側で並べ替える
+    const size_t rowBytes = static_cast<size_t>(width) * 4;
+    for (int row = 0; row < height; ++row) {
+        const uint8_t* src = bgra + static_cast<size_t>(row) * rowBytes;
+        uint8_t* dst = tile.rgba.data() + static_cast<size_t>(height - 1 - row) * rowBytes;
+        for (int x = 0; x < width; ++x) {
+            dst[x * 4 + 0] = src[x * 4 + 2];
+            dst[x * 4 + 1] = src[x * 4 + 1];
+            dst[x * 4 + 2] = src[x * 4 + 0];
+            // デスクトップキャプチャのアルファは信用できないので不透明に固定する
+            dst[x * 4 + 3] = 255;
+        }
+    }
+}
+
+void NetClient::LogStats(bool reset) {
+    const int64_t now = NowMs();
+    if (reset) {
+        nextStatsLogMs_ = now + kStatsIntervalMs;
+        statsTiles_ = 0;
+        statsBytes_ = 0;
+        statsTileMicros_ = 0;
+        appliedTiles_.exchange(0, std::memory_order_relaxed);
+        applyMicros_.exchange(0, std::memory_order_relaxed);
+        return;
+    }
+    if (now < nextStatsLogMs_) {
+        return;
+    }
+    nextStatsLogMs_ = now + kStatsIntervalMs;
+
+    const uint64_t applied = appliedTiles_.exchange(0, std::memory_order_relaxed);
+    const uint64_t applyMicros = applyMicros_.exchange(0, std::memory_order_relaxed);
+    // 何も動いていない間はログを埋めない
+    if (statsTiles_ == 0 && statsBytes_ == 0 && applied == 0) {
+        return;
+    }
+    // tile_cpu は展開・ハッシュ・RGBA 変換（受信スレッド）、apply は GL へのアップロード（レンダースレッド）
+    LOGI("net: tiles=%llu/s bytes=%llu/s (%.2fMbps) tile_cpu=%.2fms apply=%.2fms/%llu tiles "
+         "reconnect_attempts=%llu",
+         static_cast<unsigned long long>(statsTiles_), static_cast<unsigned long long>(statsBytes_),
+         static_cast<double>(statsBytes_) * 8.0 / 1e6, static_cast<double>(statsTileMicros_) / 1000.0,
+         static_cast<double>(applyMicros) / 1000.0, static_cast<unsigned long long>(applied),
+         static_cast<unsigned long long>(reconnectAttempts_.load(std::memory_order_relaxed)));
+    statsTiles_ = 0;
+    statsBytes_ = 0;
+    statsTileMicros_ = 0;
+}

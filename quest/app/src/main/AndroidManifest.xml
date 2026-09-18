@@ -10,6 +10,11 @@
     <uses-permission android:name="org.khronos.openxr.permission.OPENXR" />
     <uses-permission android:name="org.khronos.openxr.permission.OPENXR_SYSTEM" />
 
+    <!-- QVDP（映像転送）で PC 側サーバーへ TCP 接続するため。
+         受信モードはアプリの本来の機能なので、リリースビルドでも外さない。
+         接続先は debug.vellum.host を明示的に設定したときだけで、既定では一切通信しない -->
+    <uses-permission android:name="android.permission.INTERNET" />
+
     <queries>
         <provider android:authorities="org.khronos.openxr.runtime_broker;org.khronos.openxr.system_runtime_broker" />
         <intent>

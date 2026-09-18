@@ -1,0 +1,516 @@
+// Quest 側の受信パス（ヘッダ・config・tile_batch・tile_hashes の解析）を、
+// ソケットなしでホスト上から検証する。untrusted なバイト列を弾けることが主目的
+#undef NDEBUG
+#include <cassert>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include "net_protocol.h"
+#include "third_party/lz4.h"
+
+using namespace qvdp;
+
+namespace {
+
+// 1280x800 / 64px タイル = 20x13。最下段だけ高さ 32px（仕様の例と同じ）
+constexpr int kWidth = 1280;
+constexpr int kHeight = 800;
+constexpr int kTileSize = 64;
+constexpr int kTilesX = 20;
+constexpr int kTilesY = 13;
+
+ScreenConfig MakeConfig() {
+    ScreenConfig config;
+    config.width = kWidth;
+    config.height = kHeight;
+    config.tileSize = kTileSize;
+    config.tilesX = kTilesX;
+    config.tilesY = kTilesY;
+    return config;
+}
+
+void AppendU16(std::vector<uint8_t>* out, uint16_t value) {
+    out->push_back(static_cast<uint8_t>(value & 0xff));
+    out->push_back(static_cast<uint8_t>(value >> 8));
+}
+
+void AppendU32(std::vector<uint8_t>* out, uint32_t value) {
+    for (int i = 0; i < 4; ++i) {
+        out->push_back(static_cast<uint8_t>((value >> (i * 8)) & 0xff));
+    }
+}
+
+std::vector<uint8_t> MakeHeaderBytes(uint8_t type, uint8_t codec, uint32_t payloadLen, uint32_t screenId,
+                                     uint16_t frameSeq) {
+    std::vector<uint8_t> bytes;
+    AppendU32(&bytes, kMagic);
+    bytes.push_back(type);
+    bytes.push_back(codec);
+    AppendU16(&bytes, frameSeq);
+    AppendU32(&bytes, payloadLen);
+    AppendU32(&bytes, screenId);
+    return bytes;
+}
+
+std::vector<uint8_t> MakeConfigPayload(uint16_t width, uint16_t height, uint16_t tileSize,
+                                       uint16_t tilesX, uint16_t tilesY) {
+    std::vector<uint8_t> payload;
+    AppendU16(&payload, width);
+    AppendU16(&payload, height);
+    AppendU16(&payload, tileSize);
+    AppendU16(&payload, tilesX);
+    AppendU16(&payload, tilesY);
+    AppendU16(&payload, 0);  // reserved
+    return payload;
+}
+
+// 中身が分かるダミーの BGRA タイル
+std::vector<uint8_t> MakeTilePixels(int width, int height, uint8_t seed) {
+    std::vector<uint8_t> pixels(static_cast<size_t>(width) * height * 4);
+    for (size_t i = 0; i < pixels.size(); ++i) {
+        pixels[i] = static_cast<uint8_t>(seed + i * 7);
+    }
+    return pixels;
+}
+
+std::vector<uint8_t> Lz4Compress(const std::vector<uint8_t>& raw) {
+    std::vector<uint8_t> compressed(static_cast<size_t>(LZ4_compressBound(static_cast<int>(raw.size()))));
+    const int size = LZ4_compress_default(reinterpret_cast<const char*>(raw.data()),
+                                          reinterpret_cast<char*>(compressed.data()),
+                                          static_cast<int>(raw.size()), static_cast<int>(compressed.size()));
+    assert(size > 0);
+    compressed.resize(static_cast<size_t>(size));
+    return compressed;
+}
+
+void AppendTileEntry(std::vector<uint8_t>* payload, uint16_t tileX, uint16_t tileY,
+                     const std::vector<uint8_t>& data) {
+    AppendU16(payload, tileX);
+    AppendU16(payload, tileY);
+    AppendU32(payload, static_cast<uint32_t>(data.size()));
+    payload->insert(payload->end(), data.begin(), data.end());
+}
+
+struct RecordedTile {
+    int x = 0;
+    int y = 0;
+    int width = 0;
+    int height = 0;
+    std::vector<uint8_t> bgra;
+};
+
+class RecordingSink : public TileSink {
+public:
+    void OnTile(int tileX, int tileY, int width, int height, const uint8_t* bgra, size_t bytes) override {
+        RecordedTile tile;
+        tile.x = tileX;
+        tile.y = tileY;
+        tile.width = width;
+        tile.height = height;
+        tile.bgra.assign(bgra, bgra + bytes);
+        tiles.push_back(std::move(tile));
+    }
+
+    std::vector<RecordedTile> tiles;
+};
+
+std::vector<uint8_t> MakeScratch() {
+    return std::vector<uint8_t>(static_cast<size_t>(kTileSize) * kTileSize * 4);
+}
+
+// 弾けたことだけでなく、想定した理由で弾けているかも確かめる
+// （別の検証にたまたま引っかかって通ってしまうのを防ぐ）
+void AssertRejected(bool ok, const std::string& error, const char* expected) {
+    assert(!ok);
+    if (error.find(expected) == std::string::npos) {
+        std::printf("expected an error containing \"%s\" but got \"%s\"\n", expected, error.c_str());
+        std::fflush(stdout);
+    }
+    assert(error.find(expected) != std::string::npos);
+}
+
+void TestPayloadReader() {
+    const uint8_t data[8] = {0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08};
+    PayloadReader reader(data, sizeof(data));
+    assert(reader.remaining() == 8);
+
+    uint16_t u16 = 0;
+    assert(reader.U16(&u16) && u16 == 0x0201);
+    uint32_t u32 = 0;
+    assert(reader.U32(&u32) && u32 == 0x06050403u);
+    assert(reader.remaining() == 2);
+
+    // 残り 2 バイトに 4 バイトは入らない。失敗しても位置は進まない
+    assert(!reader.U32(&u32));
+    assert(reader.remaining() == 2);
+    const uint8_t* bytes = nullptr;
+    assert(!reader.Bytes(3, &bytes));
+    assert(reader.Bytes(2, &bytes) && bytes[0] == 0x07 && bytes[1] == 0x08);
+    assert(reader.remaining() == 0);
+    assert(!reader.U16(&u16));
+
+    // 空でも壊れない
+    PayloadReader empty(nullptr, 0);
+    assert(empty.remaining() == 0);
+    assert(!empty.U16(&u16));
+}
+
+void TestFnv1a() {
+    // FNV-1a 32bit の既知の値。サーバー側と実装がずれたらここで気づける
+    assert(Fnv1a(nullptr, 0) == 2166136261u);
+    const char* text = "a";
+    assert(Fnv1a(reinterpret_cast<const uint8_t*>(text), 1) == 0xe40c292cu);
+    const char* foobar = "foobar";
+    assert(Fnv1a(reinterpret_cast<const uint8_t*>(foobar), 6) == 0xbf9cf968u);
+}
+
+void TestHeader() {
+    std::string error;
+    PacketHeader header;
+
+    const std::vector<uint8_t> good = MakeHeaderBytes(kTypeTileBatch, kCodecLz4, 1234, 0, 0x4321);
+    assert(good.size() == kHeaderSize);
+    assert(ParseHeader(good.data(), good.size(), &header, &error));
+    assert(header.type == kTypeTileBatch);
+    assert(header.codec == kCodecLz4);
+    assert(header.frameSeq == 0x4321);
+    assert(header.payloadLen == 1234);
+    assert(header.screenId == 0);
+
+    // 16 バイトに満たない
+    AssertRejected(ParseHeader(good.data(), kHeaderSize - 1, &header, &error), error, "header is");
+
+    // magic 不一致
+    std::vector<uint8_t> broken = good;
+    broken[0] = 'X';
+    AssertRejected(ParseHeader(broken.data(), broken.size(), &header, &error), error, "bad magic");
+
+    // payload_len が 32MiB 超え。ちょうど 32MiB は通す
+    const std::vector<uint8_t> over = MakeHeaderBytes(kTypeTileBatch, kCodecRaw, kMaxPayload + 1, 0, 0);
+    AssertRejected(ParseHeader(over.data(), over.size(), &header, &error), error, "payload_len");
+    const std::vector<uint8_t> limit = MakeHeaderBytes(kTypeTileBatch, kCodecRaw, kMaxPayload, 0, 0);
+    assert(ParseHeader(limit.data(), limit.size(), &header, &error));
+
+    // 未知の codec
+    const std::vector<uint8_t> codec = MakeHeaderBytes(kTypeTileBatch, 2, 0, 0, 0);
+    AssertRejected(ParseHeader(codec.data(), codec.size(), &header, &error), error, "unknown codec");
+
+    // screen_id は v1 では 0 のみ
+    const std::vector<uint8_t> screen = MakeHeaderBytes(kTypeTileBatch, kCodecRaw, 0, 1, 0);
+    AssertRejected(ParseHeader(screen.data(), screen.size(), &header, &error), error, "screen_id");
+
+    // 未知の type はヘッダとしては妥当（呼び出し側が読み飛ばす）
+    const std::vector<uint8_t> hevc = MakeHeaderBytes(kTypeHevcFrame, kCodecRaw, 16, 0, 0);
+    assert(ParseHeader(hevc.data(), hevc.size(), &header, &error));
+    assert(header.type == kTypeHevcFrame);
+}
+
+void TestConfig() {
+    std::string error;
+    ScreenConfig config;
+
+    const std::vector<uint8_t> good = MakeConfigPayload(kWidth, kHeight, kTileSize, kTilesX, kTilesY);
+    assert(good.size() == kConfigPayloadSize);
+    assert(ParseConfig(good.data(), good.size(), 0, 0, &config, &error));
+    assert(config == MakeConfig());
+    assert(config.TileCount() == 260);
+    // 端のタイルは切り詰められる。1280x800 では最下段だけ高さ 32px
+    assert(config.TileWidth(0) == 64 && config.TileWidth(kTilesX - 1) == 64);
+    assert(config.TileHeight(0) == 64 && config.TileHeight(kTilesY - 1) == 32);
+
+    // payload 長が 12 バイトちょうどでない
+    AssertRejected(ParseConfig(good.data(), good.size() - 1, 0, 0, &config, &error), error,
+                   "config payload is");
+    std::vector<uint8_t> longer = good;
+    longer.push_back(0);
+    AssertRejected(ParseConfig(longer.data(), longer.size(), 0, 0, &config, &error), error,
+                   "config payload is");
+
+    // tiles が width/height と tile_size から算出した値と食い違う
+    const std::vector<uint8_t> badX = MakeConfigPayload(kWidth, kHeight, kTileSize, 19, kTilesY);
+    AssertRejected(ParseConfig(badX.data(), badX.size(), 0, 0, &config, &error), error,
+                   "config tiles 19x13");
+    const std::vector<uint8_t> badY = MakeConfigPayload(kWidth, kHeight, kTileSize, kTilesX, 12);
+    AssertRejected(ParseConfig(badY.data(), badY.size(), 0, 0, &config, &error), error,
+                   "config tiles 20x12");
+    // 切り上げなので 13（12.5 の切り上げ）が正しい。14 も弾く
+    const std::vector<uint8_t> badY2 = MakeConfigPayload(kWidth, kHeight, kTileSize, kTilesX, 14);
+    AssertRejected(ParseConfig(badY2.data(), badY2.size(), 0, 0, &config, &error), error,
+                   "config tiles 20x14");
+
+    // 0 サイズ
+    const std::vector<uint8_t> zero = MakeConfigPayload(0, 0, kTileSize, 0, 0);
+    AssertRejected(ParseConfig(zero.data(), zero.size(), 0, 0, &config, &error), error, "out of range");
+
+    // tile_size が範囲外
+    const std::vector<uint8_t> tiny = MakeConfigPayload(kWidth, kHeight, 4, 320, 200);
+    AssertRejected(ParseConfig(tiny.data(), tiny.size(), 0, 0, &config, &error), error,
+                   "tile_size 4 is out of range");
+    const std::vector<uint8_t> huge = MakeConfigPayload(kWidth, kHeight, 512, 3, 2);
+    AssertRejected(ParseConfig(huge.data(), huge.size(), 0, 0, &config, &error), error,
+                   "tile_size 512 is out of range");
+
+    // ランタイムの maxSwapchainImage を超える
+    AssertRejected(ParseConfig(good.data(), good.size(), 1024, 1024, &config, &error), error,
+                   "limit 1024x1024");
+    assert(ParseConfig(good.data(), good.size(), 2048, 2048, &config, &error));
+
+    // 総ピクセル数の上限（16M px）。8192x8192 は超える
+    const std::vector<uint8_t> big = MakeConfigPayload(8192, 8192, 64, 128, 128);
+    AssertRejected(ParseConfig(big.data(), big.size(), 0, 0, &config, &error), error, "pixel limit");
+}
+
+void TestTileBatchRoundTrip() {
+    const ScreenConfig config = MakeConfig();
+    std::vector<uint8_t> scratch = MakeScratch();
+    std::string error;
+
+    const std::vector<uint8_t> full = MakeTilePixels(64, 64, 3);
+    const std::vector<uint8_t> edge = MakeTilePixels(64, 32, 91);
+
+    // raw と lz4 を混ぜずに 1 パケットずつ確かめる（codec はヘッダで 1 つだけ決まるため）
+    std::vector<uint8_t> payload;
+    AppendU32(&payload, 2);
+    AppendTileEntry(&payload, 0, 0, full);
+    AppendTileEntry(&payload, 19, 12, edge);
+
+    RecordingSink sink;
+    uint32_t count = 0;
+    assert(ParseTileBatch(payload.data(), payload.size(), kCodecRaw, config, scratch.data(),
+                          scratch.size(), &sink, &count, &error));
+    assert(count == 2);
+    assert(sink.tiles.size() == 2);
+    assert(sink.tiles[0].x == 0 && sink.tiles[0].y == 0);
+    assert(sink.tiles[0].width == 64 && sink.tiles[0].height == 64);
+    assert(sink.tiles[0].bgra == full);
+    // 最下段は高さ 32px に切り詰められる
+    assert(sink.tiles[1].x == 19 && sink.tiles[1].y == 12);
+    assert(sink.tiles[1].width == 64 && sink.tiles[1].height == 32);
+    assert(sink.tiles[1].bgra == edge);
+
+    // LZ4 でも展開後が生バイト列と一致する
+    std::vector<uint8_t> lz4Payload;
+    AppendU32(&lz4Payload, 2);
+    AppendTileEntry(&lz4Payload, 5, 7, Lz4Compress(full));
+    AppendTileEntry(&lz4Payload, 0, 12, Lz4Compress(edge));
+
+    RecordingSink lz4Sink;
+    assert(ParseTileBatch(lz4Payload.data(), lz4Payload.size(), kCodecLz4, config, scratch.data(),
+                          scratch.size(), &lz4Sink, &count, &error));
+    assert(count == 2);
+    assert(lz4Sink.tiles.size() == 2);
+    assert(lz4Sink.tiles[0].bgra == full);
+    assert(lz4Sink.tiles[1].bgra == edge);
+    // ハッシュは展開後の生バイト列に対して取る
+    assert(Fnv1a(lz4Sink.tiles[0].bgra.data(), lz4Sink.tiles[0].bgra.size()) ==
+           Fnv1a(full.data(), full.size()));
+
+    // タイル 0 個の batch も形としては妥当
+    std::vector<uint8_t> empty;
+    AppendU32(&empty, 0);
+    RecordingSink emptySink;
+    assert(ParseTileBatch(empty.data(), empty.size(), kCodecRaw, config, scratch.data(), scratch.size(),
+                          &emptySink, &count, &error));
+    assert(count == 0 && emptySink.tiles.empty());
+}
+
+void TestTileBatchRejectsBadInput() {
+    const ScreenConfig config = MakeConfig();
+    std::vector<uint8_t> scratch = MakeScratch();
+    std::string error;
+    uint32_t count = 0;
+    RecordingSink sink;
+
+    const std::vector<uint8_t> full = MakeTilePixels(64, 64, 11);
+
+    std::vector<uint8_t> base;
+    AppendU32(&base, 1);
+    AppendTileEntry(&base, 3, 4, full);
+    assert(ParseTileBatch(base.data(), base.size(), kCodecRaw, config, scratch.data(), scratch.size(),
+                          &sink, &count, &error));
+
+    // payload が tile_count にも足りない
+    AssertRejected(ParseTileBatch(base.data(), 3, kCodecRaw, config, scratch.data(), scratch.size(),
+                                  &sink, &count, &error),
+                   error, "expected at least 4");
+
+    // tile_count の水増し。1 タイル最小 9 バイトで上限を与えるので、確保する前に弾く
+    std::vector<uint8_t> inflated = base;
+    inflated[0] = 0xff;
+    inflated[1] = 0xff;
+    inflated[2] = 0xff;
+    inflated[3] = 0xff;
+    AssertRejected(ParseTileBatch(inflated.data(), inflated.size(), kCodecRaw, config, scratch.data(),
+                                  scratch.size(), &sink, &count, &error),
+                   error, "does not fit in");
+
+    // 上限チェックは通るが、2 枚目のエントリが途中で切れている
+    std::vector<uint8_t> shortCount = base;
+    shortCount[0] = 2;
+    // 8 バイトのエントリヘッダに満たない端切れを足す（1 枚目が大きいので tile_count の上限は通る）
+    shortCount.resize(shortCount.size() + 5, 0);
+    AssertRejected(ParseTileBatch(shortCount.data(), shortCount.size(), kCodecRaw, config,
+                                  scratch.data(), scratch.size(), &sink, &count, &error),
+                   error, "entry 1");
+
+    // tile_x / tile_y が範囲外
+    std::vector<uint8_t> badX = base;
+    badX[4] = kTilesX;  // tile_x = 20
+    badX[5] = 0;
+    AssertRejected(ParseTileBatch(badX.data(), badX.size(), kCodecRaw, config, scratch.data(),
+                                  scratch.size(), &sink, &count, &error),
+                   error, "tile (20, 4) is outside");
+    std::vector<uint8_t> badY = base;
+    badY[6] = kTilesY;  // tile_y = 13
+    badY[7] = 0;
+    AssertRejected(ParseTileBatch(badY.data(), badY.size(), kCodecRaw, config, scratch.data(),
+                                  scratch.size(), &sink, &count, &error),
+                   error, "tile (3, 13) is outside");
+    std::vector<uint8_t> hugeX = base;
+    hugeX[4] = 0xff;
+    hugeX[5] = 0xff;
+    AssertRejected(ParseTileBatch(hugeX.data(), hugeX.size(), kCodecRaw, config, scratch.data(),
+                                  scratch.size(), &sink, &count, &error),
+                   error, "tile (65535, 4) is outside");
+
+    // data_len = 0
+    std::vector<uint8_t> zeroLen;
+    AppendU32(&zeroLen, 1);
+    AppendTileEntry(&zeroLen, 0, 0, {});
+    zeroLen.resize(zeroLen.size() + 8, 0);  // 長さで弾かれないよう余白を足す
+    AssertRejected(ParseTileBatch(zeroLen.data(), zeroLen.size(), kCodecRaw, config, scratch.data(),
+                                  scratch.size(), &sink, &count, &error),
+                   error, "data_len 0");
+
+    // data_len が payload の残りを超える
+    std::vector<uint8_t> overLen = base;
+    overLen[8] = 0xff;
+    overLen[9] = 0xff;
+    overLen[10] = 0xff;
+    overLen[11] = 0x00;
+    AssertRejected(ParseTileBatch(overLen.data(), overLen.size(), kCodecRaw, config, scratch.data(),
+                                  scratch.size(), &sink, &count, &error),
+                   error, "does not fit in the payload");
+
+    // raw なのに生バイト数と違う
+    std::vector<uint8_t> shortRaw;
+    AppendU32(&shortRaw, 1);
+    AppendTileEntry(&shortRaw, 0, 0, MakeTilePixels(64, 63, 5));
+    AssertRejected(ParseTileBatch(shortRaw.data(), shortRaw.size(), kCodecRaw, config, scratch.data(),
+                                  scratch.size(), &sink, &count, &error),
+                   error, "raw tile (0, 0) is 16128 bytes (expected 16384)");
+
+    // LZ4 の展開後サイズが生バイト数と一致しない（64x64 のはずが 64x63 ぶん）
+    std::vector<uint8_t> shortLz4;
+    AppendU32(&shortLz4, 1);
+    AppendTileEntry(&shortLz4, 0, 0, Lz4Compress(MakeTilePixels(64, 63, 5)));
+    AssertRejected(ParseTileBatch(shortLz4.data(), shortLz4.size(), kCodecLz4, config, scratch.data(),
+                                  scratch.size(), &sink, &count, &error),
+                   error, "decompressed to 16128 bytes (expected 16384)");
+
+    // 展開後が大きすぎる場合も、展開先の容量が生バイト数ちょうどなので失敗する
+    std::vector<uint8_t> longLz4;
+    AppendU32(&longLz4, 1);
+    AppendTileEntry(&longLz4, 0, 12, Lz4Compress(MakeTilePixels(64, 64, 5)));  // 最下段は 32px
+    AssertRejected(ParseTileBatch(longLz4.data(), longLz4.size(), kCodecLz4, config, scratch.data(),
+                                  scratch.size(), &sink, &count, &error),
+                   error, "lz4 tile (0, 12)");
+
+    // LZ4 として壊れているデータ
+    std::vector<uint8_t> garbage(64, 0xcd);
+    std::vector<uint8_t> brokenLz4;
+    AppendU32(&brokenLz4, 1);
+    AppendTileEntry(&brokenLz4, 0, 0, garbage);
+    AssertRejected(ParseTileBatch(brokenLz4.data(), brokenLz4.size(), kCodecLz4, config, scratch.data(),
+                                  scratch.size(), &sink, &count, &error),
+                   error, "lz4 tile (0, 0)");
+
+    // 末尾に余りがある
+    std::vector<uint8_t> trailing = base;
+    trailing.push_back(0);
+    AssertRejected(ParseTileBatch(trailing.data(), trailing.size(), kCodecRaw, config, scratch.data(),
+                                  scratch.size(), &sink, &count, &error),
+                   error, "trailing bytes");
+
+    // 展開先バッファが足りないときは 1 バイトも書かずに弾く
+    AssertRejected(ParseTileBatch(base.data(), base.size(), kCodecLz4, config, scratch.data(), 16, &sink,
+                                  &count, &error),
+                   error, "scratch buffer is too small");
+}
+
+void TestTileHashes() {
+    std::string error;
+    const size_t tileCount = MakeConfig().TileCount();
+
+    std::vector<uint8_t> payload;
+    AppendU32(&payload, static_cast<uint32_t>(tileCount));
+    for (size_t i = 0; i < tileCount; ++i) {
+        AppendU32(&payload, static_cast<uint32_t>(i) * 2654435761u);
+    }
+
+    std::vector<uint32_t> hashes;
+    assert(ParseTileHashes(payload.data(), payload.size(), tileCount, &hashes, &error));
+    assert(hashes.size() == tileCount);
+    for (size_t i = 0; i < tileCount; ++i) {
+        assert(hashes[i] == static_cast<uint32_t>(i) * 2654435761u);
+    }
+
+    // 長さが count と合わない
+    AssertRejected(ParseTileHashes(payload.data(), payload.size() - 1, tileCount, &hashes, &error), error,
+                   "tile_hashes payload is");
+    // count がタイル総数と違う
+    std::vector<uint8_t> badCount = payload;
+    badCount[0] = 0;
+    badCount[1] = 0;
+    AssertRejected(ParseTileHashes(badCount.data(), badCount.size(), tileCount, &hashes, &error), error,
+                   "does not match the 260 tile grid");
+    // payload が短すぎる
+    AssertRejected(ParseTileHashes(payload.data(), 3, tileCount, &hashes, &error), error,
+                   "tile_hashes payload is");
+}
+
+void TestBuildResendReq() {
+    std::vector<uint8_t> packet;
+    std::string error;
+    PacketHeader header;
+
+    // count=0 は全画面再送
+    BuildResendReq({}, kTilesX, &packet);
+    assert(packet.size() == kHeaderSize + 4);
+    assert(ParseHeader(packet.data(), packet.size(), &header, &error));
+    assert(header.type == kTypeResendReq);
+    assert(header.codec == kCodecRaw);
+    assert(header.screenId == 0);
+    assert(header.payloadLen == 4);
+    assert(GetU32(packet.data() + kHeaderSize) == 0);
+
+    // タイル番号（行優先）から tile_x / tile_y に展開する
+    const std::vector<uint32_t> tiles = {0, 19, 20, 12 * kTilesX + 19};
+    BuildResendReq(tiles, kTilesX, &packet);
+    assert(ParseHeader(packet.data(), packet.size(), &header, &error));
+    assert(header.payloadLen == 4 + tiles.size() * 4);
+    assert(packet.size() == kHeaderSize + header.payloadLen);
+    assert(GetU32(packet.data() + kHeaderSize) == tiles.size());
+    const uint8_t* entries = packet.data() + kHeaderSize + 4;
+    assert(GetU16(entries + 0) == 0 && GetU16(entries + 2) == 0);
+    assert(GetU16(entries + 4) == 19 && GetU16(entries + 6) == 0);
+    assert(GetU16(entries + 8) == 0 && GetU16(entries + 10) == 1);
+    assert(GetU16(entries + 12) == 19 && GetU16(entries + 14) == 12);
+}
+
+}  // namespace
+
+int main() {
+    TestPayloadReader();
+    TestFnv1a();
+    TestHeader();
+    TestConfig();
+    TestTileBatchRoundTrip();
+    TestTileBatchRejectsBadInput();
+    TestTileHashes();
+    TestBuildResendReq();
+    std::printf("test_net_protocol: ok\n");
+    return 0;
+}

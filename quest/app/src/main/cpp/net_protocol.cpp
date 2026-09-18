@@ -1,0 +1,247 @@
+#include "net_protocol.h"
+
+#include <cstdarg>
+#include <cstdio>
+
+#include "third_party/lz4.h"
+
+namespace qvdp {
+namespace {
+
+// 常に false を返す。呼び出し側が `return Fail(error, ...)` と書けるようにしてある
+bool Fail(std::string* error, const char* format, ...) {
+    if (error == nullptr) {
+        return false;
+    }
+    char buffer[192];
+    va_list args;
+    va_start(args, format);
+    vsnprintf(buffer, sizeof(buffer), format, args);
+    va_end(args);
+    *error = buffer;
+    return false;
+}
+
+}  // namespace
+
+uint16_t GetU16(const uint8_t* p) {
+    return static_cast<uint16_t>(p[0] | (p[1] << 8));
+}
+
+uint32_t GetU32(const uint8_t* p) {
+    return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+}
+
+void PutU16(uint8_t* p, uint16_t value) {
+    p[0] = static_cast<uint8_t>(value & 0xff);
+    p[1] = static_cast<uint8_t>(value >> 8);
+}
+
+void PutU32(uint8_t* p, uint32_t value) {
+    p[0] = static_cast<uint8_t>(value & 0xff);
+    p[1] = static_cast<uint8_t>((value >> 8) & 0xff);
+    p[2] = static_cast<uint8_t>((value >> 16) & 0xff);
+    p[3] = static_cast<uint8_t>((value >> 24) & 0xff);
+}
+
+uint32_t Fnv1a(const uint8_t* data, size_t size) {
+    uint32_t hash = 2166136261u;
+    for (size_t i = 0; i < size; ++i) {
+        hash ^= data[i];
+        hash *= 16777619u;
+    }
+    return hash;
+}
+
+bool PayloadReader::U16(uint16_t* out) {
+    const uint8_t* p = nullptr;
+    if (!Bytes(2, &p)) {
+        return false;
+    }
+    *out = GetU16(p);
+    return true;
+}
+
+bool PayloadReader::U32(uint32_t* out) {
+    const uint8_t* p = nullptr;
+    if (!Bytes(4, &p)) {
+        return false;
+    }
+    *out = GetU32(p);
+    return true;
+}
+
+bool PayloadReader::Bytes(size_t count, const uint8_t** out) {
+    if (count > size_ - pos_) {
+        return false;
+    }
+    *out = data_ + pos_;
+    pos_ += count;
+    return true;
+}
+
+bool ParseHeader(const uint8_t* data, size_t size, PacketHeader* header, std::string* error) {
+    if (size < kHeaderSize) {
+        return Fail(error, "header is %zu bytes (expected %zu)", size, kHeaderSize);
+    }
+    const uint32_t magic = GetU32(&data[0]);
+    if (magic != kMagic) {
+        return Fail(error, "bad magic 0x%08x", magic);
+    }
+    header->type = data[4];
+    header->codec = data[5];
+    header->frameSeq = GetU16(&data[6]);
+    header->payloadLen = GetU32(&data[8]);
+    header->screenId = GetU32(&data[12]);
+    if (header->payloadLen > kMaxPayload) {
+        return Fail(error, "payload_len %u exceeds the %u byte limit", header->payloadLen, kMaxPayload);
+    }
+    if (header->codec != kCodecRaw && header->codec != kCodecLz4) {
+        return Fail(error, "unknown codec %u", header->codec);
+    }
+    // screen_id は v1 では予約。0 以外はマルチモニタ用の別画面を指すので、
+    // 今の 1 画面ぶんの状態に混ぜて描くと破綻する
+    if (header->screenId != 0) {
+        return Fail(error, "screen_id %u is not supported (v1 expects 0)", header->screenId);
+    }
+    return true;
+}
+
+bool ParseConfig(const uint8_t* payload, size_t size, int maxWidth, int maxHeight, ScreenConfig* config,
+                 std::string* error) {
+    if (size != kConfigPayloadSize) {
+        return Fail(error, "config payload is %zu bytes (expected %zu)", size, kConfigPayloadSize);
+    }
+    ScreenConfig parsed;
+    parsed.width = GetU16(&payload[0]);
+    parsed.height = GetU16(&payload[2]);
+    parsed.tileSize = GetU16(&payload[4]);
+    parsed.tilesX = GetU16(&payload[6]);
+    parsed.tilesY = GetU16(&payload[8]);
+
+    const int limitWidth = (maxWidth > 0) ? std::min(kMaxDimension, maxWidth) : kMaxDimension;
+    const int limitHeight = (maxHeight > 0) ? std::min(kMaxDimension, maxHeight) : kMaxDimension;
+    if (parsed.width <= 0 || parsed.height <= 0 || parsed.width > limitWidth ||
+        parsed.height > limitHeight) {
+        return Fail(error, "config %dx%d is out of range (limit %dx%d)", parsed.width, parsed.height,
+                    limitWidth, limitHeight);
+    }
+    if (static_cast<int64_t>(parsed.width) * parsed.height > kMaxPixels) {
+        return Fail(error, "config %dx%d exceeds the %lld pixel limit", parsed.width, parsed.height,
+                    static_cast<long long>(kMaxPixels));
+    }
+    if (parsed.tileSize < kMinTileSize || parsed.tileSize > kMaxTileSize) {
+        return Fail(error, "config tile_size %d is out of range", parsed.tileSize);
+    }
+    // タイル数は寸法から一意に決まる。食い違う config をそのまま使うと座標の範囲検証が破綻する
+    if (parsed.tilesX != (parsed.width + parsed.tileSize - 1) / parsed.tileSize ||
+        parsed.tilesY != (parsed.height + parsed.tileSize - 1) / parsed.tileSize) {
+        return Fail(error, "config tiles %dx%d do not match %dx%d / %d", parsed.tilesX, parsed.tilesY,
+                    parsed.width, parsed.height, parsed.tileSize);
+    }
+    *config = parsed;
+    return true;
+}
+
+bool ParseTileBatch(const uint8_t* payload, size_t size, uint8_t codec, const ScreenConfig& config,
+                    uint8_t* scratch, size_t scratchSize, TileSink* sink, uint32_t* tileCount,
+                    std::string* error) {
+    if (scratchSize < static_cast<size_t>(config.tileSize) * config.tileSize * 4) {
+        return Fail(error, "scratch buffer is too small for a %dpx tile", config.tileSize);
+    }
+    PayloadReader reader(payload, size);
+    uint32_t count = 0;
+    if (!reader.U32(&count)) {
+        return Fail(error, "tile_batch payload is %zu bytes (expected at least 4)", size);
+    }
+    // 1 タイルの最小サイズで上限を与える。tile_count だけを信じて確保はしない
+    if (count > reader.remaining() / kMinTileEntrySize) {
+        return Fail(error, "tile_count %u does not fit in %zu bytes", count, reader.remaining());
+    }
+
+    for (uint32_t i = 0; i < count; ++i) {
+        uint16_t tileX = 0;
+        uint16_t tileY = 0;
+        uint32_t dataLen = 0;
+        const uint8_t* data = nullptr;
+        if (!reader.U16(&tileX) || !reader.U16(&tileY) || !reader.U32(&dataLen)) {
+            return Fail(error, "tile_batch entry %u is truncated", i);
+        }
+        if (tileX >= config.tilesX || tileY >= config.tilesY) {
+            return Fail(error, "tile (%u, %u) is outside the %dx%d grid", tileX, tileY, config.tilesX,
+                        config.tilesY);
+        }
+        if (dataLen == 0 || !reader.Bytes(dataLen, &data)) {
+            return Fail(error, "tile (%u, %u) data_len %u does not fit in the payload", tileX, tileY,
+                        dataLen);
+        }
+
+        const int tileWidth = config.TileWidth(tileX);
+        const int tileHeight = config.TileHeight(tileY);
+        const int rawBytes = tileWidth * tileHeight * 4;
+        const uint8_t* raw = nullptr;
+        if (codec == kCodecRaw) {
+            if (dataLen != static_cast<uint32_t>(rawBytes)) {
+                return Fail(error, "raw tile (%u, %u) is %u bytes (expected %d)", tileX, tileY, dataLen,
+                            rawBytes);
+            }
+            raw = data;
+        } else {
+            // 展開先の容量は rawBytes ちょうど。LZ4_decompress_safe はそれを超えて書かないので
+            // 壊れた・細工された入力でもバッファオーバーフローにはならない。
+            // 戻り値が rawBytes と厳密に一致しない（短い・失敗）ものは受け付けない
+            const int decoded = LZ4_decompress_safe(reinterpret_cast<const char*>(data),
+                                                    reinterpret_cast<char*>(scratch),
+                                                    static_cast<int>(dataLen), rawBytes);
+            if (decoded != rawBytes) {
+                return Fail(error, "lz4 tile (%u, %u) decompressed to %d bytes (expected %d)", tileX,
+                            tileY, decoded, rawBytes);
+            }
+            raw = scratch;
+        }
+        sink->OnTile(tileX, tileY, tileWidth, tileHeight, raw, static_cast<size_t>(rawBytes));
+    }
+
+    if (reader.remaining() != 0) {
+        return Fail(error, "tile_batch has %zu trailing bytes", reader.remaining());
+    }
+    *tileCount = count;
+    return true;
+}
+
+bool ParseTileHashes(const uint8_t* payload, size_t size, size_t tileCount, std::vector<uint32_t>* hashes,
+                     std::string* error) {
+    if (size != 4 + tileCount * 4) {
+        return Fail(error, "tile_hashes payload is %zu bytes (expected %zu)", size, 4 + tileCount * 4);
+    }
+    const uint32_t count = GetU32(&payload[0]);
+    if (count != tileCount) {
+        return Fail(error, "tile_hashes count %u does not match the %zu tile grid", count, tileCount);
+    }
+    hashes->resize(tileCount);
+    for (size_t i = 0; i < tileCount; ++i) {
+        (*hashes)[i] = GetU32(&payload[4 + i * 4]);
+    }
+    return true;
+}
+
+void BuildResendReq(const std::vector<uint32_t>& tiles, int tilesX, std::vector<uint8_t>* packet) {
+    const size_t count = tiles.size();
+    packet->assign(kHeaderSize + 4 + count * 4, 0);
+    uint8_t* p = packet->data();
+    PutU32(&p[0], kMagic);
+    p[4] = kTypeResendReq;
+    p[5] = kCodecRaw;
+    PutU16(&p[6], 0);
+    PutU32(&p[8], static_cast<uint32_t>(4 + count * 4));
+    PutU32(&p[12], 0);
+    PutU32(&p[kHeaderSize], static_cast<uint32_t>(count));
+    for (size_t i = 0; i < count; ++i) {
+        uint8_t* entry = &p[kHeaderSize + 4 + i * 4];
+        PutU16(entry, static_cast<uint16_t>(tiles[i] % static_cast<uint32_t>(tilesX)));
+        PutU16(entry + 2, static_cast<uint16_t>(tiles[i] / static_cast<uint32_t>(tilesX)));
+    }
+}
+
+}  // namespace qvdp

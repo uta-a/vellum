@@ -5,6 +5,7 @@
 
 #include "layer_viewer.h"
 #include "log.h"
+#include "net_client.h"
 #include "params.h"
 #include "xr_context.h"
 
@@ -40,14 +41,19 @@ size_t WrapIndex(long value, size_t count) {
 
 // 比較記録用に、現在の全状態を 1 行で出す
 void LogState(const char* reason, const Params& params, size_t imageIndex, const LayerViewer& viewer,
-              const XrContext& xr) {
+              const XrContext& xr, const NetClient& net) {
     const bool cylinder = xr.hasCylinder && params.quad == 0;
     LOGI("state(%s): image=%zu/%zu \"%s\" %dx%d angle=%.1f radius=%.2f srgb=%d flags=0x%x"
-         "[sharpen=%d supersample=%d settings_ext=%d] layer=%s recenter=%s",
+         "[sharpen=%d supersample=%d settings_ext=%d] layer=%s recenter=%s "
+         "net=%s(%s:%d) tiles=%llu resend=%llu connect_attempts=%llu",
          reason, imageIndex, viewer.ImageCount(), viewer.ImageName(imageIndex).c_str(),
          viewer.ImageWidth(imageIndex), viewer.ImageHeight(imageIndex), params.angleDeg, params.radius,
          params.srgb, params.flags, (params.flags & 0x1) ? 1 : 0, (params.flags & 0x2) ? 1 : 0,
-         xr.hasLayerSettings ? 1 : 0, cylinder ? "cylinder" : "quad", params.recenter.c_str());
+         xr.hasLayerSettings ? 1 : 0, cylinder ? "cylinder" : "quad", params.recenter.c_str(),
+         net.StatusText(), params.host.empty() ? "-" : params.host.c_str(), params.port,
+         static_cast<unsigned long long>(net.ReceivedTiles()),
+         static_cast<unsigned long long>(net.ResendRequests()),
+         static_cast<unsigned long long>(net.ReconnectAttempts()));
 }
 
 }  // namespace
@@ -66,9 +72,15 @@ void android_main(android_app* app) {
     XrContext xr;
     LayerViewer viewer;
     ControllerInput controller;
+    NetClient net;
 
     bool initialized = xr.Init(app);
     if (initialized) {
+        // config の寸法検証にランタイムの上限を使うので、Init の後に起動する。
+        // 起動に失敗しても静止画モードとしては動くので続行する
+        if (!net.Init(xr.maxSwapchainWidth, xr.maxSwapchainHeight)) {
+            LOGW("the network client is unavailable; staying in the still image mode");
+        }
         // 画像の列挙で maxSwapchainImage を使うので、Init の後に読む
         viewer.Init(xr.session, xr.maxSwapchainWidth, xr.maxSwapchainHeight);
         if (app->activity->externalDataPath != nullptr) {
@@ -89,9 +101,13 @@ void android_main(android_app* app) {
     Params params = ReadParams();
     size_t imageIndex = initialized ? WrapIndex(params.image, viewer.ImageCount()) : 0;
     if (initialized) {
-        LogState("start", params, imageIndex, viewer, xr);
+        net.SetEndpoint(params.host, params.port);
+        LogState("start", params, imageIndex, viewer, xr, net);
     }
     auto nextParamsPoll = std::chrono::steady_clock::now() + kParamsPollInterval;
+
+    // アプリ復帰（FOCUSED 復帰）で count=0 の resend_req を送るための直前の状態
+    XrSessionState previousSessionState = xr.sessionState;
 
     // シリンダーの中心 pose（LOCAL space）。最初に頭部 pose が取れたときと再センタリング要求時に更新する
     XrPosef center{};
@@ -133,6 +149,12 @@ void android_main(android_app* app) {
             finishRequested = true;
             continue;
         }
+        // 停止中に届かなかった差分は判別できないので、復帰したら全画面の再送を要求する
+        if (xr.sessionState == XR_SESSION_STATE_FOCUSED &&
+            previousSessionState != XR_SESSION_STATE_FOCUSED) {
+            net.RequestFullResend();
+        }
+        previousSessionState = xr.sessionState;
         if (!xr.sessionRunning) {
             continue;
         }
@@ -144,7 +166,8 @@ void android_main(android_app* app) {
             nextParamsPoll = now + kParamsPollInterval;
             const Params latest = ReadParams();
             if (latest != params) {
-                if (latest.image != params.image) {
+                // ネットワークモードでは表示内容が受信側で決まるので、画像切替は受け付けない
+                if (latest.image != params.image && latest.host.empty()) {
                     // setprop 側で image が変わったら、コントローラーで送った位置より優先する
                     imageIndex = WrapIndex(latest.image, viewer.ImageCount());
                 }
@@ -152,18 +175,22 @@ void android_main(android_app* app) {
                     recenterRequested = true;
                 }
                 params = latest;
+                net.SetEndpoint(params.host, params.port);
                 stateChanged = true;
             }
         }
+        const bool netMode = !params.host.empty() && net.Available();
 
-        // コントローラー A/B による画像送り
+        // コントローラー A/B による画像送り。
+        // ネットワークモード中も xrSyncActions は毎フレーム回して結果だけ捨てる。
+        // 同期を止めると押しっぱなしの状態が溜まり、静止画モードへ戻った瞬間に誤って送られる
         const int step = controller.PollImageStep(xr.sessionState);
-        if (step != 0) {
+        if (!netMode && step != 0) {
             imageIndex = WrapIndex(static_cast<long>(imageIndex) + step, viewer.ImageCount());
             stateChanged = true;
         }
         if (stateChanged) {
-            LogState("changed", params, imageIndex, viewer, xr);
+            LogState("changed", params, imageIndex, viewer, xr, net);
         }
 
         XrFrameWaitInfo waitInfo{XR_TYPE_FRAME_WAIT_INFO};
@@ -192,7 +219,10 @@ void android_main(android_app* app) {
         }
 
         const XrCompositionLayerBaseHeader* layer = nullptr;
-        if (frameState.shouldRender && hasCenter && viewer.PrepareFrame(imageIndex, params.srgb != 0)) {
+        const bool ready = frameState.shouldRender && hasCenter &&
+                           (netMode ? viewer.PrepareNetFrame(&net, params.srgb != 0)
+                                    : viewer.PrepareFrame(imageIndex, params.srgb != 0));
+        if (ready) {
             LayerOptions options;
             options.useCylinder = xr.hasCylinder && params.quad == 0;
             options.centralAngleRad = params.angleDeg * kDegToRad;
@@ -211,6 +241,8 @@ void android_main(android_app* app) {
         XrCheck(xr.instance, xrEndFrame(xr.session, &endInfo), "xrEndFrame");
     }
 
+    // 受信スレッドは viewer が参照するので、先に止めてから GL 資源を解放する
+    net.Shutdown();
     controller.Shutdown();
     viewer.Shutdown();
     xr.Shutdown();

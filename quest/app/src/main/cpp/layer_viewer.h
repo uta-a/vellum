@@ -4,6 +4,7 @@
 #include <string>
 #include <vector>
 
+#include "net_client.h"
 #include "xr_context.h"
 
 // レイヤーの形状・品質設定
@@ -39,6 +40,10 @@ public:
     // 提出可能なら true
     bool PrepareFrame(size_t imageIndex, bool srgb);
 
+    // ネットワークモード。net から config と保留タイルを取り出し、swapchain を config のサイズで
+    // 用意したうえで、acquire したイメージに未適用のタイルだけを適用する。提出可能なら true
+    bool PrepareNetFrame(NetClient* net, bool srgb);
+
     // PrepareFrame が true を返したフレームで呼ぶ。戻り値は次の PrepareFrame/BuildLayer まで有効
     const XrCompositionLayerBaseHeader* BuildLayer(XrSpace space, const XrPosef& center,
                                                    const LayerOptions& options);
@@ -56,6 +61,12 @@ private:
     bool EnsureDecoded(size_t index);
     bool CreateSwapchain(int width, int height, int64_t format);
     void DestroySwapchain();
+    // 静止画モードとネットワークモードを切り替える。前のモードの内容を捨てるため swapchain も作り直す
+    void SetNetMode(bool netMode);
+    // 受信タイルを netPixels_ に取り込み、世代を進める。適用したタイル数を返す
+    size_t MergeNetTiles(const std::vector<NetTile>& tiles);
+    // netPixels_ の一部を、acquire 済みのテクスチャへ glTexSubImage2D で貼る
+    void UploadNetRegion(int x, int y, int width, int height);
 
     std::vector<Image> images_;
     // 表示中の画像のピクセル（RGBA8、行は下から上の順 = GL のテクスチャ行順）。切替時に前の画像は解放する
@@ -72,9 +83,27 @@ private:
     int swapchainHeight_ = 0;
     int64_t swapchainFormat_ = 0;
     std::vector<XrSwapchainImageOpenGLESKHR> swapchainImages_;
-    // swapchain イメージごとに、どの画像を書き込み済みか（未書き込みは kNotUploaded）
+    // swapchain イメージごとに、どの画像を書き込み済みか（未書き込みは kNotUploaded）。静止画モード用
     std::vector<size_t> uploadedImage_;
-    size_t currentImage_ = 0;
+    // 今フレームで提出するレイヤーの寸法（静止画なら画像、ネットワークなら config のサイズ）
+    int layerWidth_ = 0;
+    int layerHeight_ = 0;
+
+    // ネットワークモード。
+    // swapchain は複数のイメージを巡回するため、あるイメージが最後に提出された後に届いたタイルを
+    // 覚えておかないと、そのイメージだけ古い内容が残って画面がちらつく。
+    // そこで画面全体の CPU 側コピー（netPixels_）とタイルごとの更新世代（tileGeneration_）を持ち、
+    // イメージごとの適用済み世代（imageGeneration_）より新しいタイルだけを acquire 後にまとめて貼る。
+    // 世代 0 は「まだ一度も書いていないイメージ」を表し、その場合は画面全体を 1 回だけ貼る
+    bool netMode_ = false;
+    uint64_t netConfigSeq_ = 0;
+    qvdp::ScreenConfig netConfig_;
+    // 受信スレッドとの受け渡し用。毎フレーム使い回して、返したバッファを NetClient に再利用させる
+    NetUpdate netUpdate_;
+    std::vector<uint8_t> netPixels_;  // RGBA8、GL の行順（下から上）。未受信の領域は黒
+    uint64_t netGeneration_ = 0;
+    std::vector<uint64_t> tileGeneration_;
+    std::vector<uint64_t> imageGeneration_;
 
     // 作成に失敗した組み合わせ。毎フレーム作成を再試行してログが溢れないようにする
     int failedWidth_ = 0;

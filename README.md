@@ -83,10 +83,40 @@ Quest への転送（転送後にアプリを再起動する）:
 | `debug.vellum.image` | 0 | 画像のインデックス |
 | `debug.vellum.quad` | 0 | 1 で quad レイヤー |
 | `debug.vellum.recenter` | 0 | 値を変えると今向いている方向に出し直す |
+| `debug.vellum.host` | （空） | QVDP サーバーのホスト。設定すると受信モードになる |
+| `debug.vellum.port` | 9631 | QVDP サーバーのポート |
 
 例:
 
 ```
 adb shell setprop debug.vellum.angle 60
 adb shell setprop debug.vellum.recenter 1
+```
+
+`debug.vellum.host` を設定している間は PC から受信した画面を表示し、PNG の切り替え（A/B ボタンと
+`debug.vellum.image`）は効かない。空にすると切断して静止画モードに戻る。
+
+```
+adb shell setprop debug.vellum.host 192.168.1.10
+adb shell setprop debug.vellum.host ""
+```
+
+受信中は 1 秒ごとに `net:` で始まる統計行が logcat に出る。
+
+- `tiles` / `bytes` — 受信タイル数とバイト数（毎秒）
+- `tile_cpu` — 受信スレッドでの展開・ハッシュ・RGBA 変換にかかった時間
+- `apply` — レンダースレッドで GL に貼るのにかかった時間と貼ったタイル数
+- `reconnect_attempts` — 接続を試みた回数（最初の 1 回を含む累計）
+
+切断中も最後に受信した画面を出し続ける。まだ一度も config を受け取っていないときだけ何も表示しない。
+
+## ホストでの単体テスト
+
+受信パケットの解析（`quest/app/src/main/cpp/net_protocol.cpp`）はソケットにも Android にも依存しないので、
+PC 上でテストできる。APK のビルドとは独立した CMake プロジェクトになっている。
+
+```
+cmake -S quest/app/src/main/cpp/tests -B build/quest-tests
+cmake --build build/quest-tests
+ctest --test-dir build/quest-tests -C Debug --output-on-failure
 ```

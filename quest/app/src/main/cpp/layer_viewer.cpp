@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 
@@ -58,6 +59,20 @@ const char* FormatName(int64_t format) {
     }
 }
 
+bool HasGlExtension(const char* name) {
+    const GLubyte* extensions = glGetString(GL_EXTENSIONS);
+    if (extensions == nullptr) {
+        return false;
+    }
+    return strstr(reinterpret_cast<const char*>(extensions), name) != nullptr;
+}
+
+int64_t NowMicros() {
+    return std::chrono::duration_cast<std::chrono::microseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
 }  // namespace
 
 XrPosef MakeYawOnlyPose(const XrPosef& head, float* yawDeg) {
@@ -99,6 +114,13 @@ void LayerViewer::Init(XrSession session, uint32_t maxWidth, uint32_t maxHeight)
         const bool supported = std::find(formats.begin(), formats.end(), format) != formats.end();
         LOGI("swapchain format %s: %s", FormatName(format), supported ? "supported" : "NOT supported");
     }
+
+    // 受信タイルは BGRA8 で届く。GL_EXT_texture_format_BGRA8888 があっても GL_BGRA_EXT を
+    // glTexSubImage2D の format に使えるのはテクスチャの内部フォーマットが GL_BGRA_EXT のときだけで、
+    // OpenXR の swapchain は GL_SRGB8_ALPHA8 / GL_RGBA8 なので使えない。
+    // そのため拡張の有無にかかわらず受信スレッド側で BGRA→RGBA に変換する（記録用にログだけ残す）
+    LOGI("GL_EXT_texture_format_BGRA8888: %s (tiles are converted to RGBA on the receive thread either way)",
+         HasGlExtension("GL_EXT_texture_format_BGRA8888") ? "supported" : "NOT supported");
 }
 
 void LayerViewer::LoadImages(const char* dir) {
@@ -280,6 +302,7 @@ bool LayerViewer::CreateSwapchain(int width, int height, int64_t format) {
     swapchainHeight_ = height;
     swapchainFormat_ = format;
     uploadedImage_.assign(count, kNotUploaded);
+    imageGeneration_.assign(count, 0);
     LOGI("swapchain created: %dx%d %s images=%u", width, height, FormatName(format), count);
     return true;
 }
@@ -291,15 +314,27 @@ void LayerViewer::DestroySwapchain() {
     }
     swapchainImages_.clear();
     uploadedImage_.clear();
+    imageGeneration_.clear();
     swapchainWidth_ = 0;
     swapchainHeight_ = 0;
     swapchainFormat_ = 0;
+}
+
+void LayerViewer::SetNetMode(bool netMode) {
+    if (netMode_ == netMode) {
+        return;
+    }
+    // 切替前のイメージには前のモードの内容が残っているため、作り直して全イメージを書き直させる
+    DestroySwapchain();
+    netMode_ = netMode;
+    LOGI("viewer mode: %s", netMode ? "network" : "still image");
 }
 
 bool LayerViewer::PrepareFrame(size_t imageIndex, bool srgb) {
     if (imageIndex >= images_.size()) {
         return false;
     }
+    SetNetMode(false);
     if (!EnsureDecoded(imageIndex)) {
         return false;
     }
@@ -367,18 +402,192 @@ bool LayerViewer::PrepareFrame(size_t imageIndex, bool srgb) {
         LOGE("xrReleaseSwapchainImage failed");
         return false;
     }
-    currentImage_ = imageIndex;
+    layerWidth_ = image.width;
+    layerHeight_ = image.height;
     return uploadedImage_[index] == imageIndex;
+}
+
+size_t LayerViewer::MergeNetTiles(const std::vector<NetTile>& tiles) {
+    size_t merged = 0;
+    for (const NetTile& tile : tiles) {
+        // 受信スレッドで検証済みだが、config 切替と取り違えないよう寸法をここでも確かめる
+        if (tile.x < 0 || tile.y < 0 || tile.x >= netConfig_.tilesX || tile.y >= netConfig_.tilesY) {
+            continue;
+        }
+        const int expectedWidth = netConfig_.TileWidth(tile.x);
+        const int expectedHeight = netConfig_.TileHeight(tile.y);
+        if (tile.width != expectedWidth || tile.height != expectedHeight ||
+            tile.rgba.size() != static_cast<size_t>(expectedWidth) * expectedHeight * 4) {
+            continue;
+        }
+
+        // タイルは GL の行順（下から上）で届くので、画面の下端からの行番号へそのまま写す
+        const size_t rowBytes = static_cast<size_t>(tile.width) * 4;
+        const int firstRow = netConfig_.height - tile.y * netConfig_.tileSize - tile.height;
+        const size_t xBytes = static_cast<size_t>(tile.x) * netConfig_.tileSize * 4;
+        const size_t strideBytes = static_cast<size_t>(netConfig_.width) * 4;
+        for (int row = 0; row < tile.height; ++row) {
+            memcpy(netPixels_.data() + (static_cast<size_t>(firstRow + row) * strideBytes) + xBytes,
+                   tile.rgba.data() + static_cast<size_t>(row) * rowBytes, rowBytes);
+        }
+        tileGeneration_[static_cast<size_t>(tile.y) * netConfig_.tilesX + tile.x] = netGeneration_;
+        ++merged;
+    }
+    return merged;
+}
+
+void LayerViewer::UploadNetRegion(int x, int y, int width, int height) {
+    // netPixels_ の部分矩形をコピーせずに渡す（GLES 3.0 の UNPACK_ROW_LENGTH / SKIP_*）
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, netConfig_.width);
+    glPixelStorei(GL_UNPACK_SKIP_PIXELS, x);
+    glPixelStorei(GL_UNPACK_SKIP_ROWS, y);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, x, y, width, height, GL_RGBA, GL_UNSIGNED_BYTE, netPixels_.data());
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
+    glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
+}
+
+bool LayerViewer::PrepareNetFrame(NetClient* net, bool srgb) {
+    // netUpdate_ は使い回す。前フレームのタイルのバッファが NetClient 側で再利用される
+    if (!net->TakeUpdate(&netUpdate_)) {
+        // config 未受信（未接続を含む）。出せるものが無いのでレイヤーを提出しない。
+        // 一度 config を受け取った後は切断中でも true が返り、最後の画面を出し続ける
+        return false;
+    }
+    SetNetMode(true);
+
+    if (netUpdate_.configSeq != netConfigSeq_) {
+        const qvdp::ScreenConfig& config = netUpdate_.config;
+        // 受信側で検証済みだが、0 が紛れるとゼロ除算や空バッファになるのでここでも確かめる
+        if (config.width <= 0 || config.height <= 0 || config.tileSize <= 0 || config.tilesX <= 0 ||
+            config.tilesY <= 0) {
+            LOGE("ignoring an invalid net config: %dx%d tile=%d tiles=%dx%d", config.width, config.height,
+                 config.tileSize, config.tilesX, config.tilesY);
+            return false;
+        }
+        // 画面サイズが変わったので、CPU 側のコピーと世代をすべて捨てて作り直す
+        netConfigSeq_ = netUpdate_.configSeq;
+        netConfig_ = config;
+        netPixels_.assign(static_cast<size_t>(netConfig_.width) * netConfig_.height * 4, 0);
+        tileGeneration_.assign(netConfig_.TileCount(), 0);
+        // 世代 1 は「まだタイルが 1 枚も届いていない（全面黒）」の状態
+        netGeneration_ = 1;
+        DestroySwapchain();
+    }
+
+    // swapchain の用意より先に取り込む。以降で失敗して return しても、受け取ったタイルを取りこぼさない
+    if (!netUpdate_.tiles.empty()) {
+        ++netGeneration_;
+        const size_t merged = MergeNetTiles(netUpdate_.tiles);
+        if (merged != netUpdate_.tiles.size()) {
+            LOGW("dropped %zu of %zu tiles that do not match the current config",
+                 netUpdate_.tiles.size() - merged, netUpdate_.tiles.size());
+        }
+    }
+
+    const int64_t format = srgb ? GL_SRGB8_ALPHA8 : GL_RGBA8;
+    if (swapchain_ == XR_NULL_HANDLE || netConfig_.width != swapchainWidth_ ||
+        netConfig_.height != swapchainHeight_ || format != swapchainFormat_) {
+        if (netConfig_.width == failedWidth_ && netConfig_.height == failedHeight_ &&
+            format == failedFormat_) {
+            return false;
+        }
+        if (!CreateSwapchain(netConfig_.width, netConfig_.height, format)) {
+            failedWidth_ = netConfig_.width;
+            failedHeight_ = netConfig_.height;
+            failedFormat_ = format;
+            return false;
+        }
+        failedWidth_ = 0;
+        failedHeight_ = 0;
+        failedFormat_ = 0;
+    }
+
+    XrSwapchainImageAcquireInfo acquireInfo{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+    uint32_t index = 0;
+    if (XR_FAILED(xrAcquireSwapchainImage(swapchain_, &acquireInfo, &index))) {
+        LOGE("xrAcquireSwapchainImage failed");
+        return false;
+    }
+    XrSwapchainImageWaitInfo waitInfo{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+    waitInfo.timeout = XR_INFINITE_DURATION;
+    if (XR_FAILED(xrWaitSwapchainImage(swapchain_, &waitInfo))) {
+        LOGE("xrWaitSwapchainImage failed; recreating the swapchain");
+        DestroySwapchain();
+        return false;
+    }
+
+    const uint64_t applied = imageGeneration_[index];
+    if (applied < netGeneration_) {
+        const int64_t start = NowMicros();
+        // 以前の呼び出しで残ったエラーをアップロードの失敗と誤認しないよう、先に空にする
+        while (glGetError() != GL_NO_ERROR) {
+        }
+        glBindTexture(GL_TEXTURE_2D, swapchainImages_[index].image);
+
+        size_t uploadedTiles = 0;
+        if (applied == 0) {
+            // このイメージに書くのは初めてなので、未受信の黒も含めて画面全体を 1 回貼る
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, netConfig_.width, netConfig_.height, GL_RGBA,
+                            GL_UNSIGNED_BYTE, netPixels_.data());
+            uploadedTiles = tileGeneration_.size();
+        } else {
+            // 同じタイル行で連続して未適用のタイルは 1 つの矩形にまとめて貼る。
+            // 同じ行のタイルは高さも y オフセットも同じなので、幅を伸ばすだけで 1 回の転送にできる
+            for (int tileY = 0; tileY < netConfig_.tilesY; ++tileY) {
+                const size_t rowBase = static_cast<size_t>(tileY) * netConfig_.tilesX;
+                const int height = netConfig_.TileHeight(tileY);
+                const int y = netConfig_.height - tileY * netConfig_.tileSize - height;
+                int runStart = -1;
+                for (int tileX = 0; tileX <= netConfig_.tilesX; ++tileX) {
+                    const bool needsUpload =
+                        tileX < netConfig_.tilesX && tileGeneration_[rowBase + tileX] > applied;
+                    if (needsUpload) {
+                        if (runStart < 0) {
+                            runStart = tileX;
+                        }
+                        continue;
+                    }
+                    if (runStart < 0) {
+                        continue;
+                    }
+                    const int lastX = tileX - 1;
+                    const int x = runStart * netConfig_.tileSize;
+                    const int width = lastX * netConfig_.tileSize + netConfig_.TileWidth(lastX) - x;
+                    UploadNetRegion(x, y, width, height);
+                    uploadedTiles += static_cast<size_t>(lastX - runStart + 1);
+                    runStart = -1;
+                }
+            }
+        }
+
+        glBindTexture(GL_TEXTURE_2D, 0);
+        // glFinish は入れない。xrReleaseSwapchainImage までにランタイムが同期する
+        const GLenum error = glGetError();
+        if (error != GL_NO_ERROR) {
+            LOGE("glTexSubImage2D failed: 0x%x", error);
+        } else {
+            imageGeneration_[index] = netGeneration_;
+        }
+        net->ReportApply(uploadedTiles, NowMicros() - start);
+    }
+
+    XrSwapchainImageReleaseInfo releaseInfo{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+    if (XR_FAILED(xrReleaseSwapchainImage(swapchain_, &releaseInfo))) {
+        LOGE("xrReleaseSwapchainImage failed");
+        return false;
+    }
+    layerWidth_ = netConfig_.width;
+    layerHeight_ = netConfig_.height;
+    return imageGeneration_[index] != 0;
 }
 
 const XrCompositionLayerBaseHeader* LayerViewer::BuildLayer(XrSpace space, const XrPosef& center,
                                                             const LayerOptions& options) {
-    const Image& image = images_[currentImage_];
-
     XrSwapchainSubImage subImage{};
     subImage.swapchain = swapchain_;
     subImage.imageRect.offset = {0, 0};
-    subImage.imageRect.extent = {image.width, image.height};
+    subImage.imageRect.extent = {layerWidth_, layerHeight_};
     subImage.imageArrayIndex = 0;
 
     const void* next = nullptr;
@@ -398,7 +607,7 @@ const XrCompositionLayerBaseHeader* LayerViewer::BuildLayer(XrSpace space, const
     // XR_COMPOSITION_LAYER_CORRECT_CHROMATIC_ABERRATION_BIT は openxr.h で非推奨
     // （「should not be used」）とされているため付けない。
     // アルファブレンドは不要（不透明な画像 1 枚）なので layerFlags は 0。
-    const float aspectRatio = static_cast<float>(image.width) / static_cast<float>(image.height);
+    const float aspectRatio = static_cast<float>(layerWidth_) / static_cast<float>(layerHeight_);
 
     if (options.useCylinder) {
         // シリンダーは pose が円筒の中心で、その -Z 方向に radius 離れた位置へ画像の中心が来る

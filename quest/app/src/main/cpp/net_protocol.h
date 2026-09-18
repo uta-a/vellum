@@ -1,0 +1,126 @@
+#pragma once
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+// QVDP v1（docs/protocol.md）のパケット解析。
+// ソケットにも Android にも依存しないので、ホスト上の単体テスト（tests/）からそのまま呼べる。
+//
+// サーバーから来るバイト列はすべて untrusted として扱う。検証に失敗したら false を返し、
+// error に理由を入れる（ログ出力は呼び出し側の責任）。呼び出し側は失敗したら接続を切ること。
+//
+// 前提: QVDP には認証も暗号化も無い。信頼できる LAN 内（将来は Tailscale 越し）で使う
+// デバッグ・個人用途に限る。接続先を詐称されれば画面に任意の内容を描けるが、
+// ここでの検証はあくまでメモリ安全性と状態の一貫性を守るためのもの。
+
+namespace qvdp {
+
+constexpr uint32_t kMagic = 0x50445651;  // 'QVDP'（リトルエンディアンで 'Q','V','D','P'）
+constexpr size_t kHeaderSize = 16;
+
+constexpr uint8_t kTypeTileBatch = 0;
+constexpr uint8_t kTypeHevcFrame = 1;
+constexpr uint8_t kTypeResendReq = 2;
+constexpr uint8_t kTypeConfig = 3;
+constexpr uint8_t kTypeTileHashes = 4;
+
+constexpr uint8_t kCodecRaw = 0;
+constexpr uint8_t kCodecLz4 = 1;
+
+// 仕様の上限。これを超える payload_len を受けたら接続を切る
+constexpr uint32_t kMaxPayload = 32u * 1024 * 1024;
+// config の寸法上限。ランタイムの maxSwapchainImage と併せて使う
+constexpr int kMaxDimension = 8192;
+// 画面全体の CPU 側コピー（幅×高さ×4）が現実的な範囲に収まるようにする
+constexpr int64_t kMaxPixels = 16ll * 1024 * 1024;
+constexpr int kMinTileSize = 8;
+constexpr int kMaxTileSize = 256;
+// config の payload は固定長
+constexpr size_t kConfigPayloadSize = 12;
+// 1 タイルのエントリは最低でも u16+u16+u32+1 バイト
+constexpr size_t kMinTileEntrySize = 9;
+
+struct PacketHeader {
+    uint8_t type = 0;
+    uint8_t codec = 0;
+    uint16_t frameSeq = 0;
+    uint32_t payloadLen = 0;
+    uint32_t screenId = 0;
+};
+
+// config で決まる画面とタイルの構成
+struct ScreenConfig {
+    int width = 0;
+    int height = 0;
+    int tileSize = 0;
+    int tilesX = 0;
+    int tilesY = 0;
+
+    bool operator==(const ScreenConfig& other) const {
+        return width == other.width && height == other.height && tileSize == other.tileSize &&
+               tilesX == other.tilesX && tilesY == other.tilesY;
+    }
+    bool operator!=(const ScreenConfig& other) const { return !(*this == other); }
+
+    size_t TileCount() const { return static_cast<size_t>(tilesX) * tilesY; }
+    // 端のタイルは切り詰める
+    int TileWidth(int tileX) const { return std::min(tileSize, width - tileX * tileSize); }
+    int TileHeight(int tileY) const { return std::min(tileSize, height - tileY * tileSize); }
+};
+
+uint16_t GetU16(const uint8_t* p);
+uint32_t GetU32(const uint8_t* p);
+void PutU16(uint8_t* p, uint16_t value);
+void PutU32(uint8_t* p, uint32_t value);
+
+// 仕様どおり FNV-1a 32bit。サーバー側と同じ実装であること
+uint32_t Fnv1a(const uint8_t* data, size_t size);
+
+// payload を末尾を超えずに順に読む。残りが足りなければ false を返し、位置は進めない
+class PayloadReader {
+public:
+    PayloadReader(const uint8_t* data, size_t size) : data_(data), size_(size) {}
+
+    bool U16(uint16_t* out);
+    bool U32(uint32_t* out);
+    bool Bytes(size_t count, const uint8_t** out);
+    size_t remaining() const { return size_ - pos_; }
+
+private:
+    const uint8_t* data_;
+    size_t size_;
+    size_t pos_ = 0;
+};
+
+// 展開済みタイルの受け取り先。ParseTileBatch が 1 枚ごとに呼ぶ
+class TileSink {
+public:
+    virtual ~TileSink() = default;
+    // bgra は BGRA8・上から下の行順、bytes は width*height*4。呼び出し中しか有効でない
+    virtual void OnTile(int tileX, int tileY, int width, int height, const uint8_t* bgra, size_t bytes) = 0;
+};
+
+// data は 16 バイト以上。magic / payload_len / codec / screen_id を検証する
+bool ParseHeader(const uint8_t* data, size_t size, PacketHeader* header, std::string* error);
+
+// maxWidth / maxHeight は 0 なら kMaxDimension だけを上限に使う
+bool ParseConfig(const uint8_t* payload, size_t size, int maxWidth, int maxHeight, ScreenConfig* config,
+                 std::string* error);
+
+// scratch は tileSize*tileSize*4 バイト以上。LZ4 の展開先として使い回す。
+// 解析できたタイルは順に sink->OnTile に渡す。途中で失敗した場合、それまでに渡した分は取り消せない
+bool ParseTileBatch(const uint8_t* payload, size_t size, uint8_t codec, const ScreenConfig& config,
+                    uint8_t* scratch, size_t scratchSize, TileSink* sink, uint32_t* tileCount,
+                    std::string* error);
+
+// count は tilesX*tilesY と一致している必要がある
+bool ParseTileHashes(const uint8_t* payload, size_t size, size_t tileCount, std::vector<uint32_t>* hashes,
+                     std::string* error);
+
+// tiles はタイル番号（行優先）。空なら count=0（全画面再送）として組み立てる
+void BuildResendReq(const std::vector<uint32_t>& tiles, int tilesX, std::vector<uint8_t>* packet);
+
+}  // namespace qvdp
