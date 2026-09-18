@@ -24,6 +24,9 @@ android {
             cmake {
                 // C++17 は CMakeLists.txt の CMAKE_CXX_STANDARD で指定
                 cppFlags += listOf("-Wall")
+                // debug ビルドも実機で性能を測るため最適化する（-O0 ではタイル処理が 1 枚 0.4ms かかり受信が詰まる）
+                cFlags += listOf("-O2")
+                cppFlags += listOf("-O2")
             }
         }
     }
