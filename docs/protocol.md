@@ -16,7 +16,7 @@ PC 側サーバーと Quest 側クライアントの間の映像転送。TCP、�
 
 ```
 u32 magic        = 'QVDP' (0x50445651)
-u8  type         0:tile_batch 1:hevc_frame 2:resend_req 3:config 4:tile_hashes 5:ping 6:pong
+u8  type         0:tile_batch 1:hevc_frame 2:resend_req 3:config 4:tile_hashes 5:ping 6:pong 7:batch_ack
 u8  codec        0:raw 1:lz4
 u16 frame_seq    フレーム連番（ラップする）
 u32 payload_len  ヘッダを除くバイト数
@@ -87,6 +87,24 @@ u64 server_time_us   サーバーの単調増加クロック（マイクロ秒�
 
 TCP 上で順に処理するため、ping より先に届いた tile_batch の展開が終わるまで pong は返らない。
 大きな画面変化の直後の RTT にはクライアントの処理時間が含まれる。
+
+### type=7 batch_ack（クライアント → サーバー）
+
+流量制御用。クライアントは tile_batch を 1 パケット受信し終えるたびに、受信スレッドで直ちに返す。
+
+```
+u16 frame_seq        受信した tile_batch のヘッダの frame_seq
+u16 reserved = 0
+```
+
+payload_len は常に 4。codec=0、screen_id=0。
+
+サーバーは送った tile_batch を送信順に記録し、batch_ack を受けるたびに先頭から 1 つ取り除く
+（TCP なので順序は保たれる。frame_seq が先頭と一致しなければ仕様違反として切断する）。
+未確認の tile_batch が **2 フレーム分以上** 残っている間は新しいフレームの tile_batch を送らない。
+その間に変わったタイルは送らずに溜め、確認が追いついたら最新の内容だけをまとめて送る。
+帯域が足りないときは途中のフレームが飛ぶが、遅れは往復 2 フレーム分で頭打ちになる。
+tile_hashes、config、ping はこの制限を受けない。
 
 ## 同期の流れ
 
