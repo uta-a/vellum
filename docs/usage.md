@@ -1,0 +1,123 @@
+# 使い方（起動手順とコマンド集）
+
+PC の画面を Quest 3S に映すまでの手順。コマンドはすべて PowerShell で、リポジトリのルート
+（`C:\Users\utaaa\Documents\vscode\vellum`）から実行する。
+
+## 0. 前提
+
+- Quest 3S を USB で PC につなぎ、ヘッドセット内で USB デバッグを許可している
+- `adb devices` に Quest（`Quest 3S`）が 1 台だけ出ている。別の Android 機器がつながっていたら外す
+
+```powershell
+adb devices
+adb shell getprop ro.product.model   # "Quest 3S" と出ること
+```
+
+## 1. ビルド（コードを変えたときだけ）
+
+PC 側サーバー:
+
+```powershell
+cmake -S pc -B pc\build -G "Visual Studio 17 2022" -A x64   # 初回だけ
+cmake --build pc\build --config Release
+```
+
+Quest 側アプリ（ビルドして Quest に入れる）:
+
+```powershell
+$env:JAVA_HOME = 'C:\Program Files\Microsoft\jdk-21.0.11.10-hotspot'
+cd quest
+.\gradlew.bat assembleDebug
+adb install -r app\build\outputs\apk\debug\app-debug.apk
+cd ..
+```
+
+## 2. 起動（USB 接続）
+
+ターミナルを 2 つ使う。
+
+**ターミナル A: サーバーを起動する**（主モニタを送る。Ctrl+C で止まる）
+
+```powershell
+pc\build\Release\vellum-server.exe --capture 0
+```
+
+モニタを選ぶときは先に一覧を見る。
+
+```powershell
+pc\build\Release\vellum-server.exe --list-monitors
+pc\build\Release\vellum-server.exe --capture 1
+```
+
+**ターミナル B: Quest をつなぐ**
+
+```powershell
+adb reverse tcp:9631 tcp:9631
+adb shell am start -n dev.uta.vellum/android.app.NativeActivity
+adb shell setprop debug.vellum.host 127.0.0.1
+```
+
+ヘッドセットをかぶると PC の画面が見える。正面に出ていなければ出し直す（値は毎回変える）。
+
+```powershell
+adb shell setprop debug.vellum.recenter 1
+```
+
+## 3. 終了（必ずやる）
+
+1. ターミナル A で Ctrl+C してサーバーを止める
+2. 転送と接続先を消す
+
+```powershell
+adb reverse --remove tcp:9631
+adb shell "setprop debug.vellum.host ''"
+```
+
+`adb reverse` を残したままにすると、次にサーバーを起動した瞬間に Quest のアプリがつながり、
+画面が流れ始める。キャプチャ中の黄色い枠は常に消しているので、画面上では気づけない。
+
+## 4. よく使う調整
+
+| やりたいこと | コマンド |
+| --- | --- |
+| 表示を広げる / 狭める | `adb shell setprop debug.vellum.angle 80`（既定 70） |
+| 見かけの距離を変える | `adb shell setprop debug.vellum.radius 20`（m、既定 20） |
+| 正面に出し直す | `adb shell setprop debug.vellum.recenter 2`（値を変えるたびに実行される） |
+| リフレッシュレートを固定する | `adb shell setprop debug.vellum.refresh 90`（0 で最大） |
+| シャープニングを切る | `adb shell setprop debug.vellum.flags 0`（既定 1） |
+| マウスカーソルを送らない | サーバーを `--no-cursor` 付きで起動 |
+| 送る頻度の上限を変える | サーバーを `--fps 240` などで起動（キャプチャ時の既定は 120） |
+
+## 5. 状態の確認
+
+Quest 側のログ（1 秒ごとの `net:` 行に受信量・遅延・リフレッシュレートが出る）:
+
+```powershell
+adb logcat -s vellum
+```
+
+PC 側は、サーバーのターミナルに 1 秒ごとに `[stat]` 行（送信量・圧縮率・往復時間 `rtt`）と
+`[lat]` 行（遅延の内訳。`total` がフレーム到着から送信完了まで）が出る。
+
+## 6. Wi-Fi で使う場合
+
+Quest と PC が同じネットワークにいて、Quest から PC に届くこと（今の環境は Quest が
+192.168.10.x、PC が 192.168.1.x で別セグメントのため、そのままでは届かない）。
+
+```powershell
+pc\build\Release\vellum-server.exe --capture 0 --bind 0.0.0.0
+adb shell setprop debug.vellum.host 192.168.1.5    # PC の LAN の IP
+```
+
+QVDP は平文で認証もない。`--bind 0.0.0.0` にすると同じネットワークの誰でも画面を受信できる。
+初回は Windows ファイアウォールの許可ダイアログが出るので、プライベートネットワークだけ許可する。
+
+## 7. うまくいかないとき
+
+| 症状 | 確認すること |
+| --- | --- |
+| Quest に何も映らない | `adb reverse --list` に `tcp:9631` があるか。`adb shell getprop debug.vellum.host` が `127.0.0.1` か |
+| 真っ黒のまま | サーバーのログに `capture:` のエラーが出ていないか。`--list-monitors` の番号が合っているか |
+| `adb install` が失敗する | `adb devices` に別の機器（タブレットなど）が出ていないか |
+| ヘッドセットを外すと止まる | 正常。装着を外すとアプリが一時停止し、かぶり直すと再開する |
+| 表示が正面にない | `debug.vellum.recenter` の値を変える |

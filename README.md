@@ -3,8 +3,9 @@
 Quest 3S を PC の作業用ディスプレイとして使うネイティブ OpenXR アプリ。文字の可読性を最優先にし、
 PC 側で生成した専用の仮想ディスプレイを、コンポジションレイヤーに等倍で表示する。
 
-現在はフェーズ1（静止画をシリンダーレイヤーに表示して可読性を検証）まで完了。
-測定結果は `docs/phase1-results.md`、フェーズごとのタスクは `docs/tasks.md`。
+現在はフェーズ3（実際のデスクトップをキャプチャして Quest に送る）の途中。
+**起動手順とコマンドは `docs/usage.md`**。測定結果は `docs/phase1-results.md` / `docs/phase2-results.md`、
+フェーズごとのタスクは `docs/tasks.md`、転送プロトコルは `docs/protocol.md`。
 
 ## 構成
 
@@ -143,7 +144,7 @@ ctest --test-dir pc/build -C Release --output-on-failure
 | `--dir <path>` | - | `<path>` の PNG をファイル名順に送る（`--width` / `--height` と同じサイズであること） |
 | `--bind <addr>` | 127.0.0.1 | 待ち受ける IPv4 アドレス |
 | `--port <n>` | 9631 | 待ち受けるポート |
-| `--fps <n>` | 10 | 画面を調べて送る回数（毎秒） |
+| `--fps <n>` | 10（`--capture` 時は 120） | 合成パターン・PNG では画面を調べて送る回数（毎秒）。`--capture` では送る頻度の上限（画面が変わったときだけ送る） |
 
 `--capture` の画面サイズはモニタの解像度で決まる（`--width` / `--height` は無視）。Quest が受け付ける
 1 辺 8192px 以下・合計 16M ピクセル以下を超える画面は送らない。解像度を変えると config を送り直し、
