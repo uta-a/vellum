@@ -96,6 +96,69 @@ void TestCopyTile() {
     assert(tile[1] == static_cast<uint8_t>(4 * 64));
 }
 
+void TestPackBgraRows() {
+    // 3×2 の画像を、行末に 8 バイトの余りがある RowPitch で並べる（Map の結果を模す）
+    const int width = 3;
+    const int height = 2;
+    const size_t rowBytes = static_cast<size_t>(width) * 4;
+    const size_t pitch = rowBytes + 8;
+    std::vector<uint8_t> pitched(pitch * height, 0xee);  // 余りは 0xee で埋めておく
+    for (int y = 0; y < height; ++y) {
+        for (size_t i = 0; i < rowBytes; ++i) {
+            pitched[pitch * y + i] = static_cast<uint8_t>(y * 100 + i);
+        }
+    }
+
+    std::vector<uint8_t> packed;
+    assert(PackBgraRows(pitched.data(), pitch, width, height, &packed));
+    assert(packed.size() == rowBytes * height);
+    for (int y = 0; y < height; ++y) {
+        for (size_t i = 0; i < rowBytes; ++i) {
+            assert(packed[rowBytes * y + i] == static_cast<uint8_t>(y * 100 + i));
+        }
+    }
+    // 余りのバイトは 1 つも混ざらない
+    for (uint8_t value : packed) {
+        assert(value != 0xee);
+    }
+
+    // RowPitch が width*4 ちょうどなら、そのまま写る
+    std::vector<uint8_t> tight(rowBytes * height);
+    for (size_t i = 0; i < tight.size(); ++i) {
+        tight[i] = static_cast<uint8_t>(i * 7);
+    }
+    assert(PackBgraRows(tight.data(), rowBytes, width, height, &packed));
+    assert(packed == tight);
+
+    // 前の中身より小さい画像を詰めても、サイズは新しい画像に合わせて縮む
+    assert(PackBgraRows(tight.data(), rowBytes, 1, 1, &packed));
+    assert(packed.size() == 4u);
+
+    // RowPitch が行より短い・寸法が 0 は拒否し、out には触らない
+    packed.assign(5, 0x11);
+    assert(!PackBgraRows(tight.data(), rowBytes - 1, width, height, &packed));
+    assert(!PackBgraRows(tight.data(), rowBytes, 0, height, &packed));
+    assert(!PackBgraRows(tight.data(), rowBytes, width, 0, &packed));
+    assert(packed.size() == 5u && packed[0] == 0x11);
+
+    // 詰めた結果はそのまま HashAllTiles に渡せる（キャプチャ経路と同じ使い方）
+    const TileGrid grid = MakeTileGrid(130, 70);  // 3×2 タイル、端は切り詰め
+    const std::vector<uint8_t> frame = MakeFrame(grid);
+    const size_t gridRow = static_cast<size_t>(grid.width) * 4;
+    const size_t gridPitch = gridRow + 64;  // 256 バイト境界に揃えたような余り
+    std::vector<uint8_t> mapped(gridPitch * grid.height, 0);
+    for (int y = 0; y < grid.height; ++y) {
+        std::memcpy(mapped.data() + gridPitch * y, frame.data() + gridRow * y, gridRow);
+    }
+    assert(PackBgraRows(mapped.data(), gridPitch, grid.width, grid.height, &packed));
+    assert(packed == frame);
+    std::vector<uint32_t> fromPacked;
+    std::vector<uint32_t> fromFrame;
+    HashAllTiles(packed, grid, &fromPacked);
+    HashAllTiles(frame, grid, &fromFrame);
+    assert(fromPacked == fromFrame);
+}
+
 void TestHashAllTiles() {
     const TileGrid grid = MakeTileGrid(1000, 700);
     std::vector<uint8_t> frame = MakeFrame(grid);
@@ -192,6 +255,7 @@ int main() {
     TestFnv1a();
     TestGrid();
     TestCopyTile();
+    TestPackBgraRows();
     TestHashAllTiles();
     TestCollectTiles();
     std::printf("test_tiles: ok\n");

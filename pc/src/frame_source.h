@@ -5,17 +5,48 @@
 #include <string>
 #include <vector>
 
-// フェーズ2 ではキャプチャを書かない。画面内容は「連番画像」か「合成パターン」から作る。
-// どちらも BGRA8（PC 側キャプチャと同じ並び）の width*height*4 バイトを返す。
+// 画面内容の出どころ。「連番画像」「合成パターン」「実モニタのキャプチャ」の 3 種類。
+// いずれも BGRA8（PC 側キャプチャと同じ並び）の width*height*4 バイトを返す。
 
 namespace qvdp {
+
+// キャプチャ由来の統計。前回 TakeCaptureStats を呼んでからの累計
+struct CaptureStats {
+    size_t arrivedFrames = 0;   // Windows.Graphics.Capture から届いたフレーム数
+    size_t readbacks = 0;       // staging テクスチャから読み戻した回数
+    double readbackMs = 0.0;    // 読み戻しにかかった時間の合計（コピー発行から Unmap まで）
+    double readbackMaxMs = 0.0;
+};
+
+// ソースが今の内容を送れるか
+enum class SourceState {
+    kReady,        // Frame の内容を送ってよい
+    kUnavailable,  // 一時的に送れない（モニタが外れた、画面サイズが上限を超えた等）
+    kFailed,       // 復旧できない。呼び出し側は終了する
+};
 
 class FrameSource {
 public:
     virtual ~FrameSource() = default;
 
-    // frameIndex 番目の画面内容を返す。参照は次の Frame 呼び出しまで有効
+    // frameIndex 番目の画面内容を返す。参照は次の Frame 呼び出しまで有効。
+    // キャプチャでは呼び出しの後に Width()/Height() が変わることがある（解像度変更）
     virtual const std::vector<uint8_t>& Frame(int frameIndex) = 0;
+
+    // 直前の Frame 呼び出しで内容が更新された可能性があれば true。
+    // false なら前回の Frame と同じバイト列なので、呼び出し側はハッシュ計算を省いてよい
+    virtual bool Updated() const { return true; }
+
+    // 直前の Frame 呼び出し後の状態。kReady 以外のとき、Frame の内容と Width()/Height() は
+    // 最後に送れた画面のまま。理由は StateReason() に英語 1 行で入る（ログ用）
+    virtual SourceState State() const { return SourceState::kReady; }
+    virtual std::string StateReason() const { return std::string(); }
+
+    // キャプチャの統計を取り出して累計を 0 に戻す。キャプチャ以外は false
+    virtual bool TakeCaptureStats(CaptureStats* stats) {
+        (void)stats;
+        return false;
+    }
 
     int Width() const { return width_; }
     int Height() const { return height_; }
@@ -42,5 +73,32 @@ bool ParseSyntheticScenario(const std::string& name, SyntheticScenario* scenario
 const char* SyntheticScenarioName(SyntheticScenario scenario);
 
 std::unique_ptr<FrameSource> OpenSyntheticSource(int width, int height, SyntheticScenario scenario);
+
+// --- 実モニタのキャプチャ（Windows.Graphics.Capture。capture_source.cpp） ---
+
+struct MonitorInfo {
+    std::string deviceName;  // "\\.\DISPLAY1" など（GDI のデバイス名）
+    int width = 0;           // 現在の表示モードのピクセル数（回転後の向き）
+    int height = 0;
+    bool primary = false;
+};
+
+// 接続中のモニタを列挙する。index 0 は必ず主モニタで、残りは EnumDisplayMonitors の順
+bool ListMonitors(std::vector<MonitorInfo>* monitors, std::string* error);
+
+// 送れる画面サイズの上限。1 辺 maxDimension 以下かつ width*height が maxPixels 以下
+struct CaptureLimits {
+    int maxDimension = 0;
+    int64_t maxPixels = 0;
+};
+
+// ListMonitors の monitorIndex 番目をキャプチャする。
+// 画面サイズはモニタの解像度で決まる。起動時に limits を超えていれば失敗し、
+// 解像度変更で超えたときは State() が kUnavailable になる（そのフレームは読み戻さない）。
+// モニタが外れたら、起動時に index から決まったデバイス名のモニタが戻るまで 2 秒ごとに探して
+// 開き直す（別のモニタには切り替えない）。D3D デバイスを失ったら作り直す。
+// 最初のフレームが届くまで最大 1 秒待ってから返す
+std::unique_ptr<FrameSource> OpenCaptureSource(int monitorIndex, bool captureCursor,
+                                               const CaptureLimits& limits, std::string* error);
 
 }  // namespace qvdp

@@ -31,6 +31,29 @@ void CopyTile(const std::vector<uint8_t>& frame, const TileGrid& grid, int tx, i
     }
 }
 
+bool PackBgraRows(const uint8_t* src, size_t srcPitch, int width, int height,
+                  std::vector<uint8_t>* out) {
+    if (width <= 0 || height <= 0) {
+        return false;
+    }
+    const size_t rowBytes = static_cast<size_t>(width) * 4;
+    if (srcPitch < rowBytes) {
+        return false;
+    }
+    out->resize(rowBytes * static_cast<size_t>(height));
+    if (srcPitch == rowBytes) {
+        // 余りがなければ 1 回で写せる
+        std::copy(src, src + out->size(), out->begin());
+        return true;
+    }
+    for (int row = 0; row < height; ++row) {
+        const uint8_t* line = src + srcPitch * static_cast<size_t>(row);
+        std::copy(line, line + rowBytes,
+                  out->begin() + static_cast<ptrdiff_t>(rowBytes * static_cast<size_t>(row)));
+    }
+    return true;
+}
+
 void HashAllTiles(const std::vector<uint8_t>& frame, const TileGrid& grid,
                   std::vector<uint32_t>* hashes) {
     hashes->assign(static_cast<size_t>(grid.TileCount()), 0);

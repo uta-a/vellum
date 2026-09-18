@@ -26,7 +26,7 @@ class Server {
 public:
     ~Server();
 
-    // listen を開始する。bindAddress は "0.0.0.0" のような IPv4 アドレス
+    // listen を開始する。bindAddress は "127.0.0.1" のような IPv4 アドレス
     bool Start(uint16_t port, const std::string& bindAddress, const TileGrid& grid,
                std::string* error);
     void Stop();
@@ -38,6 +38,10 @@ public:
 
     // パケットを 1 つ送る。落ちたら false（呼び出し側は Disconnect して accept に戻る）
     bool Send(const std::vector<uint8_t>& packet);
+
+    // 画面サイズが変わったときに呼ぶ（config を送り直す前）。以降の resend_req は新しい
+    // タイル数で検証する。溜まっている再送要求と、古い grid で解釈中の再送要求は捨てる
+    void SetGrid(const TileGrid& grid);
 
     // 受信スレッドが溜めた再送要求を取り出す。count=0 の全画面要求は *allTiles=true
     void TakeResendRequests(std::vector<TileIndex>* tiles, bool* allTiles);
@@ -52,7 +56,11 @@ private:
     // 相手が閉じるか不正なパケットを送ってきたときに呼ぶ。理由をログに出す
     void FailConnection(const char* reason);
 
+    std::mutex gridMutex_;  // grid_ は受信スレッドも読む
     TileGrid grid_;
+    // SetGrid のたびに増える。受信スレッドは解釈に使った grid の世代を覚えておき、
+    // 再送要求を積む直前（resendMutex_ の中）に照合して、古い grid のものは捨てる
+    std::atomic<uint64_t> gridGeneration_{0};
     uintptr_t listenSocket_ = ~static_cast<uintptr_t>(0);  // INVALID_SOCKET
     uintptr_t clientSocket_ = ~static_cast<uintptr_t>(0);
     std::atomic<bool> connected_{false};

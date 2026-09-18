@@ -92,7 +92,7 @@ bool Server::Start(uint16_t port, const std::string& bindAddress, const TileGrid
         *error = "WSAStartup failed";
         return false;
     }
-    grid_ = grid;
+    SetGrid(grid);
 
     sockaddr_in address{};
     address.sin_family = AF_INET;
@@ -207,6 +207,19 @@ bool Server::Send(const std::vector<uint8_t>& packet) {
     return true;
 }
 
+void Server::SetGrid(const TileGrid& grid) {
+    {
+        std::lock_guard<std::mutex> lock(gridMutex_);
+        grid_ = grid;
+        gridGeneration_.fetch_add(1);
+    }
+    // 世代を進めてから消す。受信スレッドが世代の照合を済ませて積んだものは、ここで消える。
+    // 照合がこの後なら世代が合わずに捨てられる
+    std::lock_guard<std::mutex> lock(resendMutex_);
+    resendTiles_.clear();
+    resendAll_ = false;
+}
+
 void Server::TakeResendRequests(std::vector<TileIndex>* tiles, bool* allTiles) {
     std::lock_guard<std::mutex> lock(resendMutex_);
     tiles->swap(resendTiles_);
@@ -240,11 +253,7 @@ void Server::FailConnection(const char* reason) {
 
 void Server::ReceiveLoop() {
     const SOCKET socket = static_cast<SOCKET>(clientSocket_);
-    // resend_req 以外は受け付けないので、払い出すバッファはこの上限で足りる。
-    // payload_len が 32MiB 以下でも、ここを超えていれば不正として切る
-    const size_t maxPayload = 4 + static_cast<size_t>(grid_.TileCount()) * 4;
     std::vector<uint8_t> payload;
-    payload.reserve(maxPayload);
 
     char reason[96];
     while (connected_.load()) {
@@ -270,6 +279,20 @@ void Server::ReceiveLoop() {
             FailConnection(reason);
             return;
         }
+
+        // 画面サイズは接続中にも変わりうる（キャプチャ対象の解像度変更）。パケットごとに読み直す。
+        // Quest が古い config のタイル座標で出した resend_req が、変更後に届いて新しい grid で
+        // 範囲外になった場合は、ParseResendReq が失敗して切断になる（再接続で config からやり直す）
+        TileGrid grid;
+        uint64_t gridGeneration = 0;
+        {
+            std::lock_guard<std::mutex> lock(gridMutex_);
+            grid = grid_;
+            gridGeneration = gridGeneration_.load();
+        }
+        // resend_req 以外は受け付けないので、払い出すバッファはこの上限で足りる。
+        // payload_len が 32MiB 以下でも、ここを超えていれば不正として切る
+        const size_t maxPayload = 4 + static_cast<size_t>(grid.TileCount()) * 4;
 
         PacketHeader header;
         if (!ParseHeader(headerBytes, kHeaderSize, &header)) {
@@ -316,13 +339,18 @@ void Server::ReceiveLoop() {
         }
 
         std::vector<TileIndex> tiles;
-        if (!ParseResendReq(payload.data(), payload.size(), static_cast<uint16_t>(grid_.tilesX),
-                            static_cast<uint16_t>(grid_.tilesY), &tiles)) {
+        if (!ParseResendReq(payload.data(), payload.size(), static_cast<uint16_t>(grid.tilesX),
+                            static_cast<uint16_t>(grid.tilesY), &tiles)) {
             FailConnection("malformed resend_req");
             return;
         }
 
         std::lock_guard<std::mutex> lock(resendMutex_);
+        if (gridGeneration != gridGeneration_.load()) {
+            // 解釈している間に SetGrid された。古い grid の座標なので積まない
+            // （サイズ変更後は全タイルを送り直すので、要求を捨てても取りこぼさない）
+            continue;
+        }
         if (tiles.empty()) {
             // count=0 は全画面の再送要求
             resendAll_ = true;
@@ -330,7 +358,7 @@ void Server::ReceiveLoop() {
         } else if (!resendAll_) {
             resendTiles_.insert(resendTiles_.end(), tiles.begin(), tiles.end());
             // 悪意のある繰り返しで無限に伸びないよう、タイル総数ぶんで頭打ちにする
-            if (resendTiles_.size() > static_cast<size_t>(grid_.TileCount())) {
+            if (resendTiles_.size() > static_cast<size_t>(grid.TileCount())) {
                 resendAll_ = true;
                 resendTiles_.clear();
             }

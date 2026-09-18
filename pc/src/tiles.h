@@ -60,6 +60,12 @@ inline uint32_t Fnv1a32(const uint8_t* data, size_t len) {
 void CopyTile(const std::vector<uint8_t>& frame, const TileGrid& grid, int tx, int ty,
               std::vector<uint8_t>* out);
 
+// 行ピッチ srcPitch の BGRA8 画像から、行末の余りを詰めて out（width*height*4）に写す。
+// D3D11 の Map で得る RowPitch は width*4 より大きいことがある。
+// srcPitch が width*4 より小さい、または width/height が 0 以下なら何もせず false
+bool PackBgraRows(const uint8_t* src, size_t srcPitch, int width, int height,
+                  std::vector<uint8_t>* out);
+
 // 全タイルのハッシュを行優先で計算する
 void HashAllTiles(const std::vector<uint8_t>& frame, const TileGrid& grid,
                   std::vector<uint32_t>* hashes);

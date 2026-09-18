@@ -9,6 +9,7 @@ PC 側で生成した専用の仮想ディスプレイを、コンポジショ�
 ## 構成
 
 - `quest/` — Quest 側アプリ（C++ / OpenXR / GLES、NativeActivity）
+- `pc/` — PC 側サーバー `vellum-server`（C++ / Windows.Graphics.Capture。QVDP で画面を送る）
 - `tools/` — 可読性比較用のテスト画像生成と転送スクリプト
 - `docs/` — タスク一覧と測定結果
 
@@ -97,9 +98,12 @@ adb shell setprop debug.vellum.recenter 1
 `debug.vellum.image`）は効かない。空にすると切断して静止画モードに戻る。
 
 ```
-adb shell setprop debug.vellum.host 192.168.1.10
+adb shell setprop debug.vellum.host 127.0.0.1
 adb shell setprop debug.vellum.host ""
 ```
+
+`127.0.0.1` は USB 接続（`adb reverse`）の場合。Wi-Fi で繋ぐときは PC の LAN の IP を入れる
+（「PC 側サーバー」の接続例を参照）。
 
 受信中は 1 秒ごとに `net:` で始まる統計行が logcat に出る。
 
@@ -109,6 +113,76 @@ adb shell setprop debug.vellum.host ""
 - `reconnect_attempts` — 接続を試みた回数（最初の 1 回を含む累計）
 
 切断中も最後に受信した画面を出し続ける。まだ一度も config を受け取っていないときだけ何も表示しない。
+
+## PC 側サーバー（vellum-server）
+
+PC の画面を QVDP（`docs/protocol.md`）で Quest に送る。Windows 専用。
+
+必要なもの:
+
+- Visual Studio 2022（C++ によるデスクトップ開発）と CMake 3.22 以上
+- Windows SDK（10.0.26100 で確認。C++/WinRT は SDK 同梱のヘッダを使う）
+- キャプチャ枠を消すには Windows 11 が必要
+
+ビルドとテスト:
+
+```
+cmake -S pc -B pc/build -G "Visual Studio 17 2022" -A x64
+cmake --build pc/build --config Release
+ctest --test-dir pc/build -C Release --output-on-failure
+```
+
+実行ファイルは `pc/build/Release/vellum-server.exe`。
+
+| オプション | 既定 | 内容 |
+| --- | --- | --- |
+| `--capture [index]` | - | モニタをキャプチャして送る。index は `--list-monitors` の番号（省略時 0 = 主モニタ） |
+| `--list-monitors` | - | モニタの一覧（index、デバイス名、解像度、主モニタか）を出して終了する |
+| `--no-cursor` | - | マウスカーソルをキャプチャに描き込まない |
+| `--synthetic` | ○ | 合成パターンを送る（`--scenario idle / typing / window / full`） |
+| `--dir <path>` | - | `<path>` の PNG をファイル名順に送る（`--width` / `--height` と同じサイズであること） |
+| `--bind <addr>` | 127.0.0.1 | 待ち受ける IPv4 アドレス |
+| `--port <n>` | 9631 | 待ち受けるポート |
+| `--fps <n>` | 10 | 画面を調べて送る回数（毎秒） |
+
+`--capture` の画面サイズはモニタの解像度で決まる（`--width` / `--height` は無視）。Quest が受け付ける
+1 辺 8192px 以下・合計 16M ピクセル以下を超える画面は送らない。解像度を変えると config を送り直し、
+モニタが外れたときは、起動時に選んだモニタと同じデバイス名（`\\.\DISPLAY2` など。`--list-monitors` に出る名前）
+のモニタがつながるまで 2 秒ごとに探して開き直す。別のモニタには切り替えない。その間は画面を更新しない。
+
+**キャプチャ中の黄色い枠は常に消している。** 画面上にはキャプチャ中であることを示すものが出ないので、
+起動ログの `capture border disabled (no on-screen capture indicator)` とサーバーのウィンドウで判断すること。
+
+### 接続例
+
+USB（既定）。サーバーはループバックだけで待ち受け、`adb reverse` で Quest の 9631 番を PC に繋ぐ。
+
+```
+pc\build\Release\vellum-server.exe --capture
+adb reverse tcp:9631 tcp:9631
+adb shell setprop debug.vellum.host 127.0.0.1
+```
+
+使い終わったら `adb reverse --remove-all` で転送を外す。残しておくと、次にサーバーを起動したとき
+Quest のアプリがそのまま繋がり、画面が流れ始める。
+
+Wi-Fi。LAN に向けて待ち受け、Quest には PC の LAN の IP を設定する。
+
+```
+pc\build\Release\vellum-server.exe --capture --bind 0.0.0.0
+adb shell setprop debug.vellum.host 192.168.1.10
+```
+
+QVDP は平文で認証もない。ループバック以外で待ち受けると同じネットワークの誰でも画面を受信できるので、
+起動時に `WARNING` を出す。信頼できる LAN でだけ使い、外からは Tailscale などでリンクごと保護すること。
+
+サーバーは 1 秒ごとに `[stat]` 行を出す。
+
+- `fps` / `tiles` — 画面を調べた回数と、1 回あたりの変化タイル数
+- `sent` / `ratio` — 送信量と LZ4 の圧縮率
+- `cap` — Windows.Graphics.Capture から届いたフレーム数（毎秒。画面が変わったときだけ届く）
+- `readback` — GPU から画面を読み戻すのにかかった時間（平均と最大）
+- `(idle)` — 3 秒以上 tile_batch を送っていない（tile_hashes は 5 秒ごとに送り続ける）
 
 ## ホストでの単体テスト
 

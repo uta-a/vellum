@@ -33,7 +33,8 @@ endif()
 add_library(vellum_core STATIC
     src/protocol.cpp
     src/tiles.cpp
-    src/encoder.cpp)
+    src/encoder.cpp
+    src/address.cpp)
 target_include_directories(vellum_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -43,8 +44,11 @@ target_compile_options(vellum_core PRIVATE ${VELLUM_WARNINGS})
 add_executable(vellum-server
     src/main.cpp
     src/server.cpp
-    src/frame_source.cpp)
-target_link_libraries(vellum-server PRIVATE vellum_core ws2_32)
+    src/frame_source.cpp
+    src/capture_source.cpp)
+# キャプチャは Windows.Graphics.Capture（C++/WinRT）。C++/WinRT は Windows SDK 同梱の
+# ヘッダ（Include/<ver>/cppwinrt）を使うので NuGet は不要。co_await は使わず /std:c++17 のまま
+target_link_libraries(vellum-server PRIVATE vellum_core ws2_32 d3d11 dxgi windowsapp)
 target_compile_options(vellum-server PRIVATE ${VELLUM_WARNINGS})
 
 enable_testing()
