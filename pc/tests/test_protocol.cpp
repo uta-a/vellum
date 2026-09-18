@@ -193,6 +193,68 @@ void TestResendReqRoundTrip() {
     assert(!ParseResendReq(payload.data(), 3, 20, 13, &parsed));
 }
 
+void TestPingPong() {
+    // 上位 32bit まで使う値で、u64 のバイト順（リトルエンディアン）を確かめる
+    const uint64_t time = 0x0123456789abcdefull;
+    const std::vector<uint8_t> ping = BuildPing(time, 5);
+    PacketHeader header;
+    assert(ParseHeader(ping.data(), ping.size(), &header));
+    assert(header.type == kTypePing);
+    assert(header.codec == kCodecRaw);
+    assert(header.frameSeq == 5);
+    assert(header.payloadLen == kPingPayloadLen);
+    assert(header.screenId == 0);
+    assert(ping.size() == kHeaderSize + kPingPayloadLen);
+    assert(ping[kHeaderSize] == 0xef && ping[kHeaderSize + 7] == 0x01);
+
+    // クライアントは payload をそのまま返す
+    const std::vector<uint8_t> pong = BuildPong(time, 6);
+    assert(ParseHeader(pong.data(), pong.size(), &header));
+    assert(header.type == kTypePong);
+    assert(header.payloadLen == kPingPayloadLen);
+    assert(std::vector<uint8_t>(pong.begin() + kHeaderSize, pong.end()) ==
+           std::vector<uint8_t>(ping.begin() + kHeaderSize, ping.end()));
+
+    uint64_t parsed = 0;
+    assert(ParsePong(pong.data() + kHeaderSize, kPingPayloadLen, &parsed));
+    assert(parsed == time);
+
+    // payload_len は 8 ちょうどでなければ不正
+    assert(!ParsePong(pong.data() + kHeaderSize, kPingPayloadLen - 1, &parsed));
+    std::vector<uint8_t> longer(pong.begin() + kHeaderSize, pong.end());
+    longer.push_back(0);
+    assert(!ParsePong(longer.data(), longer.size(), &parsed));
+    assert(!ParsePong(nullptr, 0, &parsed));
+}
+
+void TestPingHistory() {
+    PingHistory history;
+    uint64_t rtt = 0;
+
+    // 送っていない時刻は数えない
+    assert(!history.Match(1000, 2000, &rtt));
+
+    history.Add(1000);
+    history.Add(2000);
+    // 未来の時刻は数えない（送った時刻と一致していても、now より後なら不正）
+    assert(!history.Match(2000, 1500, &rtt));
+    assert(history.Match(1000, 1250, &rtt));
+    assert(rtt == 250);
+    // 同じ ping への 2 度目の pong は数えない
+    assert(!history.Match(1000, 1300, &rtt));
+    assert(history.Match(2000, 2600, &rtt));
+    assert(rtt == 600);
+
+    // kPingHistory 件を超えたら古いものから忘れる
+    for (uint64_t i = 0; i < kPingHistory + 1; ++i) {
+        history.Add(10000 + i);
+    }
+    assert(!history.Match(10000, 20000, &rtt));
+    assert(history.Match(10001, 20000, &rtt));
+    assert(history.Match(10000 + kPingHistory, 20000, &rtt));
+    assert(rtt == 20000 - (10000 + kPingHistory));
+}
+
 }  // namespace
 
 int main() {
@@ -201,6 +263,8 @@ int main() {
     TestTileBatchRoundTrip();
     TestTileHashesRoundTrip();
     TestResendReqRoundTrip();
+    TestPingPong();
+    TestPingHistory();
     std::printf("test_protocol: ok\n");
     return 0;
 }

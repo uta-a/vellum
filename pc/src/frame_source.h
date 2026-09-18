@@ -1,9 +1,12 @@
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
+
+#include "tiles.h"
 
 // 画面内容の出どころ。「連番画像」「合成パターン」「実モニタのキャプチャ」の 3 種類。
 // いずれも BGRA8（PC 側キャプチャと同じ並び）の width*height*4 バイトを返す。
@@ -16,6 +19,16 @@ struct CaptureStats {
     size_t readbacks = 0;       // staging テクスチャから読み戻した回数
     double readbackMs = 0.0;    // 読み戻しにかかった時間の合計（コピー発行から Unmap まで）
     double readbackMaxMs = 0.0;
+    size_t fullReadbacks = 0;   // readbacks のうち、変化領域を使わず画面全体を読み戻した回数
+};
+
+// 直前の Frame で読み戻したフレームの時刻（キャプチャのみ）。どちらも steady_clock
+struct FrameTiming {
+    // Direct3D11CaptureFrame.SystemRelativeTime（QPC 基準）を steady_clock に直したもの。
+    // 実測では FrameArrived より数 ms 後の時刻になることがある（合成の表示予定時刻とみられる）
+    std::chrono::steady_clock::time_point captured;
+    // FrameArrived が呼ばれた時刻
+    std::chrono::steady_clock::time_point arrived;
 };
 
 // ソースが今の内容を送れるか
@@ -34,13 +47,38 @@ public:
     virtual const std::vector<uint8_t>& Frame(int frameIndex) = 0;
 
     // 直前の Frame 呼び出しで内容が更新された可能性があれば true。
-    // false なら前回の Frame と同じバイト列なので、呼び出し側はハッシュ計算を省いてよい
+    // false なら前回の Frame と同じバイト列なので、呼び出し側は差分検出を省いてよい
     virtual bool Updated() const { return true; }
+
+    // 直前の Frame 呼び出しで内容が変わりうる範囲（画素）。分かれば rects に入れて true。
+    // false なら範囲は不明で、呼び出し側は画面全体を比べる。範囲外は前回の Frame と同じバイト列
+    virtual bool DirtyRects(std::vector<PixelRect>* rects) const {
+        (void)rects;
+        return false;
+    }
+
+    // true なら新しいフレームが届いたときだけ内容が変わる（キャプチャ）。呼び出し側は
+    // WaitForFrame で到着を待ち、届いたら直ちに Frame を呼ぶ。false なら一定周期で Frame を呼ぶ
+    virtual bool FrameDriven() const { return false; }
+
+    // 新しいフレームが届く、Wake が呼ばれる、ソースの状態が変わる（モニタが外れた等）、
+    // deadline に達する、のいずれかまで待つ。FrameDriven() が false のソースはすぐ戻る
+    virtual void WaitForFrame(std::chrono::steady_clock::time_point deadline) { (void)deadline; }
+
+    // WaitForFrame を起こす。別スレッド（受信スレッドの再送要求など）から呼んでよい
+    virtual void Wake() {}
 
     // 直前の Frame 呼び出し後の状態。kReady 以外のとき、Frame の内容と Width()/Height() は
     // 最後に送れた画面のまま。理由は StateReason() に英語 1 行で入る（ログ用）
     virtual SourceState State() const { return SourceState::kReady; }
     virtual std::string StateReason() const { return std::string(); }
+
+    // 直前の Frame 呼び出しで新しいフレームを読み戻したなら、その時刻を入れて true。
+    // キャプチャ以外と、新しいフレームがなかったときは false
+    virtual bool LastFrameTiming(FrameTiming* timing) const {
+        (void)timing;
+        return false;
+    }
 
     // キャプチャの統計を取り出して累計を 0 に戻す。キャプチャ以外は false
     virtual bool TakeCaptureStats(CaptureStats* stats) {
@@ -97,8 +135,12 @@ struct CaptureLimits {
 // 解像度変更で超えたときは State() が kUnavailable になる（そのフレームは読み戻さない）。
 // モニタが外れたら、起動時に index から決まったデバイス名のモニタが戻るまで 2 秒ごとに探して
 // 開き直す（別のモニタには切り替えない）。D3D デバイスを失ったら作り直す。
-// 最初のフレームが届くまで最大 1 秒待ってから返す
+// 最初のフレームが届くまで最大 1 秒待ってから返す。
+// useDirtyRegions なら WGC の変化領域に重なるタイルだけを読み戻して比べる（Windows 11 24H2 以降）。
+// 変化領域に含まれない変化は、最後に画面全体を読んでから 5 秒以内に（画面が止まっていても）
+// 画面全体を読み直して拾う。それまでは古いまま残りうる
 std::unique_ptr<FrameSource> OpenCaptureSource(int monitorIndex, bool captureCursor,
-                                               const CaptureLimits& limits, std::string* error);
+                                               bool useDirtyRegions, const CaptureLimits& limits,
+                                               std::string* error);
 
 }  // namespace qvdp

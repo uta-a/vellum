@@ -192,26 +192,25 @@ void TestHashAllTiles() {
 void TestCollectTiles() {
     const TileGrid grid = MakeTileGrid(1280, 800);  // 20x13
     const size_t count = static_cast<size_t>(grid.TileCount());
-    std::vector<uint32_t> previous(count, 0);
-    std::vector<uint32_t> hashes(count, 0);
+    std::vector<uint8_t> changedMarks(count, 0);
     std::vector<uint8_t> marks;
     std::vector<TileIndex> tiles;
     size_t changed = 0;
 
     // 変化なし
-    CollectTiles(grid, hashes, previous, false, {}, false, &marks, &tiles, &changed);
+    CollectTiles(grid, changedMarks, false, {}, false, &marks, &tiles, &changed);
     assert(changed == 0);
     assert(tiles.empty());
 
-    // 前フレームがない（接続直後）なら全タイル
-    CollectTiles(grid, hashes, {}, true, {}, false, &marks, &tiles, &changed);
+    // 変化の印がない（接続直後）なら全タイル
+    CollectTiles(grid, {}, true, {}, false, &marks, &tiles, &changed);
     assert(changed == count);
     assert(tiles.size() == count);
 
     // 変化した 2 タイルだけを行優先で返す
-    hashes[static_cast<size_t>(3) * grid.tilesX + 7] = 1;  // (7, 3)
-    hashes[static_cast<size_t>(1) * grid.tilesX + 2] = 1;  // (2, 1)
-    CollectTiles(grid, hashes, previous, false, {}, false, &marks, &tiles, &changed);
+    changedMarks[static_cast<size_t>(3) * grid.tilesX + 7] = 1;  // (7, 3)
+    changedMarks[static_cast<size_t>(1) * grid.tilesX + 2] = 1;  // (2, 1)
+    CollectTiles(grid, changedMarks, false, {}, false, &marks, &tiles, &changed);
     assert(changed == 2);
     assert(tiles.size() == 2);
     assert(tiles[0].x == 2 && tiles[0].y == 1);
@@ -223,7 +222,7 @@ void TestCollectTiles() {
     resend.push_back({0, 0});
     resend.push_back({19, 12});
     resend.push_back({19, 12});  // 重複
-    CollectTiles(grid, hashes, previous, false, resend, false, &marks, &tiles, &changed);
+    CollectTiles(grid, changedMarks, false, resend, false, &marks, &tiles, &changed);
     assert(changed == 2);  // changedCount には再送ぶんを含めない
     assert(tiles.size() == 4);
     assert(tiles[0].x == 0 && tiles[0].y == 0);
@@ -236,17 +235,233 @@ void TestCollectTiles() {
     bad.push_back({static_cast<uint16_t>(grid.tilesX), 0});
     bad.push_back({0, static_cast<uint16_t>(grid.tilesY)});
     bad.push_back({0xffff, 0xffff});
-    CollectTiles(grid, hashes, previous, false, bad, false, &marks, &tiles, &changed);
+    CollectTiles(grid, changedMarks, false, bad, false, &marks, &tiles, &changed);
     assert(tiles.size() == 2);  // 変化した 2 タイルだけ
 
     // count=0 の再送要求（resendAll）は全タイル。changedCount は変化ぶんのまま
-    CollectTiles(grid, hashes, previous, false, {}, true, &marks, &tiles, &changed);
+    CollectTiles(grid, changedMarks, false, {}, true, &marks, &tiles, &changed);
     assert(changed == 2);
     assert(tiles.size() == count);
     for (size_t i = 0; i < count; ++i) {
         assert(tiles[i].x == static_cast<uint16_t>(i % grid.tilesX));
         assert(tiles[i].y == static_cast<uint16_t>(i / grid.tilesX));
     }
+}
+
+void TestCopyBgraRect() {
+    // 行末に余りのある 130×70 の画像から、(3, 2) 起点の 5×4 だけを写す
+    const TileGrid grid = MakeTileGrid(130, 70);
+    const std::vector<uint8_t> source = MakeFrame(grid);
+    const size_t stride = static_cast<size_t>(grid.width) * 4;
+    const size_t pitch = stride + 16;
+    std::vector<uint8_t> pitched(pitch * grid.height, 0xee);
+    for (int y = 0; y < grid.height; ++y) {
+        std::memcpy(pitched.data() + pitch * y, source.data() + stride * y, stride);
+    }
+
+    std::vector<uint8_t> frame(source.size(), 0);
+    PixelRect rect;
+    rect.x = 3;
+    rect.y = 2;
+    rect.width = 5;
+    rect.height = 4;
+    assert(CopyBgraRect(pitched.data(), pitch, grid.width, grid.height, rect, &frame));
+    for (int y = 0; y < grid.height; ++y) {
+        for (int x = 0; x < grid.width; ++x) {
+            const size_t offset = stride * y + static_cast<size_t>(x) * 4;
+            const bool inside = x >= 3 && x < 8 && y >= 2 && y < 6;
+            for (int c = 0; c < 4; ++c) {
+                assert(frame[offset + c] == (inside ? source[offset + c] : 0));
+            }
+        }
+    }
+
+    // 画面全体も写せる
+    rect = PixelRect{0, 0, grid.width, grid.height};
+    assert(CopyBgraRect(pitched.data(), pitch, grid.width, grid.height, rect, &frame));
+    assert(frame == source);
+
+    // はみ出す・空の矩形、短い pitch、大きさの合わない frame は拒否し、frame に触らない
+    std::vector<uint8_t> untouched(source.size(), 0x11);
+    const PixelRect bad[] = {
+        {-1, 0, 5, 5}, {0, -1, 5, 5}, {126, 0, 5, 5}, {0, 66, 5, 5},
+        {0, 0, 0, 5},  {0, 0, 5, 0},  {0, 0, 131, 1},
+    };
+    for (const PixelRect& r : bad) {
+        assert(!CopyBgraRect(pitched.data(), pitch, grid.width, grid.height, r, &untouched));
+    }
+    rect = PixelRect{0, 0, 1, 1};
+    assert(!CopyBgraRect(pitched.data(), stride - 1, grid.width, grid.height, rect, &untouched));
+    std::vector<uint8_t> small(source.size() - 4, 0x11);
+    assert(!CopyBgraRect(pitched.data(), pitch, grid.width, grid.height, rect, &small));
+    for (uint8_t value : untouched) {
+        assert(value == 0x11);
+    }
+}
+
+void TestMarkTilesInRects() {
+    const TileGrid grid = MakeTileGrid(1000, 700);  // 16x11、端は 40px / 60px
+    std::vector<uint8_t> marks;
+    auto marked = [&](int tx, int ty) {
+        return marks[static_cast<size_t>(ty) * grid.tilesX + tx] != 0;
+    };
+
+    // 矩形がなければ何も付かない
+    assert(MarkTilesInRects(grid, {}, &marks) == 0);
+    assert(marks.size() == static_cast<size_t>(grid.TileCount()));
+
+    // 1 タイルの内側
+    assert(MarkTilesInRects(grid, {{70, 70, 10, 10}}, &marks) == 1);
+    assert(marked(1, 1));
+
+    // タイル境界ちょうどで終わる矩形は、次のタイルに印を付けない（右端・下端は含まない）
+    assert(MarkTilesInRects(grid, {{0, 0, 64, 64}}, &marks) == 1);
+    assert(marked(0, 0) && !marked(1, 0) && !marked(0, 1));
+
+    // 1px でも境界を越えれば隣も付く。2×2 タイル
+    assert(MarkTilesInRects(grid, {{63, 63, 2, 2}}, &marks) == 4);
+    assert(marked(0, 0) && marked(1, 0) && marked(0, 1) && marked(1, 1));
+
+    // 重なる矩形は数を重ねない
+    assert(MarkTilesInRects(grid, {{0, 0, 10, 10}, {5, 5, 10, 10}, {200, 300, 1, 1}}, &marks) ==
+           2);
+    assert(marked(0, 0) && marked(3, 4));
+
+    // 画面からはみ出す部分は切り詰める。空の矩形・画面外の矩形は無視
+    assert(MarkTilesInRects(grid, {{990, 690, 100, 100}}, &marks) == 1);
+    assert(marked(15, 10));
+    assert(MarkTilesInRects(grid,
+                            {{-50, -50, 60, 60},
+                             {10, 10, 0, 5},
+                             {10, 10, 5, -1},
+                             {1000, 0, 5, 5},
+                             {0, 700, 5, 5},
+                             {-100, 0, 50, 5},
+                             {0x7fffff00, 0x7fffff00, 0x7fffffff, 0x7fffffff}},
+                            &marks) == 1);
+    assert(marked(0, 0));
+
+    // 画面全体
+    assert(MarkTilesInRects(grid, {{0, 0, 1000, 700}}, &marks) ==
+           static_cast<size_t>(grid.TileCount()));
+}
+
+void TestMarkedTileRuns() {
+    const TileGrid grid = MakeTileGrid(1000, 700);  // 16x11
+    std::vector<uint8_t> marks(static_cast<size_t>(grid.TileCount()), 0);
+    auto mark = [&](int tx, int ty) { marks[static_cast<size_t>(ty) * grid.tilesX + tx] = 1; };
+    std::vector<PixelRect> runs;
+
+    MarkedTileRuns(grid, marks, &runs);
+    assert(runs.empty());
+
+    // 行 0 に 2 つの範囲、行 10（下端、高さ 60）に右端まで続く範囲
+    mark(1, 0);
+    mark(2, 0);
+    mark(3, 0);
+    mark(5, 0);
+    mark(14, 10);
+    mark(15, 10);
+    MarkedTileRuns(grid, marks, &runs);
+    assert(runs.size() == 3);
+    assert(runs[0].x == 64 && runs[0].y == 0 && runs[0].width == 192 && runs[0].height == 64);
+    assert(runs[1].x == 320 && runs[1].y == 0 && runs[1].width == 64 && runs[1].height == 64);
+    // 右端のタイルは幅 40 に切り詰められている（896 + 64 + 40 = 1000）
+    assert(runs[2].x == 896 && runs[2].y == 640 && runs[2].width == 104 &&
+           runs[2].height == 60);
+
+    // 範囲の和は印のタイルと一致する（MarkTilesInRects に戻すと同じ印になる）
+    std::vector<uint8_t> back;
+    MarkTilesInRects(grid, runs, &back);
+    assert(back == marks);
+
+    // 要素数が合わない印は無視する
+    MarkedTileRuns(grid, std::vector<uint8_t>(3, 1), &runs);
+    assert(runs.empty());
+}
+
+void TestUpdateChangedTiles() {
+    const TileGrid grid = MakeTileGrid(1000, 700);  // 16x11
+    const size_t count = static_cast<size_t>(grid.TileCount());
+    std::vector<uint8_t> frame = MakeFrame(grid);
+    std::vector<uint8_t> previous;
+    std::vector<uint8_t> changed;
+
+    // 前フレームがなければ丸ごと写して全タイル変化
+    assert(UpdateChangedTiles(frame, grid, {}, &previous, &changed) == count);
+    assert(previous == frame);
+    assert(changed == std::vector<uint8_t>(count, 1));
+
+    // 同じ内容なら変化なし
+    assert(UpdateChangedTiles(frame, grid, {}, &previous, &changed) == 0);
+    assert(changed == std::vector<uint8_t>(count, 0));
+
+    // タイル (3, 4) の最終行と、端のタイル (15, 10) の右下の 1 ピクセルを変える
+    auto pixel = [&](int x, int y) { return (static_cast<size_t>(y) * grid.width + x) * 4; };
+    frame[pixel(200, 4 * 64 + 63)] ^= 0x01;
+    frame[pixel(999, 699) + 3] ^= 0x80;
+    assert(UpdateChangedTiles(frame, grid, {}, &previous, &changed) == 2);
+    for (size_t i = 0; i < count; ++i) {
+        const bool expected = i == static_cast<size_t>(4) * grid.tilesX + 3 ||
+                              i == static_cast<size_t>(10) * grid.tilesX + 15;
+        assert((changed[i] != 0) == expected);
+    }
+    // 変化したタイルは previous に写っている
+    assert(previous == frame);
+
+    // 候補のタイルだけを比べる。候補外の変化は見ない（previous にも写さない）
+    frame[pixel(10, 10)] ^= 0x01;     // (0, 0)
+    frame[pixel(700, 300)] ^= 0x01;   // (10, 4)
+    std::vector<uint8_t> candidates(count, 0);
+    candidates[static_cast<size_t>(4) * grid.tilesX + 10] = 1;
+    candidates[static_cast<size_t>(1) * grid.tilesX + 1] = 1;  // 候補だが変わっていない
+    assert(UpdateChangedTiles(frame, grid, candidates, &previous, &changed) == 1);
+    assert(changed[static_cast<size_t>(4) * grid.tilesX + 10] == 1);
+    assert(changed[0] == 0);
+    assert(previous[pixel(700, 300)] == frame[pixel(700, 300)]);
+    assert(previous[pixel(10, 10)] != frame[pixel(10, 10)]);
+
+    // 候補の要素数が合わなければ全タイルを比べる（候補外にしていた (0, 0) も拾う）
+    assert(UpdateChangedTiles(frame, grid, std::vector<uint8_t>(3, 0), &previous, &changed) == 1);
+    assert(changed[0] == 1);
+    assert(previous == frame);
+
+    // 解像度が変わった（大きさが合わない）なら丸ごと写して全タイル変化
+    const TileGrid smaller = MakeTileGrid(130, 70);
+    const std::vector<uint8_t> small = MakeFrame(smaller);
+    assert(UpdateChangedTiles(small, smaller, {}, &previous, &changed) ==
+           static_cast<size_t>(smaller.TileCount()));
+    assert(previous == small);
+    assert(changed.size() == static_cast<size_t>(smaller.TileCount()));
+}
+
+void TestHashMarkedTiles() {
+    const TileGrid grid = MakeTileGrid(1000, 700);
+    const size_t count = static_cast<size_t>(grid.TileCount());
+    std::vector<uint8_t> frame = MakeFrame(grid);
+    std::vector<uint8_t> previous;
+    std::vector<uint8_t> changed;
+    std::vector<uint32_t> hashes;
+
+    // 要素数が合わなければ全タイルを計算する
+    UpdateChangedTiles(frame, grid, {}, &previous, &changed);
+    HashMarkedTiles(frame, grid, changed, &hashes);
+    std::vector<uint32_t> full;
+    HashAllTiles(frame, grid, &full);
+    assert(hashes == full);
+
+    // 変化したタイルだけ計算し直せば、全タイルを計算したのと同じになる
+    frame[(static_cast<size_t>(300) * grid.width + 200) * 4] ^= 0x01;
+    frame[(static_cast<size_t>(650) * grid.width + 990) * 4 + 2] ^= 0x40;
+    assert(UpdateChangedTiles(frame, grid, {}, &previous, &changed) == 2);
+    HashMarkedTiles(previous, grid, changed, &hashes);
+    HashAllTiles(frame, grid, &full);
+    assert(hashes == full);
+
+    // 印のないタイルには触らない
+    std::vector<uint32_t> stale(count, 7);
+    HashMarkedTiles(frame, grid, std::vector<uint8_t>(count, 0), &stale);
+    assert(stale == std::vector<uint32_t>(count, 7));
 }
 
 }  // namespace
@@ -258,6 +473,11 @@ int main() {
     TestPackBgraRows();
     TestHashAllTiles();
     TestCollectTiles();
+    TestCopyBgraRect();
+    TestMarkTilesInRects();
+    TestMarkedTileRuns();
+    TestUpdateChangedTiles();
+    TestHashMarkedTiles();
     std::printf("test_tiles: ok\n");
     return 0;
 }

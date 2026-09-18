@@ -14,6 +14,7 @@ constexpr uint32_t kMagic = 0x50445651u;  // 'QVDP'
 constexpr size_t kHeaderSize = 16;
 constexpr uint32_t kMaxPayloadLen = 32u * 1024u * 1024u;  // 32MiB。超えたら接続を切る
 constexpr int kTileSize = 64;
+constexpr uint32_t kPingPayloadLen = 8;  // ping / pong の payload_len は常に 8
 
 enum PacketType : uint8_t {
     kTypeTileBatch = 0,
@@ -21,6 +22,8 @@ enum PacketType : uint8_t {
     kTypeResendReq = 2,
     kTypeConfig = 3,
     kTypeTileHashes = 4,
+    kTypePing = 5,
+    kTypePong = 6,
 };
 
 enum Codec : uint8_t {
@@ -68,6 +71,11 @@ inline void PutU32(std::vector<uint8_t>& out, uint32_t v) {
     out.push_back(static_cast<uint8_t>((v >> 24) & 0xff));
 }
 
+inline void PutU64(std::vector<uint8_t>& out, uint64_t v) {
+    PutU32(out, static_cast<uint32_t>(v & 0xffffffffu));
+    PutU32(out, static_cast<uint32_t>(v >> 32));
+}
+
 inline uint16_t GetU16(const uint8_t* p) {
     return static_cast<uint16_t>(p[0] | (static_cast<uint16_t>(p[1]) << 8));
 }
@@ -75,6 +83,10 @@ inline uint16_t GetU16(const uint8_t* p) {
 inline uint32_t GetU32(const uint8_t* p) {
     return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
            (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+}
+
+inline uint64_t GetU64(const uint8_t* p) {
+    return static_cast<uint64_t>(GetU32(p)) | (static_cast<uint64_t>(GetU32(p + 4)) << 32);
 }
 
 // --- ヘッダ ---
@@ -98,7 +110,35 @@ std::vector<uint8_t> BuildTileBatch(const TilePayload* tiles, size_t count, uint
 // type=4 tile_hashes。hashes は行優先で tiles_x * tiles_y 個
 std::vector<uint8_t> BuildTileHashes(const std::vector<uint32_t>& hashes, uint16_t frameSeq);
 
+// type=5 ping。serverTimeUs はサーバーの単調増加クロック（マイクロ秒）
+std::vector<uint8_t> BuildPing(uint64_t serverTimeUs, uint16_t frameSeq);
+
 // --- クライアント → サーバー ---
+
+// type=6 pong の payload を解釈する。payload_len が 8 でなければ false（＝接続を切る）
+bool ParsePong(const uint8_t* payload, size_t payloadLen, uint64_t* serverTimeUs);
+
+// テストとクライアント実装の確認用。サーバーは使わない
+std::vector<uint8_t> BuildPong(uint64_t serverTimeUs, uint16_t frameSeq);
+
+// 送った ping の時刻を直近 kPingHistory 件だけ覚えておき、返ってきた pong と照合する。
+// 送っていない時刻や、同じ ping への 2 度目の pong は往復時間に数えない
+constexpr size_t kPingHistory = 8;
+
+class PingHistory {
+public:
+    // 送った ping の時刻を覚える。kPingHistory 件を超えたら古いものから忘れる
+    void Add(uint64_t serverTimeUs);
+
+    // serverTimeUs が覚えている ping のどれかと一致し、nowUs 以前なら、その ping を忘れて
+    // 往復時間（マイクロ秒）を rttUs に入れて true。それ以外は false（何も変えない）
+    bool Match(uint64_t serverTimeUs, uint64_t nowUs, uint64_t* rttUs);
+
+private:
+    uint64_t times_[kPingHistory] = {};
+    bool valid_[kPingHistory] = {};
+    size_t next_ = 0;
+};
 
 // type=2 resend_req。tilesX/tilesY を超えるタイル座標や長さの食い違いは false（＝接続を切る）
 bool ParseResendReq(const uint8_t* payload, size_t payloadLen, uint16_t tilesX, uint16_t tilesY,

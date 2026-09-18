@@ -102,6 +102,62 @@ std::vector<uint8_t> BuildTileHashes(const std::vector<uint32_t>& hashes, uint16
     return packet;
 }
 
+namespace {
+
+// ping と pong は type だけが違い、payload は同じ u64 1 つ
+std::vector<uint8_t> BuildTimestampPacket(uint8_t type, uint64_t serverTimeUs, uint16_t frameSeq) {
+    std::vector<uint8_t> packet;
+    packet.reserve(kHeaderSize + kPingPayloadLen);
+
+    PacketHeader header;
+    header.type = type;
+    header.codec = kCodecRaw;
+    header.frameSeq = frameSeq;
+    header.payloadLen = kPingPayloadLen;
+    WriteHeader(packet, header);
+
+    PutU64(packet, serverTimeUs);
+    return packet;
+}
+
+}  // namespace
+
+std::vector<uint8_t> BuildPing(uint64_t serverTimeUs, uint16_t frameSeq) {
+    return BuildTimestampPacket(kTypePing, serverTimeUs, frameSeq);
+}
+
+bool ParsePong(const uint8_t* payload, size_t payloadLen, uint64_t* serverTimeUs) {
+    if (payloadLen != kPingPayloadLen) {
+        return false;
+    }
+    *serverTimeUs = GetU64(payload);
+    return true;
+}
+
+std::vector<uint8_t> BuildPong(uint64_t serverTimeUs, uint16_t frameSeq) {
+    return BuildTimestampPacket(kTypePong, serverTimeUs, frameSeq);
+}
+
+void PingHistory::Add(uint64_t serverTimeUs) {
+    times_[next_] = serverTimeUs;
+    valid_[next_] = true;
+    next_ = (next_ + 1) % kPingHistory;
+}
+
+bool PingHistory::Match(uint64_t serverTimeUs, uint64_t nowUs, uint64_t* rttUs) {
+    if (serverTimeUs > nowUs) {
+        return false;
+    }
+    for (size_t i = 0; i < kPingHistory; ++i) {
+        if (valid_[i] && times_[i] == serverTimeUs) {
+            valid_[i] = false;
+            *rttUs = nowUs - serverTimeUs;
+            return true;
+        }
+    }
+    return false;
+}
+
 bool ParseResendReq(const uint8_t* payload, size_t payloadLen, uint16_t tilesX, uint16_t tilesY,
                     std::vector<TileIndex>* tiles) {
     tiles->clear();

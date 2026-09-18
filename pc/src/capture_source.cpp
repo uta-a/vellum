@@ -1,9 +1,19 @@
 // Windows.Graphics.Capture による実モニタのキャプチャ。
 //
 // 流れ:
-//   1. FrameArrived（フレームプールのワーカースレッド）で最新フレームだけを手元に残す
-//   2. Frame（メインスレッド）がそれを受け取り、staging テクスチャへ CopyResource → Map で読み戻す
-//   3. 行ピッチを詰めて BGRA8 の width*height*4 にし、あとは既存の HashAllTiles / CollectTiles に任せる
+//   1. FrameArrived（フレームプールのワーカースレッド）で最新フレームだけを手元に残し、
+//      WaitForFrame で待っているメインスレッドを起こす
+//   2. Frame（メインスレッド）がそれを受け取り、staging テクスチャへコピー → Map で読み戻す
+//   3. 行ピッチを詰めて BGRA8 の width*height*4 にし、差分検出（UpdateChangedTiles）に任せる
+//
+// 変化領域（Direct3D11CaptureFrame.DirtyRegions、Windows 11 24H2 以降）は --dirty-regions を
+// 指定したときだけ使う。使うときは、それに重なるタイルだけを読み戻し、DirtyRects で呼び出し側に
+// 比較範囲として渡す。取れない環境・セッションの張り直し直後・フレームを取りこぼした後は画面全体を読む。
+// 読み戻さなかったフレームの変化領域は、次に読み戻すフレームの変化領域に足し合わせる。
+// 既定で使わないのは、実測（Windows 11 26200）で変化領域に含まれない変化があったため
+// （タスクバーの行や画面右端など）。その取りこぼしは、最後に画面全体を読んでから 5 秒で直す。
+// 部分的に読み戻すたびにフレームを GPU 上の控え（lastFrame_）に写しておき、5 秒たっても
+// 新しいフレームが来なければ（画面が止まっていれば）控えから画面全体を読み戻す。
 //
 // D3D11 の immediate context に触るのはメインスレッドだけ。FrameArrived 側はフレームの
 // 受け渡しとプールの作り直ししかしないので、ID3D10Multithread による排他は要らない。
@@ -31,6 +41,7 @@
 #include <windows.graphics.capture.interop.h>
 #include <windows.graphics.directx.direct3d11.interop.h>
 
+#include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Graphics.Capture.h>
 #include <winrt/Windows.Graphics.DirectX.Direct3D11.h>
@@ -40,6 +51,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <mutex>
 #include <set>
@@ -62,9 +74,16 @@ constexpr int kPoolBuffers = 2;
 constexpr auto kFirstFrameTimeout = std::chrono::seconds(1);
 // モニタが外れたときに開き直しを試す間隔
 constexpr auto kReopenInterval = std::chrono::seconds(2);
-// D3D デバイスを作り直す試行。失敗が続けば復旧不能とする
+// D3D デバイスを作り直す試行。失敗が続けば復旧不能とする。
+// 作り直した直後にまた失ったときも、この間隔を空けてから次を試す（空回りしない）
 constexpr int kDeviceRecreateAttempts = 3;
 constexpr auto kDeviceRecreateDelay = std::chrono::seconds(1);
+// WGC のフレーム間隔の下限（GraphicsCaptureSession.MinUpdateInterval）。既定の間引きをなくす
+constexpr std::chrono::milliseconds kMinUpdateInterval(1);
+// 変化領域がこれより細かく分かれていたら、数えるより画面全体を読むほうが早いので全体に切り替える
+constexpr size_t kMaxDirtyRects = 1024;
+// 変化領域だけを読み戻していても、この間隔で画面全体を読み戻して比べ直す
+constexpr auto kFullReadbackInterval = std::chrono::seconds(5);
 
 struct MonitorEntry {
     HMONITOR handle = nullptr;
@@ -183,6 +202,49 @@ const char* AccessStatusName(AccessStatus status) {
     return "unknown";
 }
 
+// Direct3D11CaptureFrame.SystemRelativeTime（QPC を 100ns 単位にしたもの）を steady_clock に直す。
+// steady_clock の起点に依存しないよう、今の QPC との差を今の steady_clock から引く
+Clock::time_point SystemRelativeToSteady(winrt::Windows::Foundation::TimeSpan systemRelative,
+                                         Clock::time_point now) {
+    LARGE_INTEGER counter{};
+    LARGE_INTEGER frequency{};
+    QueryPerformanceCounter(&counter);
+    QueryPerformanceFrequency(&frequency);
+    const int64_t ticks = counter.QuadPart;
+    const int64_t hz = frequency.QuadPart;
+    // ticks * 10^7 はあふれうるので、秒と端数に分けて 100ns 単位にする
+    const int64_t now100ns = (ticks / hz) * 10000000 + (ticks % hz) * 10000000 / hz;
+    const std::chrono::duration<int64_t, std::ratio<1, 10000000>> age(now100ns -
+                                                                       systemRelative.count());
+    return now - std::chrono::duration_cast<Clock::duration>(age);
+}
+
+// フレームの変化領域を読む。取れない（未対応、ReportOnly 以外、数が多すぎる、空）なら false。
+// 空を「変化なし」とは扱わない。フレームが届いた以上、どこかが変わっているはずなので全体を比べる
+bool ReadDirtyRegions(const wgc::Direct3D11CaptureFrame& frame, std::vector<PixelRect>* rects) {
+    rects->clear();
+    const auto frame2 = frame.try_as<wgc::IDirect3D11CaptureFrame2>();
+    if (frame2 == nullptr ||
+        frame2.DirtyRegionMode() != wgc::GraphicsCaptureDirtyRegionMode::ReportOnly) {
+        return false;
+    }
+    const auto regions = frame2.DirtyRegions();
+    const uint32_t count = regions.Size();
+    if (count == 0 || count > kMaxDirtyRects) {
+        return false;
+    }
+    rects->reserve(count);
+    for (const winrt::Windows::Graphics::RectInt32& region : regions) {
+        PixelRect rect;
+        rect.x = region.X;
+        rect.y = region.Y;
+        rect.width = region.Width;
+        rect.height = region.Height;
+        rects->push_back(rect);
+    }
+    return true;
+}
+
 // 同じ HRESULT を毎フレーム出し続けないよう、発生箇所ごとに 1 回だけ出す
 enum LogSite {
     kSiteFrameArrived,
@@ -195,11 +257,16 @@ class CaptureSource : public FrameSource {
 public:
     ~CaptureSource() override;
 
-    bool Open(int monitorIndex, bool captureCursor, const CaptureLimits& limits,
-              std::string* error);
+    bool Open(int monitorIndex, bool captureCursor, bool useDirtyRegions,
+              const CaptureLimits& limits, std::string* error);
 
     const std::vector<uint8_t>& Frame(int frameIndex) override;
     bool Updated() const override { return updated_; }
+    bool DirtyRects(std::vector<PixelRect>* rects) const override;
+    bool FrameDriven() const override { return true; }
+    void WaitForFrame(Clock::time_point deadline) override;
+    void Wake() override;
+    bool LastFrameTiming(FrameTiming* timing) const override;
     SourceState State() const override;
     std::string StateReason() const override;
     bool TakeCaptureStats(CaptureStats* stats) override;
@@ -215,13 +282,22 @@ private:
     // D3D デバイスを作り直してからセッションを張り直す。デバイスを作れなければ failed_
     void RecoverDevice();
     void ApplyBorderSetting();
+    // フレームの間引きを止め（MinUpdateInterval）、変化領域の報告（DirtyRegionMode）を有効にする
+    void ApplyLatencySettings();
 
     void OnFrameArrived(const wgc::Direct3D11CaptureFramePool& pool,
                         const wgd::Direct3D11::IDirect3DDevice& device, uint64_t generation);
     void OnItemClosed(uint64_t generation);
 
-    // frame を buffer_ に読み戻す。使えないフレームなら false（buffer_ は前のまま）
-    bool ReadBack(const wgc::Direct3D11CaptureFrame& frame);
+    // frame を buffer_ に読み戻す。使えないフレームなら false（buffer_ は前のまま）。
+    // dirtyKnown なら dirty に重なるタイルだけを読み戻す（条件がそろわなければ画面全体）
+    bool ReadBack(const wgc::Direct3D11CaptureFrame& frame, bool dirtyKnown,
+                  const std::vector<PixelRect>& dirty);
+    // 部分的に読み戻したまま kFullReadbackInterval たったら、控え（lastFrame_）から画面全体を
+    // 読み戻す。読み戻したら true
+    bool RefreshFromLastFrame();
+    // 部分読み戻しの後、画面全体をまだ読み直していない（控えから読み直す必要がある）
+    bool RefreshPending() const { return partialSinceFull_ && lastFrameValid_; }
     void EnsureStaging(int width, int height);
     // 送れるサイズか。送れなければ理由を入れて false
     bool FitsLimits(int width, int height, std::string* reason) const;
@@ -230,6 +306,7 @@ private:
     int monitorIndex_ = 0;
     std::string deviceName_;  // 起動時に index から決まったデバイス名。開き直しはこの名前だけを探す
     bool captureCursor_ = true;
+    bool useDirtyRegions_ = false;
     CaptureLimits limits_;
 
     winrt::com_ptr<ID3D11Device> d3dDevice_;
@@ -237,6 +314,10 @@ private:
     winrt::com_ptr<ID3D11Texture2D> staging_;
     int stagingWidth_ = 0;
     int stagingHeight_ = 0;
+    // 最後に部分的に読み戻したフレームの控え（DEFAULT usage、staging と同じ大きさ）。
+    // --dirty-regions のときだけ作る
+    winrt::com_ptr<ID3D11Texture2D> lastFrame_;
+    bool lastFrameValid_ = false;
 
     wgd::Direct3D11::IDirect3DDevice device_{nullptr};
     wgc::GraphicsCaptureItem item_{nullptr};
@@ -247,7 +328,16 @@ private:
 
     // latestMutex_ で守るもの。FrameArrived のスレッドとメインスレッドの両方が触る
     std::mutex latestMutex_;
+    std::condition_variable frameCondition_;       // latest_ が置かれた・Wake された等を知らせる
     wgc::Direct3D11CaptureFrame latest_{nullptr};  // FrameArrived が置き、Frame が取る
+    FrameTiming latestTiming_;                     // latest_ の時刻
+    // latest_ までの変化領域。取られずに捨てたフレームのぶんも足し合わせてある。
+    // latestDirtyKnown_ が false なら不明（画面全体を読み戻す）
+    std::vector<PixelRect> latestDirty_;
+    bool latestDirtyKnown_ = false;
+    // FrameArrived が例外でフレームを落とした。次に置くフレームの変化領域は不明にする
+    bool dirtyLost_ = false;
+    bool wakeRequested_ = false;
     uint64_t sessionGeneration_ = 0;               // StopSession のたびに進める
     winrt::Windows::Graphics::SizeInt32 poolSize_{};  // フレームプールのバッファサイズ
 
@@ -255,6 +345,7 @@ private:
     std::atomic<bool> monitorClosed_{false};
     std::atomic<bool> deviceLost_{false};
     std::atomic<int> handlersRunning_{0};
+    std::atomic<bool> dirtyRegionsEnabled_{false};  // DirtyRegionMode を設定できたか
 
     std::mutex logMutex_;
     std::set<uint32_t> loggedCodes_[kSiteCount];
@@ -262,6 +353,19 @@ private:
     // ここから下はメインスレッドだけが触る
     std::vector<uint8_t> buffer_;
     bool updated_ = false;
+    FrameTiming timing_;  // updated_ のときの、読み戻したフレームの時刻
+    bool timingValid_ = false;  // 控えからの読み直しでは時刻を出さない
+    // updated_ のとき、読み戻した範囲（タイル単位の横長の矩形）。dirtyKnown_ が false なら画面全体
+    std::vector<PixelRect> dirtyRects_;
+    bool dirtyKnown_ = false;
+    std::vector<uint8_t> dirtyMarks_;  // 読み戻すタイルの印（作業用）
+    // 次の読み戻しは画面全体にする（セッションの張り直し、staging の作り直し直後）
+    bool needFullReadback_ = true;
+    Clock::time_point lastFullReadback_{};
+    bool partialSinceFull_ = false;  // 最後に画面全体を読んだ後に、部分的に読み戻した
+    // D3D デバイスを失ったとき、次に作り直しを試してよい時刻
+    Clock::time_point nextRecover_{};
+    bool latencyReported_ = false;
     bool waitingReopen_ = false;
     Clock::time_point nextReopen_{};
     std::string closedReason_;
@@ -276,6 +380,7 @@ private:
     size_t statReadbacks_ = 0;
     double statReadbackMs_ = 0.0;
     double statReadbackMaxMs_ = 0.0;
+    size_t statFullReadbacks_ = 0;
 };
 
 CaptureSource::~CaptureSource() {
@@ -289,10 +394,11 @@ CaptureSource::~CaptureSource() {
     }
 }
 
-bool CaptureSource::Open(int monitorIndex, bool captureCursor, const CaptureLimits& limits,
-                         std::string* error) {
+bool CaptureSource::Open(int monitorIndex, bool captureCursor, bool useDirtyRegions,
+                         const CaptureLimits& limits, std::string* error) {
     monitorIndex_ = monitorIndex;
     captureCursor_ = captureCursor;
+    useDirtyRegions_ = useDirtyRegions;
     limits_ = limits;
     try {
         if (!wgc::GraphicsCaptureSession::IsSupported()) {
@@ -374,6 +480,8 @@ bool CaptureSource::CreateDevice(std::string* error) {
     staging_ = nullptr;
     stagingWidth_ = 0;
     stagingHeight_ = 0;
+    lastFrame_ = nullptr;
+    lastFrameValid_ = false;
 
     try {
         const winrt::com_ptr<IDXGIDevice> dxgiDevice = d3dDevice_.as<IDXGIDevice>();
@@ -435,6 +543,10 @@ bool CaptureSource::StartSession(std::string* error) {
         session_ = framePool_.CreateCaptureSession(item_);
         session_.IsCursorCaptureEnabled(captureCursor_);
         ApplyBorderSetting();
+        ApplyLatencySettings();
+        // 新しいセッションの最初のフレームは、変化領域の起点がないので画面全体を読む
+        needFullReadback_ = true;
+        partialSinceFull_ = false;
         session_.StartCapture();
     } catch (const winrt::hresult_error& e) {
         if (IsDeviceLost(e.code().value)) {
@@ -480,6 +592,49 @@ void CaptureSource::ApplyBorderSetting() {
     } catch (const winrt::hresult_error& e) {
         LogOnce(kSiteBorder, e, "cannot disable the capture border; the yellow border stays");
     }
+}
+
+void CaptureSource::ApplyLatencySettings() {
+    // どちらも Windows 11 24H2 以降の API。ない環境では例外になるので、ログだけ出して続ける。
+    // ログはプロセスで 1 回（開き直しのたびに出さない）
+    try {
+        const winrt::Windows::Foundation::TimeSpan previous = session_.MinUpdateInterval();
+        session_.MinUpdateInterval(kMinUpdateInterval);
+        if (!latencyReported_) {
+            std::printf("capture: MinUpdateInterval %.1f ms -> %.1f ms\n",
+                        std::chrono::duration<double, std::milli>(previous).count(),
+                        std::chrono::duration<double, std::milli>(session_.MinUpdateInterval())
+                            .count());
+        }
+    } catch (const winrt::hresult_error& e) {
+        if (!latencyReported_) {
+            std::printf("capture: cannot set MinUpdateInterval (%s); frames may be throttled\n",
+                        HresultText(e).c_str());
+        }
+    }
+    if (!useDirtyRegions_) {
+        latencyReported_ = true;
+        return;
+    }
+    try {
+        // ReportOnly はフレームの中身は画面全体のまま、変化領域だけを報告する
+        session_.DirtyRegionMode(wgc::GraphicsCaptureDirtyRegionMode::ReportOnly);
+        dirtyRegionsEnabled_.store(true);
+        if (!latencyReported_) {
+            std::printf("capture: dirty regions enabled; reading back changed tiles only "
+                        "(changes outside them may stay stale for up to %lld s)\n",
+                        static_cast<long long>(
+                            std::chrono::duration_cast<std::chrono::seconds>(kFullReadbackInterval)
+                                .count()));
+        }
+    } catch (const winrt::hresult_error& e) {
+        dirtyRegionsEnabled_.store(false);
+        if (!latencyReported_) {
+            std::printf("capture: dirty regions are not available (%s); comparing full frames\n",
+                        HresultText(e).c_str());
+        }
+    }
+    latencyReported_ = true;
 }
 
 void CaptureSource::StopSession() {
@@ -542,6 +697,8 @@ void CaptureSource::RecoverDevice() {
     item_ = nullptr;
     device_ = nullptr;
     staging_ = nullptr;
+    lastFrame_ = nullptr;
+    lastFrameValid_ = false;
     context_ = nullptr;
     d3dDevice_ = nullptr;
 
@@ -585,8 +742,14 @@ void CaptureSource::OnFrameArrived(const wgc::Direct3D11CaptureFramePool& pool,
     try {
         wgc::Direct3D11CaptureFrame frame = pool.TryGetNextFrame();
         if (frame != nullptr) {
+            FrameTiming timing;
+            timing.arrived = Clock::now();
+            timing.captured = SystemRelativeToSteady(frame.SystemRelativeTime(), timing.arrived);
             const winrt::Windows::Graphics::SizeInt32 contentSize = frame.ContentSize();
+            std::vector<PixelRect> dirty;
+            const bool dirtyKnown = dirtyRegionsEnabled_.load() && ReadDirtyRegions(frame, &dirty);
             bool resized = false;
+            bool delivered = false;
             {
                 std::lock_guard<std::mutex> lock(latestMutex_);
                 if (generation != sessionGeneration_) {
@@ -597,12 +760,34 @@ void CaptureSource::OnFrameArrived(const wgc::Direct3D11CaptureFramePool& pool,
                     arrivedFrames_.fetch_add(1);
                     resized = contentSize.Width != poolSize_.Width ||
                               contentSize.Height != poolSize_.Height;
-                    // 取られていない古いフレームは閉じてプールに返す。手元には常に最新 1 枚だけ
-                    if (latest_ != nullptr) {
+                    // 取られていない古いフレームは閉じてプールに返す。手元には常に最新 1 枚だけ。
+                    // 変化領域は捨てたフレームのぶんも足し合わせる（どれか 1 枚でも不明なら不明）
+                    const bool pending = latest_ != nullptr;
+                    if (pending) {
                         latest_.Close();
                     }
+                    if (!pending) {
+                        latestDirty_.swap(dirty);
+                        latestDirtyKnown_ = dirtyKnown;
+                    } else if (latestDirtyKnown_ && dirtyKnown &&
+                               latestDirty_.size() + dirty.size() <= kMaxDirtyRects) {
+                        latestDirty_.insert(latestDirty_.end(), dirty.begin(), dirty.end());
+                    } else {
+                        latestDirty_.clear();
+                        latestDirtyKnown_ = false;
+                    }
+                    if (resized || dirtyLost_) {
+                        latestDirty_.clear();
+                        latestDirtyKnown_ = false;
+                        dirtyLost_ = false;
+                    }
                     latest_ = frame;
+                    latestTiming_ = timing;
+                    delivered = true;
                 }
+            }
+            if (delivered) {
+                frameCondition_.notify_one();
             }
 
             if (resized && contentSize.Width > 0 && contentSize.Height > 0) {
@@ -619,10 +804,20 @@ void CaptureSource::OnFrameArrived(const wgc::Direct3D11CaptureFramePool& pool,
         }
     } catch (const winrt::hresult_error& e) {
         if (IsDeviceLost(e.code().value)) {
-            deviceLost_.store(true);
+            // 復帰はメインスレッドで行うので起こす。WaitForFrame が条件を見てから眠るまでの間に
+            // 立てて起こし損ねないよう、latestMutex_ の中で立てる
+            {
+                std::lock_guard<std::mutex> lock(latestMutex_);
+                deviceLost_.store(true);
+            }
+            frameCondition_.notify_one();
         } else {
             LogOnce(kSiteFrameArrived, e, "frame handling failed");
         }
+        // フレームを落とした（か、落としたか分からない）。その変化領域は失われたので、
+        // 次に置くフレームは画面全体を読み戻させる
+        std::lock_guard<std::mutex> lock(latestMutex_);
+        dirtyLost_ = true;
     }
     handlersRunning_.fetch_sub(1);
 }
@@ -636,7 +831,40 @@ void CaptureSource::OnItemClosed(uint64_t generation) {
             monitorClosed_.store(true);
         }
     }
+    frameCondition_.notify_one();
     handlersRunning_.fetch_sub(1);
+}
+
+void CaptureSource::WaitForFrame(Clock::time_point deadline) {
+    if (failed_) {
+        return;
+    }
+    // モニタの開き直しを待っている間は、次に試す時刻でも起きる
+    if (waitingReopen_ && nextReopen_ < deadline) {
+        deadline = nextReopen_;
+    }
+    // 部分的に読み戻したまま画面が止まったら、控えから画面全体を読み直す時刻に起きる
+    if (RefreshPending() && lastFullReadback_ + kFullReadbackInterval < deadline) {
+        deadline = lastFullReadback_ + kFullReadbackInterval;
+    }
+    // デバイスを失っていても、次に作り直しを試す時刻までは起きない
+    if (deviceLost_.load() && nextRecover_ < deadline) {
+        deadline = std::max(nextRecover_, Clock::now());
+    }
+    std::unique_lock<std::mutex> lock(latestMutex_);
+    frameCondition_.wait_until(lock, deadline, [this] {
+        return latest_ != nullptr || wakeRequested_ || monitorClosed_.load() ||
+               (deviceLost_.load() && Clock::now() >= nextRecover_);
+    });
+    wakeRequested_ = false;
+}
+
+void CaptureSource::Wake() {
+    {
+        std::lock_guard<std::mutex> lock(latestMutex_);
+        wakeRequested_ = true;
+    }
+    frameCondition_.notify_one();
 }
 
 const std::vector<uint8_t>& CaptureSource::Frame(int frameIndex) {
@@ -647,6 +875,12 @@ const std::vector<uint8_t>& CaptureSource::Frame(int frameIndex) {
     }
 
     if (deviceLost_.load()) {
+        // 作り直した直後にまた失ったときに空回りしないよう、間隔を空けて試す
+        const Clock::time_point now = Clock::now();
+        if (now < nextRecover_) {
+            return buffer_;
+        }
+        nextRecover_ = now + kDeviceRecreateDelay;
         RecoverDevice();
         if (failed_) {
             return buffer_;
@@ -687,27 +921,58 @@ const std::vector<uint8_t>& CaptureSource::Frame(int frameIndex) {
     }
 
     wgc::Direct3D11CaptureFrame frame{nullptr};
+    FrameTiming timing;
+    std::vector<PixelRect> dirty;
+    bool dirtyKnown = false;
     {
         std::lock_guard<std::mutex> lock(latestMutex_);
         frame = std::move(latest_);
         latest_ = nullptr;
+        timing = latestTiming_;
+        dirty.swap(latestDirty_);
+        dirtyKnown = latestDirtyKnown_;
+        latestDirty_.clear();
+        latestDirtyKnown_ = false;
     }
     if (frame == nullptr) {
-        // WGC は画面が変わったときしかフレームをくれない。前回の内容をそのまま返す
+        // WGC は画面が変わったときしかフレームをくれない。前回の内容をそのまま返す。
+        // ただし変化領域だけを読んだまま画面が止まったら、控えから画面全体を読み直す
+        if (RefreshPending() && Clock::now() - lastFullReadback_ >= kFullReadbackInterval) {
+            try {
+                updated_ = RefreshFromLastFrame();
+            } catch (const winrt::hresult_error& e) {
+                updated_ = false;
+                if (IsDeviceLost(e.code().value)) {
+                    deviceLost_.store(true);
+                } else {
+                    LogOnce(kSiteReadback, e, "readback failed");
+                    lastFrameValid_ = false;  // 同じ失敗を繰り返さない。次のフレームで全体を読む
+                    needFullReadback_ = true;
+                }
+            }
+            timingValid_ = false;
+        }
         return buffer_;
     }
 
     try {
-        updated_ = ReadBack(frame);
+        updated_ = ReadBack(frame, dirtyKnown, dirty);
+        timing_ = timing;
+        timingValid_ = true;
         frame.Close();
     } catch (const winrt::hresult_error& e) {
         updated_ = false;
         if (IsDeviceLost(e.code().value)) {
+            // 作り直しは次の Frame で、nextRecover_ の間隔を守って行う
             frame = nullptr;
-            RecoverDevice();
+            deviceLost_.store(true);
         } else {
             LogOnce(kSiteReadback, e, "readback failed");
         }
+    }
+    if (!updated_) {
+        // 受け取ったフレームを読み戻せなかった。その変化領域は失われたので、次は画面全体を読む
+        needFullReadback_ = true;
     }
     return buffer_;
 }
@@ -764,7 +1029,8 @@ void CaptureSource::LogOnce(LogSite site, const winrt::hresult_error& e, const c
     std::fflush(stdout);
 }
 
-bool CaptureSource::ReadBack(const wgc::Direct3D11CaptureFrame& frame) {
+bool CaptureSource::ReadBack(const wgc::Direct3D11CaptureFrame& frame, bool dirtyKnown,
+                             const std::vector<PixelRect>& dirty) {
     const winrt::Windows::Graphics::SizeInt32 size = frame.ContentSize();
     std::string reason;
     if (!FitsLimits(size.Width, size.Height, &reason)) {
@@ -792,8 +1058,74 @@ bool CaptureSource::ReadBack(const wgc::Direct3D11CaptureFrame& frame) {
     EnsureStaging(size.Width, size.Height);
 
     const Clock::time_point start = Clock::now();
-    if (desc.Width == static_cast<UINT>(size.Width) &&
-        desc.Height == static_cast<UINT>(size.Height)) {
+    const bool sameSize = desc.Width == static_cast<UINT>(size.Width) &&
+                          desc.Height == static_cast<UINT>(size.Height);
+    // 変化領域だけを読めるのは、buffer_ が同じ大きさの前の画面を丸ごと持っているときだけ
+    const bool partial =
+        dirtyKnown && !needFullReadback_ && sameSize && size.Width == width_ &&
+        size.Height == height_ &&
+        buffer_.size() == static_cast<size_t>(width_) * static_cast<size_t>(height_) * 4 &&
+        start - lastFullReadback_ < kFullReadbackInterval;
+    std::vector<PixelRect> runs;
+    if (partial) {
+        // 変化領域に重なるタイルを、タイル行ごとの横長の矩形にまとめて読む。
+        // 画面外だけの変化で読む範囲が空なら、下の画面全体の読み戻しに回す
+        const TileGrid grid = MakeTileGrid(size.Width, size.Height);
+        MarkTilesInRects(grid, dirty, &dirtyMarks_);
+        MarkedTileRuns(grid, dirtyMarks_, &runs);
+    }
+    if (!runs.empty()) {
+        // 画面が止まったときにここから画面全体を読み直せるよう、フレームを控えておく（GPU 内のコピー）。
+        // staging へのコピーより先に出すので、下の Map が終わった時点で控えのコピーも終わっており、
+        // フレームをプールに返した後で WGC に上書きされる心配がない
+        if (lastFrame_ != nullptr) {
+            context_->CopyResource(lastFrame_.get(), texture.get());
+            lastFrameValid_ = true;
+        }
+        for (const PixelRect& run : runs) {
+            D3D11_BOX box{};
+            box.left = static_cast<UINT>(run.x);
+            box.top = static_cast<UINT>(run.y);
+            box.right = static_cast<UINT>(run.x + run.width);
+            box.bottom = static_cast<UINT>(run.y + run.height);
+            box.back = 1;
+            context_->CopySubresourceRegion(staging_.get(), 0, box.left, box.top, 0,
+                                            texture.get(), 0, &box);
+        }
+        // staging の変化領域外は古いままだが、そこは読まない
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        winrt::check_hresult(context_->Map(staging_.get(), 0, D3D11_MAP_READ, 0, &mapped));
+        if (mapped.RowPitch < static_cast<UINT>(size.Width) * 4) {
+            // 行が途中で切れる。1 矩形も写さず、buffer_ は前の画面のまま次は全体を読む
+            context_->Unmap(staging_.get(), 0);
+            needFullReadback_ = true;
+            return false;
+        }
+        bool copied = true;
+        for (const PixelRect& run : runs) {
+            copied = CopyBgraRect(static_cast<const uint8_t*>(mapped.pData), mapped.RowPitch,
+                                  size.Width, size.Height, run, &buffer_) &&
+                     copied;
+        }
+        context_->Unmap(staging_.get(), 0);
+        if (!copied) {
+            // 矩形は MarkedTileRuns が画面内に作るので起きないはずだが、一部しか写せていなければ
+            // 次は全体を読む
+            needFullReadback_ = true;
+            return false;
+        }
+        dirtyRects_.swap(runs);
+        dirtyKnown_ = true;
+        partialSinceFull_ = true;
+        const double elapsedMs =
+            std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+        ++statReadbacks_;
+        statReadbackMs_ += elapsedMs;
+        statReadbackMaxMs_ = std::max(statReadbackMaxMs_, elapsedMs);
+        return true;
+    }
+
+    if (sameSize) {
         context_->CopyResource(staging_.get(), texture.get());
     } else {
         // 解像度が下がった直後は、大きいテクスチャの左上に新しい画面が載っている
@@ -819,11 +1151,60 @@ bool CaptureSource::ReadBack(const wgc::Direct3D11CaptureFrame& frame) {
     const double elapsedMs =
         std::chrono::duration<double, std::milli>(Clock::now() - start).count();
     ++statReadbacks_;
+    ++statFullReadbacks_;
     statReadbackMs_ += elapsedMs;
     statReadbackMaxMs_ = std::max(statReadbackMaxMs_, elapsedMs);
 
     width_ = size.Width;
     height_ = size.Height;
+    dirtyKnown_ = false;
+    dirtyRects_.clear();
+    needFullReadback_ = false;
+    partialSinceFull_ = false;
+    lastFullReadback_ = start;
+    return true;
+}
+
+bool CaptureSource::RefreshFromLastFrame() {
+    // 控えは staging と同じ大きさで、buffer_ もその大きさのときだけ使える
+    if (staging_ == nullptr || lastFrame_ == nullptr || stagingWidth_ != width_ ||
+        stagingHeight_ != height_) {
+        lastFrameValid_ = false;
+        needFullReadback_ = true;
+        return false;
+    }
+    const Clock::time_point start = Clock::now();
+    context_->CopyResource(staging_.get(), lastFrame_.get());
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    winrt::check_hresult(context_->Map(staging_.get(), 0, D3D11_MAP_READ, 0, &mapped));
+    const bool packed = PackBgraRows(static_cast<const uint8_t*>(mapped.pData), mapped.RowPitch,
+                                     width_, height_, &buffer_);
+    context_->Unmap(staging_.get(), 0);
+    if (!packed) {
+        lastFrameValid_ = false;
+        needFullReadback_ = true;
+        return false;
+    }
+
+    const double elapsedMs =
+        std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+    ++statReadbacks_;
+    ++statFullReadbacks_;
+    statReadbackMs_ += elapsedMs;
+    statReadbackMaxMs_ = std::max(statReadbackMaxMs_, elapsedMs);
+
+    dirtyKnown_ = false;
+    dirtyRects_.clear();
+    partialSinceFull_ = false;
+    lastFullReadback_ = start;
+    return true;
+}
+
+bool CaptureSource::DirtyRects(std::vector<PixelRect>* rects) const {
+    if (!updated_ || !dirtyKnown_) {
+        return false;
+    }
+    *rects = dirtyRects_;
     return true;
 }
 
@@ -841,9 +1222,28 @@ void CaptureSource::EnsureStaging(int width, int height) {
     desc.Usage = D3D11_USAGE_STAGING;
     desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
     staging_ = nullptr;
+    lastFrame_ = nullptr;
+    lastFrameValid_ = false;
     winrt::check_hresult(d3dDevice_->CreateTexture2D(&desc, nullptr, staging_.put()));
+    if (useDirtyRegions_) {
+        // 控えは GPU 上に置くだけなので DEFAULT usage（CPU からは読まない）
+        D3D11_TEXTURE2D_DESC copyDesc = desc;
+        copyDesc.Usage = D3D11_USAGE_DEFAULT;
+        copyDesc.CPUAccessFlags = 0;
+        winrt::check_hresult(d3dDevice_->CreateTexture2D(&copyDesc, nullptr, lastFrame_.put()));
+    }
     stagingWidth_ = width;
     stagingHeight_ = height;
+    // 作り直した staging は空なので、次は画面全体を読む
+    needFullReadback_ = true;
+}
+
+bool CaptureSource::LastFrameTiming(FrameTiming* timing) const {
+    if (!updated_ || !timingValid_) {
+        return false;
+    }
+    *timing = timing_;
+    return true;
 }
 
 bool CaptureSource::TakeCaptureStats(CaptureStats* stats) {
@@ -851,9 +1251,11 @@ bool CaptureSource::TakeCaptureStats(CaptureStats* stats) {
     stats->readbacks = statReadbacks_;
     stats->readbackMs = statReadbackMs_;
     stats->readbackMaxMs = statReadbackMaxMs_;
+    stats->fullReadbacks = statFullReadbacks_;
     statReadbacks_ = 0;
     statReadbackMs_ = 0.0;
     statReadbackMaxMs_ = 0.0;
+    statFullReadbacks_ = 0;
     return true;
 }
 
@@ -872,7 +1274,8 @@ bool ListMonitors(std::vector<MonitorInfo>* monitors, std::string* error) {
 }
 
 std::unique_ptr<FrameSource> OpenCaptureSource(int monitorIndex, bool captureCursor,
-                                               const CaptureLimits& limits, std::string* error) {
+                                               bool useDirtyRegions, const CaptureLimits& limits,
+                                               std::string* error) {
     // FrameArrived は MTA のワーカースレッドに来る。メインスレッドも MTA にそろえる
     try {
         winrt::init_apartment(winrt::apartment_type::multi_threaded);
@@ -882,7 +1285,7 @@ std::unique_ptr<FrameSource> OpenCaptureSource(int monitorIndex, bool captureCur
     }
 
     auto source = std::make_unique<CaptureSource>();
-    if (!source->Open(monitorIndex, captureCursor, limits, error)) {
+    if (!source->Open(monitorIndex, captureCursor, useDirtyRegions, limits, error)) {
         return nullptr;
     }
     return source;

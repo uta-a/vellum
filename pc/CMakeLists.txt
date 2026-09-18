@@ -48,7 +48,7 @@ add_executable(vellum-server
     src/capture_source.cpp)
 # キャプチャは Windows.Graphics.Capture（C++/WinRT）。C++/WinRT は Windows SDK 同梱の
 # ヘッダ（Include/<ver>/cppwinrt）を使うので NuGet は不要。co_await は使わず /std:c++17 のまま
-target_link_libraries(vellum-server PRIVATE vellum_core ws2_32 d3d11 dxgi windowsapp)
+target_link_libraries(vellum-server PRIVATE vellum_core ws2_32 d3d11 dxgi windowsapp winmm)
 target_compile_options(vellum-server PRIVATE ${VELLUM_WARNINGS})
 
 enable_testing()

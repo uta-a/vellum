@@ -5,6 +5,7 @@
 #include <ws2tcpip.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 
 namespace qvdp {
@@ -15,6 +16,13 @@ constexpr uintptr_t kInvalidSocket = ~static_cast<uintptr_t>(0);  // INVALID_SOC
 // 送受信のタイムアウト。Quest がスリープしたり Wi-Fi が切れたときに、
 // ここで止まったままにならないようにする
 constexpr int kIoTimeoutMs = 5000;
+
+// ping に載せる時刻。std::chrono::steady_clock（Windows では QPC）をマイクロ秒にしたもの
+uint64_t NowMicros() {
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                                     std::chrono::steady_clock::now().time_since_epoch())
+                                     .count());
+}
 
 // Winsock の初期化はプロセスに 1 回。デストラクタ順に依存しないよう静的に持つ
 struct WinsockInit {
@@ -176,6 +184,11 @@ AcceptResult Server::WaitForClient(std::string* error) {
         resendTiles_.clear();
         resendAll_ = false;
     }
+    {
+        std::lock_guard<std::mutex> lock(rttMutex_);
+        rtt_ = RttStats();
+        pings_ = PingHistory();
+    }
     clientSocket_ = static_cast<uintptr_t>(client);
     connected_.store(true);
     receiveThread_ = std::thread([this] { ReceiveLoop(); });
@@ -205,6 +218,36 @@ bool Server::Send(const std::vector<uint8_t>& packet) {
     }
     bytesSent_.fetch_add(packet.size());
     return true;
+}
+
+bool Server::SendPing(uint16_t frameSeq) {
+    const uint64_t now = NowMicros();
+    {
+        std::lock_guard<std::mutex> lock(rttMutex_);
+        pings_.Add(now);
+    }
+    return Send(BuildPing(now, frameSeq));
+}
+
+void Server::TakeRttStats(RttStats* stats) {
+    std::lock_guard<std::mutex> lock(rttMutex_);
+    *stats = rtt_;
+    rtt_ = RttStats();
+}
+
+void Server::RecordPong(uint64_t serverTimeUs) {
+    const uint64_t now = NowMicros();
+    std::lock_guard<std::mutex> lock(rttMutex_);
+    // 送っていない時刻や 2 度目の pong は統計を歪めるだけなので数えない。
+    // 計測用の値なので、それで接続は切らない
+    uint64_t rttUs = 0;
+    if (!pings_.Match(serverTimeUs, now, &rttUs)) {
+        return;
+    }
+    const double ms = static_cast<double>(rttUs) / 1000.0;
+    ++rtt_.count;
+    rtt_.totalMs += ms;
+    rtt_.maxMs = std::max<double>(rtt_.maxMs, ms);
 }
 
 void Server::SetGrid(const TileGrid& grid) {
@@ -248,6 +291,10 @@ void Server::FailConnection(const char* reason) {
         std::printf("disconnecting client: %s\n", reason);
         std::fflush(stdout);
         shutdown(static_cast<SOCKET>(clientSocket_), SD_BOTH);
+        // フレーム待ちで眠っているメインスレッドに切断を気づかせる
+        if (wakeNotify_) {
+            wakeNotify_();
+        }
     }
 }
 
@@ -263,7 +310,7 @@ void Server::ReceiveLoop() {
         const RecvResult result = RecvExact(socket, headerBytes, kHeaderSize, &received, &wsaError);
         if (result == RecvResult::kTimeout) {
             if (received == 0) {
-                // クライアントは resend_req が要るときしか送ってこない。
+                // クライアントは resend_req が要るときと pong しか送ってこない。
                 // パケットの切れ目で黙っているのは正常なので待ち直す
                 continue;
             }
@@ -290,7 +337,7 @@ void Server::ReceiveLoop() {
             grid = grid_;
             gridGeneration = gridGeneration_.load();
         }
-        // resend_req 以外は受け付けないので、払い出すバッファはこの上限で足りる。
+        // resend_req と pong 以外は受け付けないので、払い出すバッファはこの上限で足りる。
         // payload_len が 32MiB 以下でも、ここを超えていれば不正として切る
         const size_t maxPayload = 4 + static_cast<size_t>(grid.TileCount()) * 4;
 
@@ -300,17 +347,22 @@ void Server::ReceiveLoop() {
             FailConnection("malformed packet header");
             return;
         }
-        if (header.type != kTypeResendReq) {
+        if (header.type != kTypeResendReq && header.type != kTypePong) {
             FailConnection("unexpected packet type from client");
             return;
         }
-        // resend_req は非圧縮、screen_id は予約（docs/protocol.md）
+        // resend_req も pong も非圧縮、screen_id は予約（docs/protocol.md）
         if (header.codec != kCodecRaw) {
             FailConnection("unexpected codec from client");
             return;
         }
         if (header.screenId != 0) {
             FailConnection("unexpected screen_id from client");
+            return;
+        }
+        // pong の payload_len は 8 ちょうど。本体を読む前に弾く
+        if (header.type == kTypePong && header.payloadLen != kPingPayloadLen) {
+            FailConnection("malformed pong");
             return;
         }
         if (header.payloadLen > maxPayload) {
@@ -338,6 +390,16 @@ void Server::ReceiveLoop() {
             }
         }
 
+        if (header.type == kTypePong) {
+            uint64_t serverTimeUs = 0;
+            if (!ParsePong(payload.data(), payload.size(), &serverTimeUs)) {
+                FailConnection("malformed pong");
+                return;
+            }
+            RecordPong(serverTimeUs);
+            continue;
+        }
+
         std::vector<TileIndex> tiles;
         if (!ParseResendReq(payload.data(), payload.size(), static_cast<uint16_t>(grid.tilesX),
                             static_cast<uint16_t>(grid.tilesY), &tiles)) {
@@ -345,23 +407,29 @@ void Server::ReceiveLoop() {
             return;
         }
 
-        std::lock_guard<std::mutex> lock(resendMutex_);
-        if (gridGeneration != gridGeneration_.load()) {
-            // 解釈している間に SetGrid された。古い grid の座標なので積まない
-            // （サイズ変更後は全タイルを送り直すので、要求を捨てても取りこぼさない）
-            continue;
-        }
-        if (tiles.empty()) {
-            // count=0 は全画面の再送要求
-            resendAll_ = true;
-            resendTiles_.clear();
-        } else if (!resendAll_) {
-            resendTiles_.insert(resendTiles_.end(), tiles.begin(), tiles.end());
-            // 悪意のある繰り返しで無限に伸びないよう、タイル総数ぶんで頭打ちにする
-            if (resendTiles_.size() > static_cast<size_t>(grid.TileCount())) {
+        {
+            std::lock_guard<std::mutex> lock(resendMutex_);
+            if (gridGeneration != gridGeneration_.load()) {
+                // 解釈している間に SetGrid された。古い grid の座標なので積まない
+                // （サイズ変更後は全タイルを送り直すので、要求を捨てても取りこぼさない）
+                continue;
+            }
+            if (tiles.empty()) {
+                // count=0 は全画面の再送要求
                 resendAll_ = true;
                 resendTiles_.clear();
+            } else if (!resendAll_) {
+                resendTiles_.insert(resendTiles_.end(), tiles.begin(), tiles.end());
+                // 悪意のある繰り返しで無限に伸びないよう、タイル総数ぶんで頭打ちにする
+                if (resendTiles_.size() > static_cast<size_t>(grid.TileCount())) {
+                    resendAll_ = true;
+                    resendTiles_.clear();
+                }
             }
+        }
+        // キャプチャはフレームが届くまでメインスレッドが眠っている。次のフレームを待たずに応える
+        if (wakeNotify_) {
+            wakeNotify_();
         }
     }
 }

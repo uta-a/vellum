@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -11,7 +12,7 @@
 #include "tiles.h"
 
 // QVDP の TCP サーバー。フェーズ2 では同時に 1 クライアントだけ扱う。
-// 送信は呼び出し側（メインスレッド）、受信は専用スレッドで、受信側は resend_req しか解釈しない。
+// 送信は呼び出し側（メインスレッド）、受信は専用スレッドで、受信側は resend_req と pong しか解釈しない。
 
 namespace qvdp {
 
@@ -20,6 +21,13 @@ enum class AcceptResult {
     kConnected,
     kRetry,  // 相手が繋ぐ前に切った、一時的に資源が足りない等。listen は生きている
     kFatal,  // listen ソケット自体が使えない
+};
+
+// pong から求めた往復時間。前回 TakeRttStats を呼んでからの累計
+struct RttStats {
+    size_t count = 0;
+    double totalMs = 0.0;
+    double maxMs = 0.0;
 };
 
 class Server {
@@ -43,8 +51,18 @@ public:
     // タイル数で検証する。溜まっている再送要求と、古い grid で解釈中の再送要求は捨てる
     void SetGrid(const TileGrid& grid);
 
+    // 再送要求を積んだとき・接続を切ったときに呼ぶ関数（フレーム待ちのメインスレッドを起こす）。
+    // 受信スレッドからもメインスレッドからも呼ばれる。WaitForClient より前に 1 回だけ設定する
+    void SetWakeNotifier(std::function<void()> notify) { wakeNotify_ = std::move(notify); }
+
     // 受信スレッドが溜めた再送要求を取り出す。count=0 の全画面要求は *allTiles=true
     void TakeResendRequests(std::vector<TileIndex>* tiles, bool* allTiles);
+
+    // type=5 ping を送る。payload はこのサーバーの単調増加クロック（マイクロ秒）
+    bool SendPing(uint16_t frameSeq);
+
+    // pong から求めた往復時間を取り出して累計を 0 に戻す
+    void TakeRttStats(RttStats* stats);
 
     // 受信スレッドを畳んでソケットを閉じる
     void Disconnect();
@@ -53,6 +71,8 @@ public:
 
 private:
     void ReceiveLoop();
+    // pong の時刻から往復時間を出して積む（受信スレッド）
+    void RecordPong(uint64_t serverTimeUs);
     // 相手が閉じるか不正なパケットを送ってきたときに呼ぶ。理由をログに出す
     void FailConnection(const char* reason);
 
@@ -70,6 +90,11 @@ private:
     std::mutex resendMutex_;
     std::vector<TileIndex> resendTiles_;
     bool resendAll_ = false;
+    std::function<void()> wakeNotify_;
+
+    std::mutex rttMutex_;
+    RttStats rtt_;
+    PingHistory pings_;  // 送った ping の時刻。一致した pong だけを往復時間に数える
 };
 
 }  // namespace qvdp
