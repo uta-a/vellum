@@ -16,7 +16,7 @@ PC 側サーバーと Quest 側クライアントの間の映像転送。TCP、�
 
 ```
 u32 magic        = 'QVDP' (0x50445651)
-u8  type         0:tile_batch 1:hevc_frame 2:resend_req 3:config 4:tile_hashes
+u8  type         0:tile_batch 1:hevc_frame 2:resend_req 3:config 4:tile_hashes 5:ping 6:pong
 u8  codec        0:raw 1:lz4
 u16 frame_seq    フレーム連番（ラップする）
 u32 payload_len  ヘッダを除くバイト数
@@ -73,6 +73,17 @@ u16 tile_x, tile_y   × count
 ```
 
 サーバーは該当タイルを次の tile_batch に含める。`count=0` は全画面の再送要求。
+
+### type=5 ping（サーバー → クライアント、1 秒ごと）/ type=6 pong（クライアント → サーバー）
+
+遅延の計測用。
+
+```
+u64 server_time_us   サーバーの単調増加クロック（マイクロ秒）
+```
+
+クライアントは ping を受けたら、payload をそのまま返す pong を直ちに送る（受信スレッドで返し、描画を待たない）。
+サーバーは往復時間（RTT）を統計に出す。payload_len は常に 8。codec=0、screen_id=0。
 
 ## 同期の流れ
 
