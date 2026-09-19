@@ -138,6 +138,15 @@ ctest --test-dir pc/build -C Release --output-on-failure
 
 実行ファイルは `pc/build/Release/vellum-server.exe`。
 
+### GUI（vellum.exe）
+
+コマンドラインの代わりに、同じビルドで `pc/build/Release/vellum.exe` も作られる。モニタ・動画/可逆・
+ビットレートを選んで開始/停止でき、Quest への接続（`adb reverse` / アプリ起動 / `debug.vellum.host`
+の設定）もボタン 1 つで行う（adb は PATH → `C:\ADB\adb.exe` の順に自動検出。見つからない・複数の
+Android 機器がつながっていて Quest を 1 台に絞れないときはログに理由を出す）。設定は
+`%APPDATA%\vellum\settings.ini` に保存され、最小化・×で閉じるとタスクトレイに常駐する
+（終了はトレイメニューから）。bind はループバック固定（LAN には出さない）。
+
 | オプション | 既定 | 内容 |
 | --- | --- | --- |
 | `--capture [index]` | - | モニタをキャプチャして送る。index は `--list-monitors` の番号（省略時 0 = 主モニタ） |

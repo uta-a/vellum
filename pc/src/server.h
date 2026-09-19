@@ -27,6 +27,7 @@ struct FlowStats {
 enum class AcceptResult {
     kConnected,
     kRetry,  // 相手が繋ぐ前に切った、一時的に資源が足りない等。listen は生きている
+    kStopped,  // Stop() が要求された。listen ソケットはまだ開いている（呼び出し側が閉じる）
     kFatal,  // listen ソケット自体が使えない
 };
 
@@ -39,15 +40,33 @@ struct RttStats {
 
 class Server {
 public:
+    using LogCallback = std::function<void(const std::string&)>;
+
     ~Server();
+
+    // "client connected: ..."・"disconnecting client: ..." の行を受け取るコールバック（省略可）。
+    // 設定しなければ従来どおり stdout に printf する（CLI の出力を変えないための既定動作）
+    void SetLogCallback(LogCallback callback) { logCallback_ = std::move(callback); }
 
     // listen を開始する。bindAddress は "127.0.0.1" のような IPv4 アドレス
     bool Start(uint16_t port, const std::string& bindAddress, const TileGrid& grid,
                std::string* error);
+
+    // 停止を要求する。GUI など、WaitForClient/Send を呼んでいるスレッド（所有スレッド）とは
+    // 別のスレッドから呼んでもよい。停止フラグを立て、繋がっていれば shutdown で送受信を
+    // 起こすだけで、ソケットは閉じない（closesocket を別スレッドから呼ぶとハンドル再利用で
+    // 誤送信するおそれがあるため）。実際に閉じるのは所有スレッドが WaitForClient の戻り値を
+    // 見てから Disconnect()・CloseListenSocket() を呼ぶ番（server_runner.cpp の ThreadMain）
     void Stop();
 
-    // クライアントが来るまでブロックする。既に 1 つ繋がっている間は呼ばない
+    // クライアントが来るまで待つ。ブロックはせず、内部で kAcceptPollMs ごとに停止要求を
+    // 確認する（select のタイムアウト）ので、Stop() を取りこぼさない。既に 1 つ繋がっている
+    // 間は呼ばない
     AcceptResult WaitForClient(std::string* error);
+
+    // listen ソケットを閉じる。所有スレッド（WaitForClient を呼んでいるスレッド）だけが呼ぶこと。
+    // Stop() 後、accept ループを抜けたときに呼ぶ（server_runner.cpp の ThreadMain）
+    void CloseListenSocket();
 
     bool Connected() const { return connected_.load(); }
 
@@ -94,7 +113,8 @@ public:
     // pong から求めた往復時間を取り出して累計を 0 に戻す
     void TakeRttStats(RttStats* stats);
 
-    // 受信スレッドを畳んでソケットを閉じる
+    // 受信スレッドを畳んでクライアントソケットを閉じる。所有スレッド（ThreadMain）だけが呼ぶこと
+    // （Stop() は別スレッドから呼べるが、shutdown だけでここは呼ばない）
     void Disconnect();
 
     uint64_t BytesSent() const { return bytesSent_.load(); }
@@ -111,6 +131,16 @@ private:
     void RecordKeyframeReq();
     // 相手が閉じるか不正なパケットを送ってきたときに呼ぶ。理由をログに出す
     void FailConnection(const char* reason);
+    // "line\n" を logCallback_ があればそれへ、なければ stdout へ出す
+    void Log(const std::string& line);
+
+    LogCallback logCallback_;
+    // Disconnect() を複数回呼んでも安全にするための排他（所有スレッドからの二重呼び出しや
+    // デストラクタからの呼び出しに備える。後勝ちは no-op になる）。Stop() が clientSocket_ に
+    // shutdown するときの排他にも使う
+    std::mutex disconnectMutex_;
+    // GUI など別スレッドから Stop() が呼ばれたか。WaitForClient の accept ポーリングが見る
+    std::atomic<bool> stopRequested_{false};
 
     std::mutex gridMutex_;  // grid_ は受信スレッドも読む
     TileGrid grid_;

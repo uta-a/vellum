@@ -53,17 +53,27 @@ target_include_directories(video_encoder PUBLIC
 target_link_libraries(video_encoder PUBLIC vellum_core d3d11 dxgi)
 target_compile_options(video_encoder PRIVATE ${VELLUM_WARNINGS})
 
-add_executable(vellum-server
-    src/main.cpp
+# サーバー本体（待ち受け〜RunSession のループ）。vellum-server（CLI）と vellum（GUI、pc/gui）の
+# 両方から使うので静的ライブラリに分けてある。キャプチャは Windows.Graphics.Capture（C++/WinRT）。
+# C++/WinRT は Windows SDK 同梱のヘッダ（Include/<ver>/cppwinrt）を使うので NuGet は不要。
+# co_await は使わず /std:c++17 のまま。video_encoder は --video hevc（フェーズ4 段階1）のために
+# リンクする。amfrt64.dll 自体は実行時ロードなので、ドライバが無い環境でも起動できる
+add_library(server_runner STATIC
+    src/server_runner.cpp
     src/server.cpp
     src/frame_source.cpp
     src/capture_source.cpp)
-# キャプチャは Windows.Graphics.Capture（C++/WinRT）。C++/WinRT は Windows SDK 同梱の
-# ヘッダ（Include/<ver>/cppwinrt）を使うので NuGet は不要。co_await は使わず /std:c++17 のまま
-# video_encoder は --video hevc（フェーズ4 段階1）のためにリンクする。amfrt64.dll 自体は
-# 実行時ロードなので、ドライバが無い環境でも vellum-server 自体は起動できる
-target_link_libraries(vellum-server PRIVATE vellum_core video_encoder ws2_32 d3d11 dxgi windowsapp winmm)
+target_include_directories(server_runner PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(server_runner PUBLIC vellum_core video_encoder ws2_32 d3d11 dxgi windowsapp winmm)
+target_compile_options(server_runner PRIVATE ${VELLUM_WARNINGS})
+
+add_executable(vellum-server src/main.cpp)
+target_link_libraries(vellum-server PRIVATE server_runner)
 target_compile_options(vellum-server PRIVATE ${VELLUM_WARNINGS})
+
+# gui_core（設定ファイル・adb 出力の解析。OS 非依存）はテストから使うので、
+# tests より先に add_subdirectory して gui_core ターゲットを用意しておく
+add_subdirectory(gui)
 
 enable_testing()
 add_subdirectory(tests)

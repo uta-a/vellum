@@ -17,6 +17,9 @@ constexpr uintptr_t kInvalidSocket = ~static_cast<uintptr_t>(0);  // INVALID_SOC
 // ここで止まったままにならないようにする
 constexpr int kIoTimeoutMs = 5000;
 
+// WaitForClient が accept をブロックせずポーリングする間隔。Stop() を取りこぼさないための上限
+constexpr int kAcceptPollMs = 200;
+
 // ping に載せる時刻。std::chrono::steady_clock（Windows では QPC）をマイクロ秒にしたもの
 uint64_t NowMicros() {
     return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
@@ -92,7 +95,14 @@ bool IsRetryableAcceptError(int wsaError) {
 
 }  // namespace
 
-Server::~Server() { Stop(); }
+Server::~Server() {
+    Stop();
+    // デストラクタが呼ばれる時点で、このインスタンスを使う他スレッドはもういない
+    // （呼び出し側の責任。ServerRunner::Stop() は所有スレッドの join 後に破棄する）。
+    // ここで確実に閉じる
+    Disconnect();
+    CloseListenSocket();
+}
 
 bool Server::Start(uint16_t port, const std::string& bindAddress, const TileGrid& grid,
                    std::string* error) {
@@ -138,7 +148,22 @@ bool Server::Start(uint16_t port, const std::string& bindAddress, const TileGrid
 }
 
 void Server::Stop() {
-    Disconnect();
+    // GUI など別スレッドから呼ばれることがある。ソケットの実際のクローズは所有スレッド
+    // （WaitForClient/Send を呼んでいるサーバースレッド）だけが行う。ここでは停止フラグを立て、
+    // shutdown でブロック中の accept・send・recv を起こすだけにする（closesocket はしない。
+    // 別スレッドが閉じるとハンドル再利用で別のソケットに誤送信するおそれがあるため）
+    stopRequested_.store(true);
+    {
+        std::lock_guard<std::mutex> lock(disconnectMutex_);
+        if (clientSocket_ != kInvalidSocket) {
+            shutdown(static_cast<SOCKET>(clientSocket_), SD_BOTH);
+        }
+    }
+    connected_.store(false);
+}
+
+void Server::CloseListenSocket() {
+    // 所有スレッド（WaitForClient を呼んでいるスレッド）だけが呼ぶこと
     if (listenSocket_ != kInvalidSocket) {
         closesocket(static_cast<SOCKET>(listenSocket_));
         listenSocket_ = kInvalidSocket;
@@ -152,14 +177,40 @@ AcceptResult Server::WaitForClient(std::string* error) {
         return AcceptResult::kFatal;
     }
 
+    const SOCKET listener = static_cast<SOCKET>(listenSocket_);
     sockaddr_in peer{};
-    int peerLen = sizeof(peer);
-    const SOCKET client =
-        accept(static_cast<SOCKET>(listenSocket_), reinterpret_cast<sockaddr*>(&peer), &peerLen);
-    if (client == INVALID_SOCKET) {
-        const int wsaError = WSAGetLastError();
-        *error = "accept failed: " + std::to_string(wsaError);
-        return IsRetryableAcceptError(wsaError) ? AcceptResult::kRetry : AcceptResult::kFatal;
+    SOCKET client = INVALID_SOCKET;
+    for (;;) {
+        if (stopRequested_.load()) {
+            *error = "stopped";
+            return AcceptResult::kStopped;
+        }
+        // accept はブロックせず、select のタイムアウトでポーリングする。listen ソケットは
+        // この所有スレッドだけが使うので、別スレッドの Stop() を取りこぼさずに済む
+        fd_set readSet;
+        FD_ZERO(&readSet);
+        FD_SET(listener, &readSet);
+        timeval pollTimeout{};
+        pollTimeout.tv_sec = 0;
+        pollTimeout.tv_usec = kAcceptPollMs * 1000;
+        const int ready = select(0, &readSet, nullptr, nullptr, &pollTimeout);
+        if (ready == SOCKET_ERROR) {
+            const int wsaError = WSAGetLastError();
+            *error = "select failed: " + std::to_string(wsaError);
+            return IsRetryableAcceptError(wsaError) ? AcceptResult::kRetry : AcceptResult::kFatal;
+        }
+        if (ready == 0) {
+            continue;  // タイムアウト。停止要求を見直して待ち直す
+        }
+
+        int peerLen = sizeof(peer);
+        client = accept(listener, reinterpret_cast<sockaddr*>(&peer), &peerLen);
+        if (client == INVALID_SOCKET) {
+            const int wsaError = WSAGetLastError();
+            *error = "accept failed: " + std::to_string(wsaError);
+            return IsRetryableAcceptError(wsaError) ? AcceptResult::kRetry : AcceptResult::kFatal;
+        }
+        break;
     }
 
     // 差分は小さいパケットが続くので Nagle は切る
@@ -169,15 +220,18 @@ AcceptResult Server::WaitForClient(std::string* error) {
 
     // 送受信とも 5 秒で諦める。送信が詰まったままフレームループが止まるのを防ぐ。
     // 受信側はパケットの途中でのタイムアウトだけを切断として扱う（下の ReceiveLoop）
-    DWORD timeout = kIoTimeoutMs;
-    setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&timeout),
-               sizeof(timeout));
-    setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout),
-               sizeof(timeout));
+    DWORD ioTimeout = kIoTimeoutMs;
+    setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&ioTimeout),
+               sizeof(ioTimeout));
+    setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&ioTimeout),
+               sizeof(ioTimeout));
 
     char addressText[INET_ADDRSTRLEN] = {};
     inet_ntop(AF_INET, &peer.sin_addr, addressText, sizeof(addressText));
-    std::printf("client connected: %s:%u\n", addressText, ntohs(peer.sin_port));
+    char connectedLine[96];
+    std::snprintf(connectedLine, sizeof(connectedLine), "client connected: %s:%u", addressText,
+                  ntohs(peer.sin_port));
+    Log(connectedLine);
 
     {
         std::lock_guard<std::mutex> lock(resendMutex_);
@@ -395,6 +449,9 @@ void Server::RecordKeyframeReq() {
 }
 
 void Server::Disconnect() {
+    // 所有スレッド（ThreadMain）だけが呼ぶ。二重に呼ばれても、先に片付けたほうが
+    // clientSocket_ を戻すので後勝ちは no-op になる（デストラクタからの呼び出しにも備える）
+    std::lock_guard<std::mutex> lock(disconnectMutex_);
     if (clientSocket_ == kInvalidSocket) {
         return;
     }
@@ -411,13 +468,23 @@ void Server::Disconnect() {
 
 void Server::FailConnection(const char* reason) {
     if (connected_.exchange(false)) {
-        std::printf("disconnecting client: %s\n", reason);
-        std::fflush(stdout);
+        char line[128];
+        std::snprintf(line, sizeof(line), "disconnecting client: %s", reason);
+        Log(line);
         shutdown(static_cast<SOCKET>(clientSocket_), SD_BOTH);
         // フレーム待ちで眠っているメインスレッドに切断を気づかせる
         if (wakeNotify_) {
             wakeNotify_();
         }
+    }
+}
+
+void Server::Log(const std::string& line) {
+    if (logCallback_) {
+        logCallback_(line + "\n");
+    } else {
+        std::printf("%s\n", line.c_str());
+        std::fflush(stdout);
     }
 }
 

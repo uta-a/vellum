@@ -5,6 +5,11 @@ foreach(name test_protocol test_tiles test_encoder test_address test_annexb test
     add_test(NAME ${name} COMMAND ${name})
 endforeach()
 
+# vellum（GUI）の OS 非依存ロジック（設定ファイル・adb 出力の解析・Quest 選択）
+add_executable(test_gui_core test_gui_core.cpp)
+target_link_libraries(test_gui_core PRIVATE gui_core)
+add_test(NAME test_gui_core COMMAND test_gui_core)
+
 # AMF ランタイム（amfrt64.dll）が無い・初期化できない環境では 77 を返して終了する。
 # CTest にはその戻り値を SKIP として扱わせる（AMD の GPU・ドライバがない CI やマシンでも
 # ビルドは通り、実機（RX 7800 XT 等）だけ実際にエンコードして確認できる）

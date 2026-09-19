@@ -13,6 +13,14 @@ adb devices
 adb shell getprop ro.product.model   # "Quest 3S" と出ること
 ```
 
+## 0b. GUI で使う場合
+
+コマンドを毎回打ちたくなければ `pc\build\Release\vellum.exe` を使う。モニタ・動画/可逆・ビットレートを
+選んで「開始」、Quest への接続は「Quest に接続」ボタン（内部で `adb reverse` / `am start` /
+`setprop debug.vellum.host` を実行する。複数の Android 機器がつながっているときはモデル名に
+"Quest" を含む機器を自動で選ぶ）。設定は `%APPDATA%\vellum\settings.ini` に保存され、最小化・×で
+閉じるとタスクトレイに常駐する。以降の手順は CLI（`vellum-server.exe`）を直接使う場合のもの。
+
 ## 1. ビルド（コードを変えたときだけ）
 
 PC 側サーバー:
