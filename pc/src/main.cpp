@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "frame_source.h"
+#include "multi_screen.h"
 #include "server_runner.h"
 
 // PC 側サーバー（CLI）。サーバー本体は server_runner.{h,cpp} にライブラリ化してあり、
@@ -41,7 +42,9 @@ void PrintUsage() {
         "vellum-server - QVDP v1 test server\n"
         "\n"
         "usage: vellum-server [options]\n"
-        "  --capture [index]   capture a monitor (default index: 0 = primary)\n"
+        "  --capture [index]   capture a monitor (default index: 0 = primary).\n"
+        "                      a comma-separated list (e.g. 1,2; at most 3) sends several\n"
+        "                      monitors; the first one is screen 0\n"
         "  --list-monitors     list monitors with their index and exit\n"
         "  --no-cursor         do not draw the mouse cursor into the capture\n"
         "  --dirty-regions     read back only the regions Windows reports as changed\n"
@@ -79,25 +82,27 @@ bool ParseArgs(int argc, char** argv, qvdp::ServerConfig* config, bool* listMoni
         } else if (arg == "--list-monitors") {
             *listMonitors = true;
         } else if (arg == "--capture") {
-            // index は省略できる。次の引数が "-" で始まらなければ index とみなす
-            config->captureMonitor = 0;
+            // index は省略できる。次の引数が "-" で始まらなければ index（カンマ区切りの一覧。
+            // 書いた順に screen 0, 1, 2）とみなす
+            config->captureMonitors = {0};
             config->dir.clear();
             if (hasValue && argv[i + 1][0] != '-') {
-                if (!ParseInt(argv[++i], 0, 255, &number)) {
-                    std::fprintf(stderr, "invalid monitor index: %s\n", argv[i]);
+                std::string listError;
+                if (!qvdp::ParseCaptureList(argv[++i], &config->captureMonitors, &listError)) {
+                    std::fprintf(stderr, "invalid monitor index: %s (%s)\n", argv[i],
+                                 listError.c_str());
                     return false;
                 }
-                config->captureMonitor = static_cast<int>(number);
             }
         } else if (arg == "--no-cursor") {
             config->captureCursor = false;
         } else if (arg == "--dirty-regions") {
             config->dirtyRegions = true;
         } else if (arg == "--synthetic") {
-            config->captureMonitor = -1;
+            config->captureMonitors.clear();
             config->dir.clear();
         } else if (arg == "--dir" && hasValue) {
-            config->captureMonitor = -1;
+            config->captureMonitors.clear();
             config->dir = argv[++i];
         } else if (arg == "--scenario" && hasValue) {
             if (!qvdp::ParseSyntheticScenario(argv[++i], &config->scenario)) {

@@ -53,10 +53,12 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <map>
 #include <mutex>
 #include <set>
 #include <thread>
 
+#include "multi_screen.h"
 #include "tiles.h"
 
 namespace qvdp {
@@ -173,6 +175,56 @@ bool FindMonitorByName(const std::string& deviceName, MonitorEntry* entry, std::
     }
     *error = deviceName + " is not connected";
     return false;
+}
+
+// 今つながっているモニタの GDI のデバイス名（"\\.\DISPLAY1"）→ monitorDevicePath。
+// デバイス名は再起動や抜き差しで変わるが、monitorDevicePath はモニタごとに変わらない。
+// 複製表示で 1 つのデバイス名に複数のモニタがつながっていれば、最初のものを使う。
+// 取れなかったモニタは入らない（呼び出し側がデバイス名にフォールバックする）
+std::map<std::string, std::string> MonitorDevicePaths() {
+    std::map<std::string, std::string> result;
+    std::vector<DISPLAYCONFIG_PATH_INFO> paths;
+    std::vector<DISPLAYCONFIG_MODE_INFO> modes;
+    LONG status = ERROR_SUCCESS;
+    do {
+        UINT32 pathCount = 0;
+        UINT32 modeCount = 0;
+        if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &pathCount, &modeCount) !=
+            ERROR_SUCCESS) {
+            return result;
+        }
+        paths.resize(pathCount);
+        modes.resize(modeCount);
+        status = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &pathCount, paths.data(), &modeCount,
+                                    modes.data(), nullptr);
+        if (status == ERROR_SUCCESS) {
+            paths.resize(pathCount);
+        }
+    } while (status == ERROR_INSUFFICIENT_BUFFER);  // 問い合わせの間に構成が変わった
+    if (status != ERROR_SUCCESS) {
+        return result;
+    }
+    for (const DISPLAYCONFIG_PATH_INFO& path : paths) {
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME source{};
+        source.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+        source.header.size = sizeof(source);
+        source.header.adapterId = path.sourceInfo.adapterId;
+        source.header.id = path.sourceInfo.id;
+        if (DisplayConfigGetDeviceInfo(&source.header) != ERROR_SUCCESS) {
+            continue;
+        }
+        DISPLAYCONFIG_TARGET_DEVICE_NAME target{};
+        target.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+        target.header.size = sizeof(target);
+        target.header.adapterId = path.targetInfo.adapterId;
+        target.header.id = path.targetInfo.id;
+        if (DisplayConfigGetDeviceInfo(&target.header) != ERROR_SUCCESS ||
+            target.monitorDevicePath[0] == L'\0') {
+            continue;
+        }
+        result.emplace(Narrow(source.viewGdiDeviceName), Narrow(target.monitorDevicePath));
+    }
+    return result;
 }
 
 std::string HresultText(const winrt::hresult_error& e) {
@@ -1382,9 +1434,14 @@ bool ListMonitors(std::vector<MonitorInfo>* monitors, std::string* error) {
     if (!EnumMonitors(&entries, error)) {
         return false;
     }
+    // key は一覧を出すときだけ引く（開き直しの探索では使わない）
+    const std::map<std::string, std::string> devicePaths = MonitorDevicePaths();
     monitors->clear();
     for (const MonitorEntry& entry : entries) {
-        monitors->push_back(entry.info);
+        MonitorInfo info = entry.info;
+        const auto path = devicePaths.find(info.deviceName);
+        info.key = MakeMonitorKey(path != devicePaths.end() ? path->second : info.deviceName);
+        monitors->push_back(info);
     }
     return true;
 }

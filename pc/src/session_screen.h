@@ -41,8 +41,13 @@ public:
     using LogCallback = std::function<void(const std::string& line)>;
     using StatsCallback = std::function<void(const ScreenStats& stats)>;
 
-    // source は開いた状態で渡す。以降、この画面が破棄されるまで持ち続ける（接続をまたいで使う）
-    SessionScreen(uint32_t screenId, std::unique_ptr<FrameSource> source,
+    // 最初のフレームを送った・ループが終わった、を知らせる（画面のスレッドから呼ばれる）
+    using EventCallback = std::function<void()>;
+
+    // source は開いた状態で渡す。以降、この画面が破棄されるまで持ち続ける（接続をまたいで使う）。
+    // screenCount はサーバーが送る画面の数。2 以上なら screen 0 の config の flags bit1
+    // （複数画面を送れる）を立て、screen 0 以外のログ行に画面の印を付ける
+    SessionScreen(uint32_t screenId, size_t screenCount, std::unique_ptr<FrameSource> source,
                   const ServerConfig& config, LogCallback log, StatsCallback stats);
     ~SessionScreen();
     SessionScreen(const SessionScreen&) = delete;
@@ -51,9 +56,18 @@ public:
     uint32_t Id() const { return screenId_; }
     FrameSource& Source() { return *source_; }
 
+    // StartSession より前に 1 回だけ設定する（省略可）
+    void SetEventNotifier(EventCallback notify) { event_ = std::move(notify); }
+
     // 1 接続ぶんのループを自分のスレッドで始める。前の接続のループは Wait() で畳んでおくこと。
     // server・channel は Wait() が戻るまで生きていること
     void StartSession(Server& server, ScreenChannel& channel);
+
+    // 今の接続で、最初の tile_batch か hevc_frame を送り終えたか（次の画面を始める目安）
+    bool FirstFrameSent() const { return firstFrameSent_.load(); }
+
+    // StartSession で始めたループが終わったか（WaitSession がすぐ戻る）
+    bool SessionFinished() const { return sessionFinished_.load(); }
 
     // StartSession で始めたループが終わるまで待つ（切断・停止要求・画面の出どころの失敗）
     SessionEnd WaitSession();
@@ -101,17 +115,24 @@ private:
     // 1 接続ぶんの送信ループ。切断したら戻る
     SessionEnd Run(Server& server, ScreenChannel& channel);
     void Logf(const char* fmt, ...);
+    // tile_batch / hevc_frame を送り終えるたびに呼ぶ。接続で最初の 1 回だけ知らせる
+    void NoteFrameSent();
+    void Notify();
     static void AppendTiming(std::string* text, const char* name, const TimingStat& stat);
 
     const uint32_t screenId_;
+    const bool multiScreen_;  // サーバーが 2 つ以上の画面を送る
     const std::unique_ptr<FrameSource> source_;
     const ServerConfig config_;
     const LogCallback log_;
     const StatsCallback stats_;
+    EventCallback event_;
 
     std::thread thread_;
     SessionEnd sessionEnd_ = SessionEnd::kDisconnected;  // thread_ が書き、WaitSession が join 後に読む
     std::atomic<bool> stopRequested_{false};
+    std::atomic<bool> firstFrameSent_{false};
+    std::atomic<bool> sessionFinished_{false};
 
     // 以下は接続ごとに Run の先頭で作り直す。thread_ だけが触る
     // 画面サイズはキャプチャ対象の解像度で決まり、接続中にも変わりうる

@@ -1,12 +1,14 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "frame_source.h"
 #include "server.h"
@@ -40,7 +42,9 @@ enum class VideoMode { kOff, kHevc };
 
 // RunSession 相当のループを回すのに必要な設定。main.cpp の Options に対応する
 struct ServerConfig {
-    int captureMonitor = -1;  // 0 以上ならそのモニタをキャプチャする（ListMonitors の index）
+    // 空でなければそのモニタたちをキャプチャする（ListMonitors の index）。書いた順に screen_id
+    // 0, 1, 2 を割り当てる（先頭が screen 0）。最大 kMaxScreens 個、重複なし
+    std::vector<int> captureMonitors;
     bool captureCursor = true;
     bool dirtyRegions = false;
     std::string dir;  // 空なら合成パターン
@@ -115,6 +119,11 @@ public:
 
 private:
     void ThreadMain();
+    // 1 接続ぶん、画面の送信を始めて（複数画面の交渉と順番の開始を含む）、どれかが終わったら
+    // 全画面を止めて畳む。いずれかの画面の出どころが復旧不能なら kSourceFailed
+    SessionEnd RunConnection();
+    // 画面の送信スレッド・受信スレッドから、ThreadMain の待ちを起こす
+    void NotifyConnectionEvent();
     void Logf(const char* fmt, ...);
     void Errorf(const char* fmt, ...);
     void EmitLog(const std::string& line);
@@ -135,12 +144,19 @@ private:
 
     // ThreadMain の中で構築し、Stop()/Join() から参照する。Start() が同期的に listen まで
     // 済ませてから thread_ を起動するので、スレッド開始後は他スレッドから読んでも安全
-    // 画面ごとの送信（画面の出どころを持つ）。今は screen 0 だけ
-    std::unique_ptr<SessionScreen> screen_;
+    // 画面ごとの送信（画面の出どころを持つ）。screens_[i] が screen_id i。screenKeys_[i] はその
+    // モニタの key（screen_list に載せる）
+    std::vector<std::unique_ptr<SessionScreen>> screens_;
+    std::vector<std::string> screenKeys_;
     std::unique_ptr<Server> server_;
     // LAN 探索（docs/protocol.md「LAN 探索」）の待ち受け。bind アドレスがループバック以外のときだけ
     // Start() が作る。ThreadMain は抜けるときに停止を要求するだけで、join と破棄は Stop()/Join() が行う
     std::unique_ptr<DiscoveryResponder> discovery_;
+
+    // RunConnection の待ち（最初のフレームの送信、画面のループの終わり、複数画面の client_caps）
+    std::mutex eventMutex_;
+    std::condition_variable eventCv_;
+    bool eventPending_ = false;
 
     mutable std::mutex statsMutex_;
     ServerRunnerStats stats_;

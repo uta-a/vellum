@@ -142,6 +142,10 @@ std::unique_ptr<FrameSource> OpenSyntheticSource(int width, int height, Syntheti
 
 struct MonitorInfo {
     std::string deviceName;  // "\\.\DISPLAY1" など（GDI のデバイス名）
+    // そのモニタの安定した識別子（screen_list に載せる。docs/protocol.md「複数画面」）。
+    // DisplayConfigGetDeviceInfo の monitorDevicePath を MakeMonitorKey で整えたもの。取れなければ
+    // deviceName（再起動で変わりうる）。ListMonitors だけが埋める
+    std::string key;
     int width = 0;           // 現在の表示モードのピクセル数（回転後の向き）
     int height = 0;
     bool primary = false;

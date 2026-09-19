@@ -676,7 +676,7 @@ void OnStartClicked(AppState* app) {
     qvdp::ServerConfig config;
     config.bindAddress = bindAddress;
     config.port = vellum::gui::kQuestPort;
-    config.captureMonitor = index;
+    config.captureMonitors = {index};
     config.video = app->settings.videoMode ? qvdp::VideoMode::kHevc : qvdp::VideoMode::kOff;
     config.videoBitrateMbps = app->settings.videoBitrateMbps;
 

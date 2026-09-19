@@ -20,6 +20,10 @@ constexpr int kIoTimeoutMs = 5000;
 // WaitForClient が accept をブロックせずポーリングする間隔。Stop() を取りこぼさないための上限
 constexpr int kAcceptPollMs = 200;
 
+// 削除済みの screen_id 宛てに届いて捨てるパケットの payload の上限。その画面の grid はもう無いので、
+// 画面サイズの上限（1 辺 8192px）での resend_req の最大（4 + タイル数 * 4）で読み捨てる
+constexpr size_t kMaxDroppedPayload = 4 + (8192 / kTileSize) * (8192 / kTileSize) * 4;
+
 // ping に載せる時刻。std::chrono::steady_clock（Windows では QPC）をマイクロ秒にしたもの
 uint64_t NowMicros() {
     return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
@@ -110,11 +114,14 @@ bool Server::Start(uint16_t port, const std::string& bindAddress, const TileGrid
         *error = "WSAStartup failed";
         return false;
     }
-    // 今は screen 0 だけ（docs/phase9-design.md の S1）。以後は増減しない
-    if (channels_.empty()) {
-        channels_.emplace(0u, std::make_unique<ScreenChannel>(0u));
+    // screen 0 は接続をまたいでずっと残す。それ以外は接続中に AddChannel で足す
+    {
+        std::lock_guard<std::mutex> lock(channelsMutex_);
+        if (channels_.count(0u) == 0) {
+            channels_.emplace(0u, std::make_shared<ScreenChannel>(0u));
+        }
+        channels_.at(0)->SetGrid(grid);
     }
-    channels_.at(0)->SetGrid(grid);
 
     sockaddr_in address{};
     address.sin_family = AF_INET;
@@ -237,8 +244,25 @@ AcceptResult Server::WaitForClient(std::string* error) {
                   ntohs(peer.sin_port));
     Log(connectedLine);
 
-    for (auto& entry : channels_) {
-        entry.second->ResetForConnection();
+    {
+        // 前の接続で足した画面を捨て、screen 0 だけに戻す。前の接続の画面の送信スレッドは
+        // 所有スレッドが畳んでから WaitForClient を呼ぶので、もう誰も使っていない
+        std::lock_guard<std::mutex> lock(channelsMutex_);
+        for (auto it = channels_.begin(); it != channels_.end();) {
+            if (it->first != 0u) {
+                it = channels_.erase(it);
+            } else {
+                it->second->ResetForConnection();
+                ++it;
+            }
+        }
+        screenIds_.Reset();
+    }
+    {
+        std::lock_guard<std::mutex> lock(multiScreenMutex_);
+        multiScreenCapsReceived_ = false;
+        multiScreenCapsTaken_ = false;
+        multiScreenCapsFlags_ = 0;
     }
     {
         std::lock_guard<std::mutex> lock(rttMutex_);
@@ -252,8 +276,32 @@ AcceptResult Server::WaitForClient(std::string* error) {
 }
 
 ScreenChannel* Server::Channel(uint32_t screenId) {
+    std::lock_guard<std::mutex> lock(channelsMutex_);
     const auto it = channels_.find(screenId);
     return it == channels_.end() ? nullptr : it->second.get();
+}
+
+ScreenChannel* Server::AddChannel(uint32_t screenId, std::function<void()> wake) {
+    auto channel = std::make_shared<ScreenChannel>(screenId);
+    // 受信スレッドから見えるようになる前に設定する
+    channel->SetWakeNotifier(std::move(wake));
+    std::lock_guard<std::mutex> lock(channelsMutex_);
+    if (!screenIds_.Add(screenId)) {
+        return nullptr;
+    }
+    ScreenChannel* const result = channel.get();
+    channels_[screenId] = std::move(channel);
+    return result;
+}
+
+bool Server::TakeMultiScreenCaps(uint32_t* flags) {
+    std::lock_guard<std::mutex> lock(multiScreenMutex_);
+    if (!multiScreenCapsReceived_ || multiScreenCapsTaken_) {
+        return false;
+    }
+    multiScreenCapsTaken_ = true;
+    *flags = multiScreenCapsFlags_;
+    return true;
 }
 
 bool Server::Send(const std::vector<uint8_t>& packet) {
@@ -528,6 +576,7 @@ void Server::FailConnection(const char* reason) {
         Log(line);
         shutdown(static_cast<SOCKET>(clientSocket_), SD_BOTH);
         // フレーム待ちで眠っている画面ごとの送信スレッドに切断を気づかせる
+        std::lock_guard<std::mutex> lock(channelsMutex_);
         for (auto& entry : channels_) {
             entry.second->Wake();
         }
@@ -584,16 +633,27 @@ void Server::ReceiveLoop() {
             FailConnection("unexpected packet type from client");
             return;
         }
-        // resend_req・pong・batch_ack・client_caps・keyframe_req は非圧縮、screen_id は予約
-        // （docs/protocol.md）
+        // resend_req・pong・batch_ack・client_caps・keyframe_req は非圧縮（docs/protocol.md）
         if (header.codec != kCodecRaw) {
             FailConnection("unexpected codec from client");
             return;
         }
-        // 画面ごとのパケットの宛先。今は screen 0 しか無いので、それ以外は不正として切る
-        // （docs/phase9-design.md の S2/S3 で扱いを変える）
-        ScreenChannel* const channel = Channel(header.screenId);
-        if (channel == nullptr) {
+        // 画面ごとのパケットの宛先（docs/protocol.md「複数画面」）。一度も一覧に載せていない
+        // screen_id は不正として切る。削除済みの screen_id 宛ては読み捨てる（切断しない）。
+        // 使っている間に画面が消えても困らないよう shared_ptr を写しておく
+        std::shared_ptr<ScreenChannel> channel;
+        ScreenRoute route = ScreenRoute::kReject;
+        {
+            std::lock_guard<std::mutex> lock(channelsMutex_);
+            route = screenIds_.Route(header.screenId);
+            const auto it = channels_.find(header.screenId);
+            if (route == ScreenRoute::kDeliver && it != channels_.end()) {
+                channel = it->second;
+            } else if (route == ScreenRoute::kDeliver) {
+                route = ScreenRoute::kReject;  // 一覧にあるのに状態が無い（起きないはず）
+            }
+        }
+        if (route == ScreenRoute::kReject) {
             FailConnection("unexpected screen_id from client");
             return;
         }
@@ -622,11 +682,15 @@ void Server::ReceiveLoop() {
         // 範囲外になった場合は、ParseResendReq が失敗して切断になる（再接続で config からやり直す）
         TileGrid grid;
         uint64_t gridGeneration = 0;
-        channel->SnapshotGrid(&grid, &gridGeneration);
+        if (channel != nullptr) {
+            channel->SnapshotGrid(&grid, &gridGeneration);
+        }
         // resend_req・pong・batch_ack・client_caps・keyframe_req 以外は受け付けないので、
         // 払い出すバッファはこの上限で足りる。payload_len が 32MiB 以下でも、ここを超えていれば
         // 不正として切る
-        const size_t maxPayload = 4 + static_cast<size_t>(grid.TileCount()) * 4;
+        const size_t maxPayload = channel != nullptr
+                                      ? 4 + static_cast<size_t>(grid.TileCount()) * 4
+                                      : kMaxDroppedPayload;
         if (header.payloadLen > maxPayload) {
             FailConnection("payload too large");
             return;
@@ -650,6 +714,11 @@ void Server::ReceiveLoop() {
                 FailConnection(reason);
                 return;
             }
+        }
+
+        if (channel == nullptr) {
+            // 削除済みの画面宛て。payload は読み終えたので捨てる（docs/protocol.md「複数画面」）
+            continue;
         }
 
         if (header.type == kTypePong) {
@@ -680,7 +749,23 @@ void Server::ReceiveLoop() {
                 FailConnection("malformed client_caps");
                 return;
             }
+            // bit0（HEVC）はヘッダの screen_id の画面ごと。bit1（複数画面）と最大画面数は接続全体で、
+            // screen 0 に届いたものだけを見る
             channel->RecordClientCaps(flags);
+            if (header.screenId == 0 && (flags & kClientCapMultiScreen) != 0) {
+                bool first = false;
+                {
+                    std::lock_guard<std::mutex> lock(multiScreenMutex_);
+                    if (!multiScreenCapsReceived_) {
+                        multiScreenCapsReceived_ = true;
+                        multiScreenCapsFlags_ = flags;
+                        first = true;
+                    }
+                }
+                if (first && multiScreenNotify_) {
+                    multiScreenNotify_();
+                }
+            }
             continue;
         }
         if (header.type == kTypeKeyframeReq) {

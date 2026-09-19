@@ -14,6 +14,7 @@
 #include <utility>
 
 #include "encoder.h"
+#include "multi_screen.h"
 #include "protocol.h"
 #include "video_encoder.h"
 
@@ -91,9 +92,11 @@ void SessionScreen::AppendTiming(std::string* text, const char* name, const Timi
     *text += part;
 }
 
-SessionScreen::SessionScreen(uint32_t screenId, std::unique_ptr<FrameSource> source,
-                             const ServerConfig& config, LogCallback log, StatsCallback stats)
+SessionScreen::SessionScreen(uint32_t screenId, size_t screenCount,
+                             std::unique_ptr<FrameSource> source, const ServerConfig& config,
+                             LogCallback log, StatsCallback stats)
     : screenId_(screenId),
+      multiScreen_(screenCount >= 2),
       source_(std::move(source)),
       config_(config),
       log_(std::move(log)),
@@ -108,7 +111,25 @@ SessionScreen::~SessionScreen() {
 }
 
 void SessionScreen::StartSession(Server& server, ScreenChannel& channel) {
-    thread_ = std::thread([this, &server, &channel] { sessionEnd_ = Run(server, channel); });
+    firstFrameSent_.store(false);
+    sessionFinished_.store(false);
+    thread_ = std::thread([this, &server, &channel] {
+        sessionEnd_ = Run(server, channel);
+        sessionFinished_.store(true);
+        Notify();
+    });
+}
+
+void SessionScreen::NoteFrameSent() {
+    if (!firstFrameSent_.exchange(true)) {
+        Notify();
+    }
+}
+
+void SessionScreen::Notify() {
+    if (event_) {
+        event_();
+    }
 }
 
 SessionEnd SessionScreen::WaitSession() {
@@ -130,13 +151,21 @@ void SessionScreen::Logf(const char* fmt, ...) {
     const std::string line = FormatV(fmt, args);
     va_end(args);
     if (log_) {
-        log_(line);
+        // screen 0 は従来どおりの形。それ以外の画面は行頭に画面の印を付ける
+        log_(screenId_ == 0 ? line : "screen " + std::to_string(screenId_) + ": " + line);
     }
 }
 
 SessionEnd SessionScreen::Run(Server& server, ScreenChannel& channel) {
     FrameSource& source = *source_;
     const ServerConfig& config = config_;
+    // 画面ごとのパケット（config・tile_batch・tile_hashes・hevc_frame）のヘッダに、この画面の
+    // screen_id を入れる（docs/protocol.md「複数画面」。screen 0 なら 0 のまま）
+    const uint32_t screenId = screenId_;
+    auto forScreen = [screenId](std::vector<uint8_t> packet) {
+        SetPacketScreenId(&packet, screenId);
+        return packet;
+    };
     // 接続全体の ping と往復時間は screen 0 だけが受け持つ（screen 0 は接続中ずっと存在する）
     const bool sendsPing = screenId_ == 0;
     // キャプチャはフレームが届いたら直ちに処理する（fps は上限。--fps がなければ
@@ -313,7 +342,7 @@ SessionEnd SessionScreen::Run(Server& server, ScreenChannel& channel) {
                 if (configSent && !videoSession_.InVideoMode() && !videoSession_.NeedsRefine() &&
                     HasSentScreen(previousFrame, grid_)) {
                     RefreshStaleHashes(previousFrame, grid_, &hashStale, &hashes);
-                    if (!server.Send(BuildTileHashes(hashes, frameSeq))) {
+                    if (!server.Send(forScreen(BuildTileHashes(hashes, frameSeq)))) {
                         return SessionEnd::kDisconnected;
                     }
                 }
@@ -357,8 +386,13 @@ SessionEnd SessionScreen::Run(Server& server, ScreenChannel& channel) {
                 }
             }
 
-            const uint16_t configFlags = videoSession_.Supported() ? kConfigFlagHevc : 0;
-            if (!server.Send(MakeConfig(grid_, frameSeq, configFlags))) {
+            // 画面が 2 つ以上なら screen 0 の config で複数画面を送れることを知らせる
+            // （docs/protocol.md「複数画面」の交渉。クライアントが client_caps の bit1 で応える）
+            uint16_t configFlags = videoSession_.Supported() ? kConfigFlagHevc : 0;
+            if (multiScreen_ && screenId_ == 0) {
+                configFlags = static_cast<uint16_t>(configFlags | kConfigFlagMultiScreen);
+            }
+            if (!server.Send(forScreen(MakeConfig(grid_, frameSeq, configFlags)))) {
                 return SessionEnd::kDisconnected;
             }
             if (!configSent) {
@@ -542,9 +576,9 @@ SessionEnd SessionScreen::Run(Server& server, ScreenChannel& channel) {
                     } else {
                         lastVideoEncodeError.clear();
                         videoSession_.OnEncodeSuccess();
-                        std::vector<uint8_t> packet = BuildHevcFrame(
+                        std::vector<uint8_t> packet = forScreen(BuildHevcFrame(
                             frameSeq, isIdr, static_cast<uint16_t>(grid_.width),
-                            static_cast<uint16_t>(grid_.height), encoded.data(), encoded.size());
+                            static_cast<uint16_t>(grid_.height), encoded.data(), encoded.size()));
                         const size_t packetBytes = packet.size();
                         std::vector<std::vector<uint8_t>> packets;
                         packets.push_back(std::move(packet));
@@ -554,6 +588,7 @@ SessionEnd SessionScreen::Run(Server& server, ScreenChannel& channel) {
                         if (!server.SendTileBatches(channel, packets, frameSeq)) {
                             return SessionEnd::kDisconnected;
                         }
+                        NoteFrameSent();
                         const Clock::time_point sent = Clock::now();
                         stat_.send.Add(sent - sendStart);
                         stat_.packetBytes += packetBytes;
@@ -642,14 +677,18 @@ SessionEnd SessionScreen::Run(Server& server, ScreenChannel& channel) {
             // クライアントは取りこぼしを検出でき、無通信での切断判定にも引っかからない
             if (!tiles.empty()) {
                 const Clock::time_point encodeStart = Clock::now();
-                const std::vector<std::vector<uint8_t>> packets =
+                std::vector<std::vector<uint8_t>> packets =
                     EncodeTileBatches(frame, grid_, tiles, frameSeq, &encodeStats);
+                for (std::vector<uint8_t>& packet : packets) {
+                    SetPacketScreenId(&packet, screenId);
+                }
                 const Clock::time_point sendStart = Clock::now();
                 stat_.encode.Add(sendStart - encodeStart);
                 // 未確認の記録に積んでから送る。batch_ack が追いつくまで次のフレームは送らない
                 if (!server.SendTileBatches(channel, packets, frameSeq)) {
                     return SessionEnd::kDisconnected;
                 }
+                NoteFrameSent();
                 const Clock::time_point sent = Clock::now();
                 stat_.send.Add(sent - sendStart);
                 if (originTimed) {
@@ -676,7 +715,7 @@ SessionEnd SessionScreen::Run(Server& server, ScreenChannel& channel) {
                     const Clock::time_point hashStart = Clock::now();
                     RefreshStaleHashes(previousFrame, grid_, &hashStale, &hashes);
                     stat_.hash.Add(Clock::now() - hashStart);
-                    if (!server.Send(BuildTileHashes(hashes, frameSeq))) {
+                    if (!server.Send(forScreen(BuildTileHashes(hashes, frameSeq)))) {
                         return SessionEnd::kDisconnected;
                     }
                 }
@@ -742,15 +781,25 @@ SessionEnd SessionScreen::Run(Server& server, ScreenChannel& channel) {
             if (config.video == VideoMode::kHevc) {
                 std::snprintf(idrText, sizeof(idrText), " idr=%zu", stat_.idrCount);
             }
-            Logf("[stat] fps=%.1f tiles=%.1f/%d sent=%.1f KiB/s ratio=%.2fx%s%s%s mode=%s%s%s\n",
-                 static_cast<double>(stat_.frames) / seconds,
-                 stat_.frames > 0
-                     ? static_cast<double>(stat_.changedTiles) / static_cast<double>(stat_.frames)
-                     : 0.0,
-                 grid_.TileCount(), static_cast<double>(stat_.packetBytes) / 1024.0 / seconds, ratio,
-                 captureText, rttText, flowText, modeText, idrText, idle ? " (idle)" : "");
+            // screen 0 は従来どおり [stat]/[lat]。それ以外の画面は [stat s1]/[lat s1] のように
+            // 印を付ける（Logf の "screen N: " の接頭辞は付けない）
+            const std::string tag =
+                screenId_ == 0 ? std::string() : " s" + std::to_string(screenId_);
+            char statLine[512];
+            std::snprintf(
+                statLine, sizeof(statLine),
+                "[stat%s] fps=%.1f tiles=%.1f/%d sent=%.1f KiB/s ratio=%.2fx%s%s%s mode=%s%s%s\n",
+                tag.c_str(), static_cast<double>(stat_.frames) / seconds,
+                stat_.frames > 0
+                    ? static_cast<double>(stat_.changedTiles) / static_cast<double>(stat_.frames)
+                    : 0.0,
+                grid_.TileCount(), static_cast<double>(stat_.packetBytes) / 1024.0 / seconds, ratio,
+                captureText, rttText, flowText, modeText, idrText, idle ? " (idle)" : "");
+            if (log_) {
+                log_(statLine);
+            }
             // 遅延の内訳（ミリ秒、平均(max 最大)）
-            std::string latency = "[lat]";
+            std::string latency = "[lat" + tag + "]";
             AppendTiming(&latency, "cap", stat_.captureLatency);
             AppendTiming(&latency, "wait", stat_.wait);
             AppendTiming(&latency, "diff", stat_.diff);
@@ -759,7 +808,9 @@ SessionEnd SessionScreen::Run(Server& server, ScreenChannel& channel) {
             AppendTiming(&latency, "total", stat_.total);
             AppendTiming(&latency, "e2e", stat_.endToEnd);
             AppendTiming(&latency, "hash", stat_.hash);
-            Logf("%s\n", latency.c_str());
+            if (log_) {
+                log_(latency + "\n");
+            }
 
             const double sentFps = static_cast<double>(stat_.frames) / seconds;
             const double sentKiBps = static_cast<double>(stat_.packetBytes) / 1024.0 / seconds;

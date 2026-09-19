@@ -15,6 +15,7 @@
 
 #include "address.h"
 #include "discovery_responder.h"
+#include "multi_screen.h"
 #include "protocol.h"
 #include "session_screen.h"
 #include "tiles.h"
@@ -36,6 +37,12 @@ namespace {
 // kMaxPixels）に合わせる
 constexpr int kMaxCaptureSize = 8192;
 constexpr int64_t kMaxCapturePixels = 16ll * 1024 * 1024;
+
+// RunConnection が画面の様子を見直す間隔の上限（知らせが来ればすぐ起きる）
+constexpr auto kConnectionPoll = std::chrono::milliseconds(50);
+// 複数画面を順に始めるとき、1 つ前の画面が最初のフレームを送らないまま（モニタが外れている等）
+// これだけ経ったら、待たずに次の画面を始める
+constexpr auto kScreenStartFallback = std::chrono::seconds(2);
 
 bool BeginTimerResolution() { return timeBeginPeriod(1) == TIMERR_NOERROR; }
 void EndTimerResolution() { timeEndPeriod(1); }
@@ -126,100 +133,151 @@ bool ServerRunner::Start(const ServerConfig& config, std::string* error) {
     // 周期の sleep_until が最大 15ms ほど寝過ごし、届いたフレームの処理がそのぶん遅れる（実測）
     timerResolutionActive_ = BeginTimerResolution();
 
-    // screen 0 の画面の出どころ。listen まで済んだら SessionScreen に渡す
-    std::unique_ptr<FrameSource> source;
-    if (config.captureMonitor >= 0) {
-        CaptureLimits limits;
-        limits.maxDimension = kMaxCaptureSize;
-        limits.maxPixels = kMaxCapturePixels;
-        source = OpenCaptureSource(config.captureMonitor, config.captureCursor,
-                                   config.dirtyRegions, limits, error);
-        if (source == nullptr) {
-            if (timerResolutionActive_) {
-                EndTimerResolution();
-                timerResolutionActive_ = false;
-            }
-            return false;
-        }
-        Logf("source: capture monitor %d%s\n", config.captureMonitor,
-             config.captureCursor ? "" : " (no cursor)");
-    } else if (!config.dir.empty()) {
-        source = OpenDirectorySource(config.dir, config.width, config.height, error);
-        if (source == nullptr) {
-            if (timerResolutionActive_) {
-                EndTimerResolution();
-                timerResolutionActive_ = false;
-            }
-            return false;
-        }
-        Logf("source: %s\n", config.dir.c_str());
-    } else {
-        source = OpenSyntheticSource(config.width, config.height, config.scenario);
-        Logf("source: synthetic (%s)\n", SyntheticScenarioName(config.scenario));
-    }
-
-    const TileGrid grid = MakeTileGrid(source->Width(), source->Height());
-
-    char fpsText[48];
-    if (!source->FrameDriven()) {
-        std::snprintf(fpsText, sizeof(fpsText), "fps=%.1f", config.fps);
-    } else {
-        std::snprintf(fpsText, sizeof(fpsText), "on frame arrival (max %.1f fps)",
-                      config.fpsSpecified ? config.fps : kDefaultCaptureMaxFps);
-    }
-    Logf("screen: %dx%d tiles=%dx%d (%d) %s\n", grid.width, grid.height, grid.tilesX,
-         grid.tilesY, grid.TileCount(), fpsText);
-
-    // --video hevc: 起動時にこの解像度でエンコーダを作れるか確かめ、結果を 1 行出す
-    // （実際に使うインスタンスは RunSession が解像度ごとに作り直す。ここでは疎通確認だけ）
-    if (config.video == VideoMode::kHevc) {
-        VideoEncoder probeEncoder;
-        std::string videoError;
-        const bool frameDriven = source->FrameDriven();
-        const double probeFpsD =
-            frameDriven && !config.fpsSpecified ? kDefaultCaptureMaxFps : config.fps;
-        const int probeFps = std::max(1, static_cast<int>(std::lround(probeFpsD)));
-        if (probeEncoder.Init(grid.width, grid.height, probeFps, config.videoBitrateMbps,
-                              &videoError)) {
-            Logf("video: HEVC encoder available (%dx%d, usage=%s, bitrate=%dMbps)\n", grid.width,
-                 grid.height, probeEncoder.UsageName().c_str(), config.videoBitrateMbps);
-        } else {
-            Logf(
-                "video: HEVC encoder init failed (%s); vellum-server will fall back to "
-                "lossless tile_batch only\n",
-                videoError.c_str());
-        }
-    }
-
-    server_ = std::make_unique<Server>();
-    server_->SetLogCallback([this](const std::string& line) { EmitLog(line); });
-    if (!server_->Start(config.port, config.bindAddress, grid, error)) {
-        server_.reset();
+    // Start の途中で失敗したときの後片付け
+    auto failStart = [this]() {
         if (timerResolutionActive_) {
             EndTimerResolution();
             timerResolutionActive_ = false;
         }
         return false;
+    };
+
+    // 画面の出どころ。sources[i] が screen_id i。listen まで済んだら SessionScreen に渡す
+    std::vector<std::unique_ptr<FrameSource>> sources;
+    std::vector<std::string> keys;
+    if (!config.captureMonitors.empty()) {
+        if (!ValidateCaptureList(config.captureMonitors, error)) {
+            *error = "invalid monitor list: " + *error;
+            return failStart();
+        }
+        const bool multi = config.captureMonitors.size() >= 2;
+        // 画面が 2 つ以上なら screen_list に載せるモニタの key を引いておく（1 つなら送らない）
+        std::vector<MonitorInfo> monitors;
+        if (multi) {
+            std::string listError;
+            if (!ListMonitors(&monitors, &listError)) {
+                monitors.clear();  // key が引けなくても送れる（key は空で送る）
+            }
+        }
+        CaptureLimits limits;
+        limits.maxDimension = kMaxCaptureSize;
+        limits.maxPixels = kMaxCapturePixels;
+        for (size_t i = 0; i < config.captureMonitors.size(); ++i) {
+            const int index = config.captureMonitors[i];
+            std::unique_ptr<FrameSource> source = OpenCaptureSource(
+                index, config.captureCursor, config.dirtyRegions, limits, error);
+            if (source == nullptr) {
+                return failStart();
+            }
+            const std::string key = static_cast<size_t>(index) < monitors.size()
+                                        ? monitors[static_cast<size_t>(index)].key
+                                        : std::string();
+            if (!multi) {
+                Logf("source: capture monitor %d%s\n", index,
+                     config.captureCursor ? "" : " (no cursor)");
+            } else {
+                Logf("source: capture monitor %d%s as screen %zu (key %s)\n", index,
+                     config.captureCursor ? "" : " (no cursor)", i, key.c_str());
+            }
+            sources.push_back(std::move(source));
+            keys.push_back(key);
+        }
+    } else if (!config.dir.empty()) {
+        std::unique_ptr<FrameSource> source =
+            OpenDirectorySource(config.dir, config.width, config.height, error);
+        if (source == nullptr) {
+            return failStart();
+        }
+        Logf("source: %s\n", config.dir.c_str());
+        sources.push_back(std::move(source));
+        keys.emplace_back();
+    } else {
+        sources.push_back(OpenSyntheticSource(config.width, config.height, config.scenario));
+        keys.emplace_back();
+        Logf("source: synthetic (%s)\n", SyntheticScenarioName(config.scenario));
+    }
+
+    for (size_t i = 0; i < sources.size(); ++i) {
+        const FrameSource& source = *sources[i];
+        // screen 0 の行は従来どおり。それ以外の画面は行頭に画面の印を付ける
+        const std::string prefix = i == 0 ? std::string() : "screen " + std::to_string(i) + ": ";
+        const TileGrid screenGrid = MakeTileGrid(source.Width(), source.Height());
+
+        char fpsText[48];
+        if (!source.FrameDriven()) {
+            std::snprintf(fpsText, sizeof(fpsText), "fps=%.1f", config.fps);
+        } else {
+            std::snprintf(fpsText, sizeof(fpsText), "on frame arrival (max %.1f fps)",
+                          config.fpsSpecified ? config.fps : kDefaultCaptureMaxFps);
+        }
+        Logf("%sscreen: %dx%d tiles=%dx%d (%d) %s\n", prefix.c_str(), screenGrid.width,
+             screenGrid.height, screenGrid.tilesX, screenGrid.tilesY, screenGrid.TileCount(),
+             fpsText);
+
+        // --video hevc: 起動時にこの解像度でエンコーダを作れるか確かめ、結果を 1 行出す
+        // （実際に使うインスタンスは SessionScreen が解像度ごとに作り直す。ここでは疎通確認だけ）
+        if (config.video == VideoMode::kHevc) {
+            VideoEncoder probeEncoder;
+            std::string videoError;
+            const bool frameDriven = source.FrameDriven();
+            const double probeFpsD =
+                frameDriven && !config.fpsSpecified ? kDefaultCaptureMaxFps : config.fps;
+            const int probeFps = std::max(1, static_cast<int>(std::lround(probeFpsD)));
+            if (probeEncoder.Init(screenGrid.width, screenGrid.height, probeFps,
+                                  config.videoBitrateMbps, &videoError)) {
+                Logf("%svideo: HEVC encoder available (%dx%d, usage=%s, bitrate=%dMbps)\n",
+                     prefix.c_str(), screenGrid.width, screenGrid.height,
+                     probeEncoder.UsageName().c_str(), config.videoBitrateMbps);
+            } else {
+                Logf(
+                    "%svideo: HEVC encoder init failed (%s); vellum-server will fall back to "
+                    "lossless tile_batch only\n",
+                    prefix.c_str(), videoError.c_str());
+            }
+        }
+    }
+
+    const TileGrid grid = MakeTileGrid(sources[0]->Width(), sources[0]->Height());
+
+    server_ = std::make_unique<Server>();
+    server_->SetLogCallback([this](const std::string& line) { EmitLog(line); });
+    // screen 0 に複数画面の client_caps が届いたら、RunConnection の待ちを起こす
+    server_->SetMultiScreenNotifier([this] { NotifyConnectionEvent(); });
+    if (!server_->Start(config.port, config.bindAddress, grid, error)) {
+        server_.reset();
+        return failStart();
     }
     // フレームの到着を待っている間に再送要求・batch_ack・切断があったら、次のフレームを待たずに
-    // 起きる
-    FrameSource* const waiter = source.get();
+    // 起きる（screen 0 以外は、接続ごとに Server::AddChannel で同じものを渡す）
+    FrameSource* const waiter = sources[0].get();
     server_->Channel(0)->SetWakeNotifier([waiter] { waiter->Wake(); });
-    screen_ = std::make_unique<SessionScreen>(
-        0u, std::move(source), config, [this](const std::string& line) { EmitLog(line); },
-        [this](const ScreenStats& screenStats) {
-            UpdateStats([&](ServerRunnerStats& s) {
-                s.running = true;
-                s.connected = true;
-                s.mode = screenStats.mode;
-                s.sentFps = screenStats.sentFps;
-                s.sentKiBps = screenStats.sentKiBps;
-                s.rttMs = screenStats.rttMs;
-                s.totalLatencyMs = screenStats.totalLatencyMs;
-                s.encodeLatencyMs = screenStats.encodeLatencyMs;
-                s.idle = screenStats.idle;
-            });
-        });
+    const size_t screenCount = sources.size();
+    screens_.clear();
+    for (size_t i = 0; i < screenCount; ++i) {
+        // GUI の統計（ServerRunnerStats）は screen 0 のもの
+        SessionScreen::StatsCallback statsCallback;
+        if (i == 0) {
+            statsCallback = [this](const ScreenStats& screenStats) {
+                UpdateStats([&](ServerRunnerStats& s) {
+                    s.running = true;
+                    s.connected = true;
+                    s.mode = screenStats.mode;
+                    s.sentFps = screenStats.sentFps;
+                    s.sentKiBps = screenStats.sentKiBps;
+                    s.rttMs = screenStats.rttMs;
+                    s.totalLatencyMs = screenStats.totalLatencyMs;
+                    s.encodeLatencyMs = screenStats.encodeLatencyMs;
+                    s.idle = screenStats.idle;
+                });
+            };
+        }
+        auto screen = std::make_unique<SessionScreen>(
+            static_cast<uint32_t>(i), screenCount, std::move(sources[i]), config,
+            [this](const std::string& line) { EmitLog(line); }, std::move(statsCallback));
+        screen->SetEventNotifier([this] { NotifyConnectionEvent(); });
+        screens_.push_back(std::move(screen));
+    }
+    screenKeys_ = std::move(keys);
     Logf("listening on %s:%u (Ctrl+C to stop)\n", config.bindAddress.c_str(),
          static_cast<unsigned>(config.port));
     // QVDP は平文で認証もない（docs/protocol.md の信頼境界）。ループバック以外に出すときは
@@ -272,8 +330,7 @@ void ServerRunner::ThreadMain() {
             continue;
         }
         UpdateStats([](ServerRunnerStats& s) { s.connected = true; });
-        screen_->StartSession(*server_, *server_->Channel(screen_->Id()));
-        const SessionEnd end = screen_->WaitSession();
+        const SessionEnd end = RunConnection();
         server_->Disconnect();
         UpdateStats([](ServerRunnerStats& s) {
             s.connected = false;
@@ -304,6 +361,99 @@ void ServerRunner::ThreadMain() {
     running_.store(false);
 }
 
+void ServerRunner::NotifyConnectionEvent() {
+    {
+        std::lock_guard<std::mutex> lock(eventMutex_);
+        eventPending_ = true;
+    }
+    eventCv_.notify_all();
+}
+
+SessionEnd ServerRunner::RunConnection() {
+    using Clock = std::chrono::steady_clock;
+    {
+        std::lock_guard<std::mutex> lock(eventMutex_);
+        eventPending_ = false;
+    }
+    // screen 0 から始める。screen 0 以外は、クライアントが client_caps の bit1 で複数画面を
+    // 受けられると言ってくるまで一切送らない（旧クライアントは screen_id が 0 以外のパケットで
+    // 切断するため。docs/protocol.md「複数画面」）
+    screens_[0]->StartSession(*server_, *server_->Channel(0));
+    size_t started = 1;
+    size_t target = 1;  // この接続で使う画面の数（交渉で決まる）
+    bool negotiated = false;
+    Clock::time_point lastStart = Clock::now();
+    for (;;) {
+        {
+            std::unique_lock<std::mutex> lock(eventMutex_);
+            eventCv_.wait_for(lock, kConnectionPoll, [this] { return eventPending_; });
+            eventPending_ = false;
+        }
+        bool ended = false;
+        for (size_t i = 0; i < started; ++i) {
+            ended = ended || screens_[i]->SessionFinished();
+        }
+        if (ended || stopRequested_.load() || !server_->Connected()) {
+            break;
+        }
+
+        uint32_t capsFlags = 0;
+        if (!negotiated && screens_.size() >= 2 && server_->TakeMultiScreenCaps(&capsFlags)) {
+            negotiated = true;
+            const ScreenNegotiation negotiation = NegotiateScreens(capsFlags, screens_.size());
+            if (negotiation.sendScreenList) {
+                // 画面の状態を足してから screen_list を送る（一覧を受けたクライアントがすぐ
+                // その画面宛てに送ってきても受け付けられるように）
+                bool added = true;
+                for (size_t i = 1; i < negotiation.screenCount; ++i) {
+                    FrameSource* const waiter = &screens_[i]->Source();
+                    added = added && server_->AddChannel(static_cast<uint32_t>(i), [waiter] {
+                                         waiter->Wake();
+                                     }) != nullptr;
+                }
+                if (!added) {
+                    server_->DropClient("internal error: screen_id reused in a connection");
+                    break;
+                }
+                if (!server_->Send(BuildScreenList(
+                        MakeScreenListEntries(screenKeys_, negotiation.screenCount), 0))) {
+                    break;
+                }
+                target = negotiation.screenCount;
+                Logf("multi-screen: the client accepts %u screens; sending %zu\n",
+                     static_cast<unsigned>(ClientCapMaxScreens(capsFlags)), target);
+            }
+        }
+
+        // 画面を順に始める。複数画面の IDR（可逆キーフレーム）を同じ時期に出さないよう、
+        // 1 つ前の画面が最初のフレームを送り終えてから次を始める
+        if (started < target && (screens_[started - 1]->FirstFrameSent() ||
+                                 Clock::now() - lastStart >= kScreenStartFallback)) {
+            screens_[started]->StartSession(*server_,
+                                            *server_->Channel(static_cast<uint32_t>(started)));
+            ++started;
+            lastStart = Clock::now();
+        }
+    }
+
+    // どれか 1 つが終わった（画面の出どころの失敗等）・接続が切れた・停止要求。まだ回っている画面が
+    // あれば接続ごと止めて、全画面を畳む
+    bool stillRunning = false;
+    for (size_t i = 0; i < started; ++i) {
+        stillRunning = stillRunning || !screens_[i]->SessionFinished();
+    }
+    if (stillRunning && server_->Connected()) {
+        server_->DropClient("a screen stopped sending");
+    }
+    SessionEnd end = SessionEnd::kDisconnected;
+    for (size_t i = 0; i < started; ++i) {
+        if (screens_[i]->WaitSession() == SessionEnd::kSourceFailed) {
+            end = SessionEnd::kSourceFailed;
+        }
+    }
+    return end;
+}
+
 int ServerRunner::Join() {
     if (thread_.joinable()) {
         thread_.join();
@@ -329,9 +479,9 @@ void ServerRunner::Stop() {
         return;
     }
     stopRequested_.store(true);
-    if (screen_) {
+    for (const std::unique_ptr<SessionScreen>& screen : screens_) {
         // 画面の送信ループが接続中ならこれで起こし、次の周回の停止要求のチェックで速やかに抜ける
-        screen_->RequestStop();
+        screen->RequestStop();
     }
     if (server_) {
         // WaitForClient の accept ポーリングを止め、接続中なら shutdown で送受信を起こす。
@@ -343,7 +493,7 @@ void ServerRunner::Stop() {
     StopDiscovery();
     running_.store(false);
     server_.reset();
-    screen_.reset();
+    screens_.clear();
     if (timerResolutionActive_) {
         EndTimerResolution();
         timerResolutionActive_ = false;

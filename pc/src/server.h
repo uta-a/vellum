@@ -10,6 +10,7 @@
 #include <thread>
 #include <vector>
 
+#include "multi_screen.h"
 #include "protocol.h"
 #include "tiles.h"
 
@@ -69,7 +70,8 @@ public:
 
     // 再送要求を積んだとき・batch_ack で未確認が kMaxUnackedFrames 未満に戻ったとき・
     // 接続を切ったときに呼ぶ関数（フレーム待ちの送信スレッドを起こす）。
-    // 受信スレッドからも送信スレッドからも呼ばれる。WaitForClient より前に 1 回だけ設定する
+    // 受信スレッドからも送信スレッドからも呼ばれる。受信スレッドから見えるようになる前
+    // （screen 0 は WaitForClient より前、それ以外は Server::AddChannel の中）に 1 回だけ設定する
     void SetWakeNotifier(std::function<void()> notify) { wakeNotify_ = std::move(notify); }
 
     // 受信スレッドが溜めた再送要求を取り出す。count=0 の全画面要求は *allTiles=true
@@ -162,9 +164,29 @@ public:
 
     bool Connected() const { return connected_.load(); }
 
-    // screen_id の ScreenChannel。無ければ nullptr。今は Start で screen 0 だけを作り、
-    // 以後は増減しない（受信スレッドも排他なしで引く）
+    // screen_id の ScreenChannel。無ければ nullptr。screen 0 は Start で作り、ずっと残る。
+    // それ以外は接続中に AddChannel で足し、次の WaitForClient で捨てる。返したポインタは
+    // 所有スレッドが次に WaitForClient を呼ぶまで有効（画面の送信スレッドはそれより前に畳むこと）
     ScreenChannel* Channel(uint32_t screenId);
+
+    // 接続中に screen_id の画面を足し、クライアントからのその番号宛てのパケットを受け付けるように
+    // する（docs/protocol.md「複数画面」。screen_list を送る前に呼ぶ）。wake は SetWakeNotifier に
+    // 渡す関数。この接続で既に使った番号（screen 0 を含む）なら nullptr
+    ScreenChannel* AddChannel(uint32_t screenId, std::function<void()> wake);
+
+    // screen 0 に client_caps の bit1（複数画面を受けられる）が届いたときに呼ぶ関数（受信スレッド）。
+    // Start より前に 1 回だけ設定する
+    void SetMultiScreenNotifier(std::function<void()> notify) {
+        multiScreenNotify_ = std::move(notify);
+    }
+
+    // この接続で screen 0 に bit1 付きの client_caps が届いていれば、最初のものの flags を入れて true
+    // （一度取り出したら、この接続では以後 false）
+    bool TakeMultiScreenCaps(uint32_t* flags);
+
+    // 接続を切る（相手の不正と同じ扱い。理由をログに出し、画面の送信スレッドを起こす）。
+    // どのスレッドから呼んでもよい。ソケットを閉じるのは所有スレッドの Disconnect
+    void DropClient(const char* reason) { FailConnection(reason); }
 
     // パケットを 1 つ送る。落ちたら false（呼び出し側は Disconnect して accept に戻る）。
     // 複数のスレッドから呼んでよい（1 パケットを書き終えるまで排他する）
@@ -212,8 +234,18 @@ private:
     // 1 パケットを書き終えるまでの送信の排他（画面ごとのスレッドが同じソケットに書く）
     std::mutex sendMutex_;
 
-    // screen_id → 画面ごとの状態。Start で作り、以後は増減しない
-    std::map<uint32_t, std::unique_ptr<ScreenChannel>> channels_;
+    // screen_id → 画面ごとの状態と、この接続で使った screen_id（受信スレッドが引くので排他する）。
+    // 受信スレッドは shared_ptr を写して使う
+    std::mutex channelsMutex_;
+    std::map<uint32_t, std::shared_ptr<ScreenChannel>> channels_;
+    ScreenIdSet screenIds_;
+
+    // 複数画面の交渉（screen 0 の client_caps の bit1）。受信スレッドが書き、所有スレッドが取り出す
+    std::mutex multiScreenMutex_;
+    bool multiScreenCapsReceived_ = false;
+    bool multiScreenCapsTaken_ = false;
+    uint32_t multiScreenCapsFlags_ = 0;
+    std::function<void()> multiScreenNotify_;
 
     std::mutex rttMutex_;
     RttStats rtt_;

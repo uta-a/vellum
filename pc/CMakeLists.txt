@@ -37,7 +37,8 @@ add_library(vellum_core STATIC
     src/address.cpp
     src/annexb.cpp
     src/video_session.cpp
-    src/discovery.cpp)
+    src/discovery.cpp
+    src/multi_screen.cpp)
 target_include_directories(vellum_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/src)
