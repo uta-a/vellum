@@ -16,7 +16,7 @@ PC 側サーバーと Quest 側クライアントの間の映像転送。TCP、�
 
 ```
 u32 magic        = 'QVDP' (0x50445651)
-u8  type         0:tile_batch 1:hevc_frame 2:resend_req 3:config 4:tile_hashes 5:ping 6:pong 7:batch_ack
+u8  type         0:tile_batch 1:hevc_frame 2:resend_req 3:config 4:tile_hashes 5:ping 6:pong 7:batch_ack 8:client_caps 9:keyframe_req
 u8  codec        0:raw 1:lz4
 u16 frame_seq    フレーム連番（ラップする）
 u32 payload_len  ヘッダを除くバイト数
@@ -31,13 +31,14 @@ u32 screen_id    予約。現在は常に 0（将来のマルチモニタ用）
 u16 width, height     画面サイズ（ピクセル）
 u16 tile_size         64
 u16 tiles_x, tiles_y
-u16 reserved = 0
+u16 flags             bit0: サーバーが hevc_frame を送れる
 ```
 
 クライアントはこれを見てスワップチェーンとタイル管理を作り直す。
 
 接続中でも、キャプチャ対象の解像度が変わったときはサーバーが config を送り直し、続けて全タイルを送る。
 クライアントは内容が同じ config を無視し、違えば作り直して保留中のタイルを捨てる。
+この同一判定に `flags` は含めない（画面構成が同じかどうかだけを見る）。
 config の変わり目に届いた resend_req が新しいタイル構成で範囲外なら、サーバーはそれを捨てる。
 
 画面サイズの上限は 1 辺 8192px、かつ総ピクセル数 16M（16,777,216）。サーバーはこれを超える config を送らない。
@@ -107,6 +108,66 @@ payload_len は常に 4。codec=0、screen_id=0。ヘッダの frame_seq は 0 �
 帯域が足りないときは途中のフレームが飛ぶが、遅れは往復 2 フレーム分で頭打ちになる。
 tile_hashes、config、ping はこの制限を受けない。
 
+クライアントは hevc_frame を受けたときも同じ batch_ack を返す。デコーダへ入力を渡した直後に返し、
+デコード完了は待たない。tile_batch と hevc_frame は同じ記録に積まれ、「未確認 2 フレーム分」は
+両方を合わせて数える。
+
+## 動画モード
+
+QVDP は主経路として可逆差分（tile_batch）を使うが、フェーズ4 で HEVC 圧縮の動画モードを追加する。
+サーバーとクライアントは `config` の `flags` と `client_caps` で対応状況を交渉してから使う。
+
+### type=1 hevc_frame（サーバー → クライアント）
+
+ヘッダは `codec=0`。1 パケット = 1 フレーム（HEVC Annex-B の 1 アクセスユニット）。
+
+```
+u8  video_codec        1: HEVC Annex-B（それ以外を受けたら切断）
+u8  flags               bit0: IDR（IDR には VPS/SPS/PPS を含む）
+u16 reserved = 0
+u16 width, height       config と一致しなければ切断
+u8  data[payload_len-8] HEVC Annex-B のアクセスユニット（1 バイト以上）
+```
+
+`payload_len` の上限は既存と同じ 32MiB。
+
+### type=8 client_caps（クライアント → サーバー）
+
+```
+u32 flags   bit0: HEVC をデコードできる
+```
+
+payload_len は常に 4。codec=0、screen_id=0。
+クライアントは config の `flags` bit0（サーバーが hevc_frame を送れる）が立っているのを見たときだけ送る。
+デコード能力が変わったら（デコーダ故障で 0 になるなど）送り直す。
+サーバーは client_caps の bit0 が立った状態を受け取っていない間、動画を送らない。
+config の `flags` bit0 を立てていないサーバーが client_caps を受けても、互換性のため無視する（切断しない）。
+
+### type=9 keyframe_req（クライアント → サーバー）
+
+payload_len=0。次の hevc_frame を IDR にしてほしいという要求。
+
+サーバーは次のエンコードまでに届いた要求を 1 回にまとめる。クライアントはこれを 1 秒に 1 回までしか送らない。
+
+### 同期規則
+
+- 接続直後、config の `flags` bit0 を立てたサーバーは、可逆キーフレームを送る前に client_caps を最大 1 秒待つ。bit0=1 が届いたら可逆キーフレームを送らず、最初の hevc_frame（IDR）から始める。bit0=0 が届くか期限を過ぎたら（旧クライアント）、従来どおり可逆キーフレーム（全タイルの tile_batch）を送る。`flags` bit0 を立てないサーバーは待たずに可逆キーフレームを送る。
+- 動画モードに入るときの最初の hevc_frame は IDR にする。config を送り直した後、keyframe_req を受けた後も同様に IDR にする。
+- 動画モード中は tile_batch も tile_hashes も送らない（ping は続ける）。
+- 動画モード中に resend_req を受けたら、`count=0`（全画面要求）は次の hevc_frame を IDR にすることとして扱う。個別タイルを指定した resend_req は捨てる。
+- 動画モードから可逆に戻るときは、全タイルを tile_batch で送る（リファイン。複数フレームに分けてよい）。tile_hashes はリファインを送り切ってから再開する。クライアントはリファインの全タイルがそろうまで、最後の動画フレームを表示し続けてよい。
+- クライアントは IDR 待ちの間（接続直後、config 変更後、デコーダをリセットした後、keyframe_req を送った後）に IDR 以外の hevc_frame を受けたら、それを捨てて keyframe_req を送る。
+
+### 互換性
+
+`flags` と `client_caps` による交渉だけで動画モードへの合意が成立するため、旧クライアント＋新サーバー、
+新クライアント＋旧サーバーのどちらの組み合わせでも切断は起きず、常に可逆差分（tile_batch）のみで動作する。
+
+### 色空間
+
+エンコーダは BT.709 limited range で符号化し、SPS の VUI（video usability information）に色情報
+（colour_primaries / transfer_characteristics / matrix_coeffs / video_full_range_flag）を書く。
+
 ## 同期の流れ
 
 1. クライアントが接続 → サーバーが config → 全タイルの tile_batch（キーフレーム）
@@ -133,7 +194,11 @@ QVDP は平文で、認証も暗号化も行わない。**信頼できる LAN �
 接続先に到達できる相手は、Quest の表示内容を完全に制御できる。
 外出先から使う場合は Tailscale などでリンク自体を保護すること。
 
+`hevc_frame` の payload はハードウェアデコーダに渡す信頼できない入力である。クライアントは
+`payload_len`・`width`/`height`（config との一致）・`video_codec` を検証し、不正な値を受けたら切断する。
+デコーダがエラーを返した場合はデコーダをリセットし keyframe_req を送って復旧を試みる
+（keyframe_req には既定の 1 秒 1 回の上限があり、それ以上は連鎖的に送らない）。
+
 ## 未実装（v1 では送らない）
 
-- `type=1 hevc_frame`: フェーズ4 で定義する。
 - 入力転送: 別のパケットタイプを後から追加する。
