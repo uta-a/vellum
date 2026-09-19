@@ -195,6 +195,12 @@ AcceptResult Server::WaitForClient(std::string* error) {
         flow_ = FlowStats();
     }
     ackedPackets_.store(0);
+    {
+        std::lock_guard<std::mutex> lock(videoMutex_);
+        clientCapsHevc_ = false;
+        clientCapsChanged_ = false;
+        keyframeRequested_ = false;
+    }
     clientSocket_ = static_cast<uintptr_t>(client);
     connected_.store(true);
     receiveThread_ = std::thread([this] { ReceiveLoop(); });
@@ -348,6 +354,46 @@ void Server::TakeResendRequests(std::vector<TileIndex>* tiles, bool* allTiles) {
     resendAll_ = false;
 }
 
+bool Server::TakeClientCapsChange(bool* hevcCapable) {
+    std::lock_guard<std::mutex> lock(videoMutex_);
+    if (!clientCapsChanged_) {
+        return false;
+    }
+    clientCapsChanged_ = false;
+    *hevcCapable = clientCapsHevc_;
+    return true;
+}
+
+bool Server::TakeKeyframeRequested() {
+    std::lock_guard<std::mutex> lock(videoMutex_);
+    if (!keyframeRequested_) {
+        return false;
+    }
+    keyframeRequested_ = false;
+    return true;
+}
+
+void Server::RecordClientCaps(uint32_t flags) {
+    {
+        std::lock_guard<std::mutex> lock(videoMutex_);
+        clientCapsHevc_ = (flags & kClientCapHevc) != 0;
+        clientCapsChanged_ = true;
+    }
+    if (wakeNotify_) {
+        wakeNotify_();
+    }
+}
+
+void Server::RecordKeyframeReq() {
+    {
+        std::lock_guard<std::mutex> lock(videoMutex_);
+        keyframeRequested_ = true;
+    }
+    if (wakeNotify_) {
+        wakeNotify_();
+    }
+}
+
 void Server::Disconnect() {
     if (clientSocket_ == kInvalidSocket) {
         return;
@@ -425,11 +471,13 @@ void Server::ReceiveLoop() {
             return;
         }
         if (header.type != kTypeResendReq && header.type != kTypePong &&
-            header.type != kTypeBatchAck) {
+            header.type != kTypeBatchAck && header.type != kTypeClientCaps &&
+            header.type != kTypeKeyframeReq) {
             FailConnection("unexpected packet type from client");
             return;
         }
-        // resend_req・pong・batch_ack は非圧縮、screen_id は予約（docs/protocol.md）
+        // resend_req・pong・batch_ack・client_caps・keyframe_req は非圧縮、screen_id は予約
+        // （docs/protocol.md）
         if (header.codec != kCodecRaw) {
             FailConnection("unexpected codec from client");
             return;
@@ -448,8 +496,18 @@ void Server::ReceiveLoop() {
             FailConnection("malformed batch_ack");
             return;
         }
+        // client_caps の payload_len は 4 ちょうど
+        if (header.type == kTypeClientCaps && header.payloadLen != kClientCapsPayloadLen) {
+            FailConnection("malformed client_caps");
+            return;
+        }
+        // keyframe_req の payload_len は 0
+        if (header.type == kTypeKeyframeReq && header.payloadLen != 0) {
+            FailConnection("malformed keyframe_req");
+            return;
+        }
         if (header.payloadLen > maxPayload) {
-            FailConnection("resend_req payload too large");
+            FailConnection("payload too large");
             return;
         }
 
@@ -491,6 +549,23 @@ void Server::ReceiveLoop() {
             if (!RecordBatchAck(ackedSeq)) {
                 return;
             }
+            continue;
+        }
+        if (header.type == kTypeClientCaps) {
+            uint32_t flags = 0;
+            if (!ParseClientCaps(payload.data(), payload.size(), &flags)) {
+                FailConnection("malformed client_caps");
+                return;
+            }
+            RecordClientCaps(flags);
+            continue;
+        }
+        if (header.type == kTypeKeyframeReq) {
+            if (!ParseKeyframeReq(payload.data(), payload.size())) {
+                FailConnection("malformed keyframe_req");
+                return;
+            }
+            RecordKeyframeReq();
             continue;
         }
 

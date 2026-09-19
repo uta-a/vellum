@@ -33,7 +33,8 @@ bool ParseHeader(const uint8_t* data, size_t len, PacketHeader* header) {
 }
 
 std::vector<uint8_t> BuildConfig(uint16_t width, uint16_t height, uint16_t tileSize,
-                                 uint16_t tilesX, uint16_t tilesY, uint16_t frameSeq) {
+                                 uint16_t tilesX, uint16_t tilesY, uint16_t frameSeq,
+                                 uint16_t flags) {
     std::vector<uint8_t> packet;
     packet.reserve(kHeaderSize + 12);
 
@@ -49,7 +50,7 @@ std::vector<uint8_t> BuildConfig(uint16_t width, uint16_t height, uint16_t tileS
     PutU16(packet, tileSize);
     PutU16(packet, tilesX);
     PutU16(packet, tilesY);
-    PutU16(packet, 0);  // reserved
+    PutU16(packet, flags);
     return packet;
 }
 
@@ -126,6 +127,30 @@ std::vector<uint8_t> BuildPing(uint64_t serverTimeUs, uint16_t frameSeq) {
     return BuildTimestampPacket(kTypePing, serverTimeUs, frameSeq);
 }
 
+std::vector<uint8_t> BuildHevcFrame(uint16_t frameSeq, bool isIdr, uint16_t width, uint16_t height,
+                                    const uint8_t* data, size_t size) {
+    const size_t payloadLen = kHevcFrameHeaderSize + size;
+    assert(payloadLen <= kMaxPayloadLen);
+
+    std::vector<uint8_t> packet;
+    packet.reserve(kHeaderSize + payloadLen);
+
+    PacketHeader header;
+    header.type = kTypeHevcFrame;
+    header.codec = kCodecRaw;
+    header.frameSeq = frameSeq;
+    header.payloadLen = static_cast<uint32_t>(payloadLen);
+    WriteHeader(packet, header);
+
+    PutU8(packet, kVideoCodecHevc);
+    PutU8(packet, isIdr ? kHevcFlagIdr : 0);
+    PutU16(packet, 0);  // reserved
+    PutU16(packet, width);
+    PutU16(packet, height);
+    packet.insert(packet.end(), data, data + size);
+    return packet;
+}
+
 bool ParsePong(const uint8_t* payload, size_t payloadLen, uint64_t* serverTimeUs) {
     if (payloadLen != kPingPayloadLen) {
         return false;
@@ -179,6 +204,44 @@ std::vector<uint8_t> BuildBatchAck(uint16_t frameSeq) {
 
     PutU16(packet, frameSeq);
     PutU16(packet, 0);  // reserved
+    return packet;
+}
+
+bool ParseClientCaps(const uint8_t* payload, size_t payloadLen, uint32_t* flags) {
+    if (payloadLen != kClientCapsPayloadLen) {
+        return false;
+    }
+    *flags = GetU32(payload);
+    return true;
+}
+
+std::vector<uint8_t> BuildClientCaps(uint32_t flags, uint16_t frameSeq) {
+    std::vector<uint8_t> packet;
+    packet.reserve(kHeaderSize + kClientCapsPayloadLen);
+
+    PacketHeader header;
+    header.type = kTypeClientCaps;
+    header.codec = kCodecRaw;
+    header.frameSeq = frameSeq;
+    header.payloadLen = kClientCapsPayloadLen;
+    WriteHeader(packet, header);
+
+    PutU32(packet, flags);
+    return packet;
+}
+
+bool ParseKeyframeReq(const uint8_t* /*payload*/, size_t payloadLen) { return payloadLen == 0; }
+
+std::vector<uint8_t> BuildKeyframeReq(uint16_t frameSeq) {
+    std::vector<uint8_t> packet;
+    packet.reserve(kHeaderSize);
+
+    PacketHeader header;
+    header.type = kTypeKeyframeReq;
+    header.codec = kCodecRaw;
+    header.frameSeq = frameSeq;
+    header.payloadLen = 0;
+    WriteHeader(packet, header);
     return packet;
 }
 
@@ -331,6 +394,27 @@ bool ParseConfig(const uint8_t* payload, size_t payloadLen, ConfigInfo* info) {
     info->tileSize = GetU16(payload + 4);
     info->tilesX = GetU16(payload + 6);
     info->tilesY = GetU16(payload + 8);
+    info->flags = GetU16(payload + 10);
+    return true;
+}
+
+bool ParseHevcFrame(const uint8_t* payload, size_t payloadLen, HevcFrameInfo* info) {
+    if (payloadLen < kHevcFrameHeaderSize) {
+        return false;
+    }
+    const uint8_t videoCodec = payload[0];
+    if (videoCodec != kVideoCodecHevc) {
+        return false;
+    }
+    const size_t dataLen = payloadLen - kHevcFrameHeaderSize;
+    if (dataLen == 0) {
+        return false;
+    }
+    info->videoCodec = videoCodec;
+    info->isIdr = (payload[1] & kHevcFlagIdr) != 0;
+    info->width = GetU16(payload + 4);
+    info->height = GetU16(payload + 6);
+    info->data.assign(payload + kHevcFrameHeaderSize, payload + payloadLen);
     return true;
 }
 

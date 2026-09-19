@@ -1,0 +1,16 @@
+AMD AMF SDK (public headers only)
+
+source: https://github.com/GPUOpen-LibrariesAndSDKs/AMF
+tag:    v1.5.2
+commit: eadd00804d5f7e5cd8c85d540073198312870776
+license: MIT (see LICENSE in this directory; AMD, amf/LICENSE.txt in the upstream repo)
+
+含まれるもの:
+  - amf/public/include/core/*.h   （AMFInit/AMFQueryVersion に必要な最小限 + Context/Surface/Buffer 等）
+  - amf/public/include/components/Component.h, ComponentCaps.h, ColorSpace.h,
+    PreAnalysis.h, VideoEncoderHEVC.h, VideoConverter.h
+  - LICENSE（upstream の LICENSE.txt をリネームしたもの）
+
+含まれないもの:
+  - amfrt64.dll 本体（実行時に LoadLibraryExW で読み込む。AMD グラフィックスドライバに同梱）
+  - サンプル・ビルド済みバイナリ・他コーデック（H.264/AV1 等）のヘッダ

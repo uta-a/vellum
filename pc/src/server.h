@@ -80,6 +80,14 @@ public:
     // 受信スレッドが溜めた再送要求を取り出す。count=0 の全画面要求は *allTiles=true
     void TakeResendRequests(std::vector<TileIndex>* tiles, bool* allTiles);
 
+    // client_caps（type=8）が届いていれば、前回取り出してからの最新の値（bit0）を
+    // hevcCapable に入れて true。届いていなければ false（何も変えない）
+    bool TakeClientCapsChange(bool* hevcCapable);
+
+    // keyframe_req（type=9）を受けていれば true にして内部フラグを下ろす
+    // （次のエンコードまでに届いた分は 1 回にまとめる）
+    bool TakeKeyframeRequested();
+
     // type=5 ping を送る。payload はこのサーバーの単調増加クロック（マイクロ秒）
     bool SendPing(uint16_t frameSeq);
 
@@ -97,6 +105,10 @@ private:
     void RecordPong(uint64_t serverTimeUs);
     // batch_ack を送った順の記録と照合する（受信スレッド）。仕様違反なら切断して false
     bool RecordBatchAck(uint16_t frameSeq);
+    // client_caps を受けたときに呼ぶ（受信スレッド）
+    void RecordClientCaps(uint32_t flags);
+    // keyframe_req を受けたときに呼ぶ（受信スレッド）
+    void RecordKeyframeReq();
     // 相手が閉じるか不正なパケットを送ってきたときに呼ぶ。理由をログに出す
     void FailConnection(const char* reason);
 
@@ -124,6 +136,13 @@ private:
     BatchAckTracker acks_;  // 送った tile_batch。batch_ack で先頭から取り除く
     FlowStats flow_;
     std::atomic<uint64_t> ackedPackets_{0};
+
+    // HEVC 動画モード（docs/protocol.md）。client_caps・keyframe_req は受信スレッドが書き、
+    // メインスレッドが Take* で取り出す
+    std::mutex videoMutex_;
+    bool clientCapsHevc_ = false;
+    bool clientCapsChanged_ = false;
+    bool keyframeRequested_ = false;
 };
 
 }  // namespace qvdp

@@ -105,6 +105,7 @@ enum class SyntheticScenario {
     kTyping,  // 時計 + カーソル行にテキストが増えていく。十数タイル
     kWindow,  // 時計 + 矩形が移動する。数十タイル
     kFull,    // 画面全体のグラデーションが動く。全タイル
+    kBurst,   // 3 秒ごとに kFull 相当と kTyping 相当を交互に繰り返す（HEVC の急な変化率テスト用）
 };
 
 bool ParseSyntheticScenario(const std::string& name, SyntheticScenario* scenario);

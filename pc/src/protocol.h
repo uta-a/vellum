@@ -29,12 +29,32 @@ enum PacketType : uint8_t {
     kTypePing = 5,
     kTypePong = 6,
     kTypeBatchAck = 7,
+    kTypeClientCaps = 8,
+    kTypeKeyframeReq = 9,
 };
 
 enum Codec : uint8_t {
     kCodecRaw = 0,
     kCodecLz4 = 1,
 };
+
+// config の flags（bit0）: サーバーが hevc_frame を送れる
+constexpr uint16_t kConfigFlagHevc = 0x0001;
+
+// client_caps の flags（bit0）: クライアントが HEVC をデコードできる
+constexpr uint32_t kClientCapHevc = 0x0001;
+
+// hevc_frame の flags（bit0）: IDR（VPS/SPS/PPS を含む）
+constexpr uint8_t kHevcFlagIdr = 0x01;
+
+// hevc_frame の video_codec: 1 = HEVC Annex-B（それ以外を受けたら切断）
+constexpr uint8_t kVideoCodecHevc = 1;
+
+// hevc_frame の payload ヘッダ（video_codec/flags/reserved/width/height）のバイト数
+constexpr size_t kHevcFrameHeaderSize = 8;
+
+// client_caps の payload_len は常に 4
+constexpr uint32_t kClientCapsPayloadLen = 4;
 
 struct PacketHeader {
     uint8_t type = 0;
@@ -104,9 +124,10 @@ bool ParseHeader(const uint8_t* data, size_t len, PacketHeader* header);
 
 // --- サーバー → クライアント ---
 
-// type=3 config
+// type=3 config。flags は kConfigFlagHevc など（既定 0 は動画モード非対応）
 std::vector<uint8_t> BuildConfig(uint16_t width, uint16_t height, uint16_t tileSize,
-                                 uint16_t tilesX, uint16_t tilesY, uint16_t frameSeq);
+                                 uint16_t tilesX, uint16_t tilesY, uint16_t frameSeq,
+                                 uint16_t flags = 0);
 
 // type=0 tile_batch。tiles[begin, end) を 1 パケットにまとめる
 std::vector<uint8_t> BuildTileBatch(const TilePayload* tiles, size_t count, uint8_t codec,
@@ -117,6 +138,11 @@ std::vector<uint8_t> BuildTileHashes(const std::vector<uint32_t>& hashes, uint16
 
 // type=5 ping。serverTimeUs はサーバーの単調増加クロック（マイクロ秒）
 std::vector<uint8_t> BuildPing(uint64_t serverTimeUs, uint16_t frameSeq);
+
+// type=1 hevc_frame。data は HEVC Annex-B の 1 アクセスユニット（1 バイト以上）。
+// isIdr が true なら flags の bit0（IDR）を立てる
+std::vector<uint8_t> BuildHevcFrame(uint16_t frameSeq, bool isIdr, uint16_t width, uint16_t height,
+                                    const uint8_t* data, size_t size);
 
 // --- クライアント → サーバー ---
 
@@ -152,8 +178,22 @@ bool ParseBatchAck(const uint8_t* payload, size_t payloadLen, uint16_t* frameSeq
 // テストとクライアント実装の確認用。サーバーは使わない
 std::vector<uint8_t> BuildBatchAck(uint16_t frameSeq);
 
-// 送った tile_batch を送信順に覚えておき、batch_ack と先頭から照合する（流量制御）。
+// type=8 client_caps の payload を解釈する。payload_len が 4 でなければ false（＝接続を切る）
+bool ParseClientCaps(const uint8_t* payload, size_t payloadLen, uint32_t* flags);
+
+// テストとクライアント実装の確認用。サーバーは使わない
+std::vector<uint8_t> BuildClientCaps(uint32_t flags, uint16_t frameSeq);
+
+// type=9 keyframe_req の payload を解釈する。payload_len が 0 でなければ false（＝接続を切る）
+bool ParseKeyframeReq(const uint8_t* payload, size_t payloadLen);
+
+// テストとクライアント実装の確認用。サーバーは使わない
+std::vector<uint8_t> BuildKeyframeReq(uint16_t frameSeq);
+
+// 送った tile_batch / hevc_frame を送信順に覚えておき、batch_ack と先頭から照合する（流量制御）。
 // 1 フレームの tile_batch は複数パケットに分かれうる（lz4 と raw、32MiB での分割）。
+// hevc_frame は 1 フレーム = 1 パケット。tile_batch と hevc_frame は同じ記録に積んでよく、
+// AddFrame・Ack はパケットの種類を区別しない（frame_seq とパケットのバイト数だけを見る）。
 // batch_ack はパケットごとに 1 つ返るので、フレーム数はパケットの並びから数える
 class BatchAckTracker {
 public:
@@ -207,7 +247,19 @@ struct ConfigInfo {
     uint16_t tileSize = 0;
     uint16_t tilesX = 0;
     uint16_t tilesY = 0;
+    uint16_t flags = 0;
 };
 bool ParseConfig(const uint8_t* payload, size_t payloadLen, ConfigInfo* info);
+
+// hevc_frame の payload を解釈する。往復テストとクライアント実装の確認用。
+// payload_len が 8 未満、video_codec が kVideoCodecHevc 以外、data が 0 バイトは false
+struct HevcFrameInfo {
+    uint8_t videoCodec = 0;
+    bool isIdr = false;
+    uint16_t width = 0;
+    uint16_t height = 0;
+    std::vector<uint8_t> data;
+};
+bool ParseHevcFrame(const uint8_t* payload, size_t payloadLen, HevcFrameInfo* info);
 
 }  // namespace qvdp

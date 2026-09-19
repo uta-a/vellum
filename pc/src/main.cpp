@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -22,6 +23,8 @@
 #include "protocol.h"
 #include "server.h"
 #include "tiles.h"
+#include "video_encoder.h"
+#include "video_session.h"
 
 // PC 側サーバー。実モニタのキャプチャ（フェーズ3）、連番 PNG、合成パターンのいずれかを
 // 画面内容として QVDP v1（docs/protocol.md）で送る。
@@ -40,6 +43,9 @@ constexpr auto kHashInterval = std::chrono::seconds(5);  // tile_hashes の間�
 constexpr auto kIdleThreshold = std::chrono::seconds(3);
 constexpr auto kStatInterval = std::chrono::seconds(1);
 constexpr auto kPingInterval = std::chrono::seconds(1);  // 遅延計測の ping の間隔
+// --video hevc で接続直後に client_caps を待つ上限。これを過ぎても届かなければ旧クライアントとみなし、
+// 可逆キーフレームを送る（Quest はデコーダを作ってから client_caps を送るので、少し余裕を持たせる）
+constexpr auto kClientCapsWait = std::chrono::seconds(1);
 // resend_req に応える間隔の下限。count=0 を連打されても全画面の送信が上限なく回らないようにする
 constexpr auto kResendInterval = std::chrono::milliseconds(10);
 // 流量制御で見送ったまま、これだけ batch_ack が 1 つも届かなければ警告を出す（切断はしない）
@@ -55,7 +61,13 @@ constexpr double kMaxFps = 240.0;
 // キャプチャで --fps を指定しなかったときの上限。フレームはこれより速くは処理しない
 constexpr double kDefaultCaptureMaxFps = 120.0;
 
+// --video hevc（フェーズ4 段階1。実験モード）の既定ビットレートと --video-bitrate の範囲
+constexpr int kDefaultVideoBitrateMbps = 50;
+constexpr int kMinVideoBitrateMbps = 1;
+constexpr int kMaxVideoBitrateMbps = 500;
+
 struct Options {
+    enum class VideoMode { kOff, kHevc };
     int captureMonitor = -1;  // 0 以上ならそのモニタをキャプチャする（--list-monitors の index）
     bool captureCursor = true;
     bool dirtyRegions = false;  // WGC の変化領域だけを読み戻す（取りこぼしうるので既定は使わない）
@@ -70,6 +82,9 @@ struct Options {
     uint16_t port = kDefaultPort;
     // 既定は USB（adb reverse）で使う前提のループバック。LAN に出すときは --bind で明示する
     std::string bindAddress = "127.0.0.1";
+    // 全画面を HEVC で送る実験モード（フェーズ4 段階1）。既定は off（可逆差分のみ）
+    VideoMode video = VideoMode::kOff;
+    int videoBitrateMbps = kDefaultVideoBitrateMbps;
 };
 
 void PrintUsage() {
@@ -85,16 +100,21 @@ void PrintUsage() {
         "                      by a full readback within 5 s)\n"
         "  --dir <path>        show the PNG sequence in <path> (sorted by file name)\n"
         "  --synthetic         draw a synthetic screen instead (default)\n"
-        "  --scenario <name>   idle | typing | window | full (default: typing)\n"
+        "  --scenario <name>   idle | typing | window | full | burst (default: typing)\n"
         "  --width <n>         screen width (default: %d; ignored with --capture)\n"
         "  --height <n>        screen height (default: %d; ignored with --capture)\n"
         "  --fps <n>           frames per second (default: %.0f);\n"
         "                      with --capture, an upper limit (default: %.0f)\n"
         "  --port <n>          TCP port (default: %u)\n"
         "  --bind <addr>       IPv4 address to listen on (default: 127.0.0.1)\n"
+        "  --video <mode>      off | hevc (default: off). hevc is an experimental,\n"
+        "                      lossy full-screen HEVC encode (phase4 stage1); it needs\n"
+        "                      an AMD GPU with AMF support and falls back to lossless\n"
+        "                      tile_batch only if the encoder cannot be created\n"
+        "  --video-bitrate <n> HEVC target bitrate in Mbps (default: %d)\n"
         "  --help              show this message\n",
         kDefaultWidth, kDefaultHeight, kDefaultFps, kDefaultCaptureMaxFps,
-        static_cast<unsigned>(kDefaultPort));
+        static_cast<unsigned>(kDefaultPort), kDefaultVideoBitrateMbps);
 }
 
 // 整数の引数を読む。数値でない・範囲外なら false
@@ -185,6 +205,22 @@ bool ParseArgs(int argc, char** argv, Options* options, bool* showHelp) {
         } else if (arg == "--bind" && hasValue) {
             // 形式の検証は Server::Start の inet_pton に任せる
             options->bindAddress = argv[++i];
+        } else if (arg == "--video" && hasValue) {
+            const std::string mode = argv[++i];
+            if (mode == "off") {
+                options->video = Options::VideoMode::kOff;
+            } else if (mode == "hevc") {
+                options->video = Options::VideoMode::kHevc;
+            } else {
+                std::fprintf(stderr, "unknown video mode: %s\n", mode.c_str());
+                return false;
+            }
+        } else if (arg == "--video-bitrate" && hasValue) {
+            if (!ParseInt(argv[++i], kMinVideoBitrateMbps, kMaxVideoBitrateMbps, &number)) {
+                std::fprintf(stderr, "invalid video bitrate: %s\n", argv[i]);
+                return false;
+            }
+            options->videoBitrateMbps = static_cast<int>(number);
         } else {
             std::fprintf(stderr, "unknown or incomplete option: %s\n", arg.c_str());
             return false;
@@ -249,11 +285,11 @@ bool HasSentScreen(const std::vector<uint8_t>& previousFrame, const qvdp::TileGr
                static_cast<size_t>(grid.width) * static_cast<size_t>(grid.height) * 4;
 }
 
-std::vector<uint8_t> MakeConfig(const qvdp::TileGrid& grid, uint16_t frameSeq) {
+std::vector<uint8_t> MakeConfig(const qvdp::TileGrid& grid, uint16_t frameSeq, uint16_t flags = 0) {
     return qvdp::BuildConfig(static_cast<uint16_t>(grid.width), static_cast<uint16_t>(grid.height),
                              static_cast<uint16_t>(grid.tileSize),
                              static_cast<uint16_t>(grid.tilesX),
-                             static_cast<uint16_t>(grid.tilesY), frameSeq);
+                             static_cast<uint16_t>(grid.tilesY), frameSeq, flags);
 }
 
 enum class SessionEnd {
@@ -293,6 +329,15 @@ SessionEnd RunSession(qvdp::Server& server, qvdp::FrameSource& source, const Opt
     bool configSent = false;
     // 最後にログに出した「送れない理由」。同じ理由を毎フレーム出さない
     std::string unavailableReason;
+    // 動画モードでの直前のエンコード失敗理由。同じ理由を毎フレーム出さない
+    std::string lastVideoEncodeError;
+
+    // HEVC 動画モード（--video hevc、フェーズ4 段階1）。videoEncoder は解像度が決まる
+    // 最初の resize（config 送信）まで作らない。エンコーダは解像度ごとに作り直す
+    // （video_encoder.h は Init の再呼び出しを想定していないため、新しいインスタンスに差し替える）
+    std::unique_ptr<qvdp::VideoEncoder> videoEncoder;
+    qvdp::VideoSession videoSession;
+    bool wasInVideoMode = false;
 
     const Clock::time_point start = Clock::now();
     Clock::time_point nextFrame = start;
@@ -300,6 +345,7 @@ SessionEnd RunSession(qvdp::Server& server, qvdp::FrameSource& source, const Opt
     Clock::time_point lastChange = start;
     Clock::time_point lastStat = start;
     Clock::time_point lastPing = start - kPingInterval;  // config の直後に 1 回目を送る
+    Clock::time_point capsWaitUntil = start;  // client_caps を待つ期限（最初の config を送ったときに決める）
     Clock::time_point lastResend = start - kResendInterval;
     // kResendInterval の間隔待ちで再送要求を取り出さなかった。次の起床時刻に含める
     bool resendDeferred = false;
@@ -315,11 +361,18 @@ SessionEnd RunSession(qvdp::Server& server, qvdp::FrameSource& source, const Opt
     size_t statRawBytes = 0;
     size_t statEncodedBytes = 0;
     size_t statPacketBytes = 0;
-    // 流量制御で tile_batch を見送ったフレームの数（画面が更新されたのに送らなかった周回）
+    // 流量制御で tile_batch（動画モードなら hevc_frame）を見送ったフレームの数
+    // （画面が更新されたのに送らなかった周回）
     size_t statSkippedFrames = 0;
+    // 動画モードで送った hevc_frame のうち IDR だった数（1 秒ごとに数え直す）
+    size_t statIdrCount = 0;
+    // この 1 秒に hevc_frame を送ったか（mode= の表示に使う。動画モードの出入りが 1 秒の
+    // 途中で起きても、その 1 秒に動画を送っていれば mode=video と出す）
+    size_t statVideoFrames = 0;
     // 遅延の内訳。cap: フレームの合成（SystemRelativeTime）から処理開始まで、
-    // wait: FrameArrived から処理開始まで、diff: 差分検出、enc: 圧縮、send: 送信、
-    // total: FrameArrived から送信完了まで、e2e: 合成から送信完了まで（total と e2e は送ったフレームだけ）、
+    // wait: FrameArrived から処理開始まで、diff: 差分検出、enc: 圧縮（動画モードなら HEVC エンコード）、
+    // send: 送信、total: FrameArrived から送信完了まで、
+    // e2e: 合成から送信完了まで（total と e2e は送ったフレームだけ）、
     // hash: tile_hashes の直前に、溜まったタイルのハッシュを計算し直した時間（5 秒に 1 回）
     TimingStat statCaptureLatency;
     TimingStat statWait;
@@ -345,6 +398,9 @@ SessionEnd RunSession(qvdp::Server& server, qvdp::FrameSource& source, const Opt
             if (resendDeferred) {
                 deadline = std::min(deadline, lastResend + kResendInterval);
             }
+            if (configSent && videoSession.WaitingForCaps()) {
+                deadline = std::min(deadline, capsWaitUntil);
+            }
             source.WaitForFrame(deadline);
         }
         const Clock::time_point now = Clock::now();
@@ -367,6 +423,32 @@ SessionEnd RunSession(qvdp::Server& server, qvdp::FrameSource& source, const Opt
 
         const std::vector<uint8_t>& frame = source.Frame(frameIndex++);
 
+        // HEVC 動画モードの交渉（docs/protocol.md）。client_caps / keyframe_req は毎周回取り出す
+        // （count=0 の resend_req は動画モード中の扱いを後で決めるので、ここでは見ない）。
+        // config の flags bit0 を立てていない（videoSession.Supported() が false）ときは
+        // OnClientCaps/RequestKeyframe 側で無視される（互換性）
+        // Supported() になる前（最初の config を送る前）に届いた client_caps は取り出さずに残し、
+        // エンコーダを作って flags bit0 を立てた後の周回で反映する
+        bool hevcCapable = false;
+        if (videoSession.Supported() && server.TakeClientCapsChange(&hevcCapable)) {
+            videoSession.OnClientCaps(hevcCapable);
+        }
+        if (server.TakeKeyframeRequested()) {
+            videoSession.RequestKeyframe();
+        }
+        if (wasInVideoMode && !videoSession.InVideoMode()) {
+            // 動画モードを抜けた（client_caps=0、またはエンコーダの再初期化失敗）。previousFrame は
+            // 動画モード中に更新していないので、リファインの全タイル送信で作り直す
+            previousFrame.clear();
+            hashStale.assign(static_cast<size_t>(grid.TileCount()), 1);
+            pending.Reset();
+        }
+        wasInVideoMode = videoSession.InVideoMode();
+        if (videoSession.NeedsFullLosslessSend()) {
+            // 動画モードへ入る前の可逆キーフレーム、または動画モードを抜けた後のリファイン
+            keyframe = true;
+        }
+
         const qvdp::SourceState state = source.State();
         if (state == qvdp::SourceState::kFailed) {
             std::printf("%s\n", source.StateReason().c_str());
@@ -386,7 +468,8 @@ SessionEnd RunSession(qvdp::Server& server, qvdp::FrameSource& source, const Opt
             // config を送る前でも時刻は進める（WaitForFrame の起床時刻が過去のまま空回りしない）
             if (now - lastHashes >= kHashInterval) {
                 lastHashes = now;
-                if (configSent && HasSentScreen(previousFrame, grid)) {
+                if (configSent && !videoSession.InVideoMode() && !videoSession.NeedsRefine() &&
+                    HasSentScreen(previousFrame, grid)) {
                     RefreshStaleHashes(previousFrame, grid, &hashStale, &hashes);
                     if (!server.Send(qvdp::BuildTileHashes(hashes, frameSeq))) {
                         return SessionEnd::kDisconnected;
@@ -415,17 +498,64 @@ SessionEnd RunSession(qvdp::Server& server, qvdp::FrameSource& source, const Opt
                             grid.tilesX, grid.tilesY, grid.TileCount());
                 std::fflush(stdout);
             }
-            if (!server.Send(MakeConfig(grid, frameSeq))) {
+
+            // --video hevc: この解像度でエンコーダを作る（作り直す）。video_encoder.h は Init の
+            // 再呼び出しを想定していないので、新しいインスタンスに差し替える。失敗したら理由を
+            // 1 行出し、このセッションでは以後可逆差分だけで動く（config の flags bit0 は立てない）
+            if (options.video == Options::VideoMode::kHevc) {
+                videoEncoder = std::make_unique<qvdp::VideoEncoder>();
+                std::string videoError;
+                const int encoderFps = std::max(1, static_cast<int>(std::lround(fps)));
+                if (videoEncoder->Init(grid.width, grid.height, encoderFps,
+                                       options.videoBitrateMbps, &videoError)) {
+                    videoSession.SetSupported(true);
+                    std::printf("video: HEVC encoder ready (%dx%d, usage=%s, bitrate=%dMbps)\n",
+                                grid.width, grid.height, videoEncoder->UsageName().c_str(),
+                                options.videoBitrateMbps);
+                } else {
+                    std::printf(
+                        "video: HEVC encoder init failed (%s); using lossless tile_batch only\n",
+                        videoError.c_str());
+                    videoEncoder.reset();
+                    videoSession.SetSupported(false);
+                }
+                std::fflush(stdout);
+            }
+
+            const uint16_t configFlags = videoSession.Supported() ? qvdp::kConfigFlagHevc : 0;
+            if (!server.Send(MakeConfig(grid, frameSeq, configFlags))) {
                 return SessionEnd::kDisconnected;
             }
+            if (!configSent) {
+                capsWaitUntil = now + kClientCapsWait;
+            }
             configSent = true;
-            keyframe = true;
+            videoSession.OnConfigResent();
             // 前の画面と比べず、全タイルを変化扱いにしてハッシュも作り直す。
             // 溜めていた変化の印は古い grid のものなので捨てる（全タイルを送るので要らない）
             previousFrame.clear();
             hashStale.assign(static_cast<size_t>(grid.TileCount()), 1);
             pending.Reset();
+            if (!videoSession.InVideoMode()) {
+                // 動画モード中の解像度変更は、可逆キーフレームを送らず次の hevc_frame を
+                // IDR にするだけ（videoSession.OnConfigResent() が設定済み）
+                keyframe = true;
+            }
             resized = true;
+        }
+
+        // --video hevc は最初から動画にする。接続直後は可逆キーフレームを送らずに client_caps を待ち、
+        // 届いたら最初の hevc_frame（IDR）から始める。期限までに届かなければ旧クライアントとみなして
+        // 可逆で送る（期限の時刻には WaitForFrame が起きる）
+        if (videoSession.WaitingForCaps()) {
+            // config より先に届いていた client_caps は、flags bit0 を立てたこの時点で反映する
+            bool earlyCaps = false;
+            if (server.TakeClientCapsChange(&earlyCaps)) {
+                videoSession.OnClientCaps(earlyCaps);
+            }
+        }
+        if (videoSession.WaitingForCaps() && now < capsWaitUntil) {
+            continue;
         }
 
         qvdp::FrameTiming timing;
@@ -441,8 +571,12 @@ SessionEnd RunSession(qvdp::Server& server, qvdp::FrameSource& source, const Opt
         // タイルの印だけを溜める。batch_ack で未確認が減ると受信スレッドが Wake で起こすので、
         // そのときの画面を溜まった変化ごとまとめて送る（途中のフレームは飛ばす）
         const bool flowBlocked = server.UnackedFrames() >= qvdp::kMaxUnackedFrames;
-        pending.Add(grid, source.Updated(),
-                    source.DirtyRects(&dirtyRects) ? &dirtyRects : nullptr);
+        if (!videoSession.InVideoMode()) {
+            // 動画モード中は可逆差分の比較をしないので、候補タイルを溜める必要がない
+            // （抜けるときに previousFrame ごとリセットする）
+            pending.Add(grid, source.Updated(),
+                        source.DirtyRects(&dirtyRects) ? &dirtyRects : nullptr);
+        }
         if (flowBlocked) {
             const uint64_t acked = server.AckedPackets();
             if (!ackStallTracking || acked != ackStallCount) {
@@ -458,116 +592,247 @@ SessionEnd RunSession(qvdp::Server& server, qvdp::FrameSource& source, const Opt
             ackStallTracking = false;
         }
 
-        // 差分検出。前に送った画面と memcmp で比べる。キャプチャは画面が変わったときしか
-        // 更新されないので、更新がなければ比べない。変化領域が分かればそのタイルだけを比べる
         // total / e2e の起点。見送ったフレームがあれば、その最初のフレームから数える
         // （見送りで遅れたぶんを統計に含める）
         bool originTimed = timed;
         Clock::time_point originCaptured = timing.captured;
         Clock::time_point originArrived = timing.arrived;
-        const Clock::time_point diffStart = Clock::now();
-        bool diffed = false;
-        if (flowBlocked) {
-            if (source.Updated()) {
-                ++statSkippedFrames;
-            }
-            if (timed) {
-                pending.NoteSkippedFrame(timing.captured, timing.arrived);
-            }
-        } else if (pending.Updated() || resized || previousFrame.size() != frame.size()) {
-            if (pending.SkippedFrameTiming(&originCaptured, &originArrived)) {
-                originTimed = true;
-            }
-            qvdp::UpdateChangedTiles(frame, grid, pending.Candidates(), &previousFrame, &changed);
-            for (size_t i = 0; i < changed.size() && i < hashStale.size(); ++i) {
-                hashStale[i] |= changed[i];
-            }
-            pending.Reset();
-            diffed = true;
-            // 上限の間隔は画面を比べた周回だけ数える。届かない間の起床と、見送った周回では進めない
-            // （batch_ack の直後に溜まった変化を送るとき、上限の待ちを乗せない）。見送り中に
-            // 読み戻すのは WGC のフレームが届いたときだけなので、回数はリフレッシュレートで頭打ち
-            if (frameDriven) {
-                nextFrame = now + period;
-            }
-        } else {
-            changed.assign(static_cast<size_t>(grid.TileCount()), 0);
-        }
-
-        // 再送要求は kResendInterval に 1 回だけ取り出す。残りは受信スレッド側に溜まったまま
-        std::vector<qvdp::TileIndex> resendTiles;
-        bool resendAll = false;
-        if (flowBlocked) {
-            // 見送っている間は取り出さない（送れるようになってから応える）。
-            // 起きるのは batch_ack の Wake なので、再送の間隔待ちの時刻では起きなくてよい
-            resendDeferred = false;
-        } else if (now - lastResend >= kResendInterval) {
-            server.TakeResendRequests(&resendTiles, &resendAll);
-            if (resendAll || !resendTiles.empty()) {
-                lastResend = now;
-            }
-            resendDeferred = false;
-        } else {
-            resendDeferred = true;
-        }
 
         size_t changedCount = 0;
-        tiles.clear();
-        if (!flowBlocked) {
-            qvdp::CollectTiles(grid, changed, keyframe, resendTiles, resendAll, &marks, &tiles,
-                               &changedCount);
-            keyframe = false;
-        }
-        if (diffed) {
-            statDiff.Add(Clock::now() - diffStart);
-        }
-
-        // 変化がなければ tile_batch は送らない。その間も tile_hashes は送り続けるので、
-        // クライアントは取りこぼしを検出でき、無通信での切断判定にも引っかからない
         qvdp::EncodeStats encodeStats;
-        if (!tiles.empty()) {
-            const Clock::time_point encodeStart = Clock::now();
-            const std::vector<std::vector<uint8_t>> packets =
-                qvdp::EncodeTileBatches(frame, grid, tiles, frameSeq, &encodeStats);
-            const Clock::time_point sendStart = Clock::now();
-            statEncode.Add(sendStart - encodeStart);
-            // 未確認の記録に積んでから送る。batch_ack が追いつくまで次のフレームは送らない
-            if (!server.SendTileBatches(packets, frameSeq)) {
-                return SessionEnd::kDisconnected;
-            }
-            const Clock::time_point sent = Clock::now();
-            statSend.Add(sent - sendStart);
-            if (originTimed) {
-                statTotal.Add(sent - originArrived);
-                statEndToEnd.Add(sent - originCaptured);
-            }
-        }
+        bool diffed = false;
+        tiles.clear();
 
-        // 再送要求に応えたフレームも「送っている」ので idle にはしない
-        if (encodeStats.tileCount > 0) {
-            lastChange = now;
-        }
+        if (videoSession.InVideoMode()) {
+            // ---- 動画モード（--video hevc）: hevc_frame を送る ----
+            // 再送要求は同じ間隔で取り出す。count=0（全画面要求）は次の hevc_frame を IDR に
+            // する要求として扱う。個別タイルの要求は動画モード中は意味がないので捨てる
+            if (flowBlocked) {
+                resendDeferred = false;
+            } else if (now - lastResend >= kResendInterval) {
+                std::vector<qvdp::TileIndex> resendTiles;
+                bool resendAll = false;
+                server.TakeResendRequests(&resendTiles, &resendAll);
+                if (resendAll) {
+                    videoSession.RequestKeyframe();
+                }
+                if (resendAll || !resendTiles.empty()) {
+                    lastResend = now;
+                }
+                resendDeferred = false;
+            } else {
+                resendDeferred = true;
+            }
 
-        // tile_hashes は流量制御の対象外。previousFrame（最後に送った画面）のハッシュを送るので、
-        // 見送っている間の変化は載らない（載せると Quest が送る予定のタイルまで再送要求してくる）。
-        // 解像度が変わってから最初の tile_batch を見送っている間は、載せる画面がないので送らない
-        if (now - lastHashes >= kHashInterval) {
-            lastHashes = now;
-            if (HasSentScreen(previousFrame, grid)) {
-                const Clock::time_point hashStart = Clock::now();
-                RefreshStaleHashes(previousFrame, grid, &hashStale, &hashes);
-                statHash.Add(Clock::now() - hashStart);
-                if (!server.Send(qvdp::BuildTileHashes(hashes, frameSeq))) {
+            // tile_batch と同じ流量制御。未確認が kMaxUnackedFrames フレーム分以上残っていれば
+            // このフレームはエンコードも送信もせず、次に送れるようになったときの最新だけを送る
+            if (flowBlocked) {
+                ++statSkippedFrames;
+            } else {
+                const bool forceIdr = videoSession.TakeNeedsIdr();
+                std::vector<uint8_t> encoded;
+                bool isIdr = false;
+                std::string videoError;
+                const Clock::time_point encodeStart = Clock::now();
+                const bool ok =
+                    videoEncoder->Encode(frame.data(), static_cast<size_t>(grid.width) * 4,
+                                         forceIdr, &encoded, &isIdr, &videoError);
+                statEncode.Add(Clock::now() - encodeStart);
+                if (!ok) {
+                    if (videoError != lastVideoEncodeError) {
+                        std::printf("video: encode failed (%s); requesting a keyframe\n",
+                                    videoError.c_str());
+                        std::fflush(stdout);
+                        lastVideoEncodeError = videoError;
+                    }
+                    videoSession.RequestKeyframe();
+                    // 連続失敗が続くと動画モードのまま何も送られず Quest の画面が止まるので、
+                    // しきい値に達したらエンコーダを 1 回作り直し、それも failed だったら可逆に戻す
+                    switch (videoSession.OnEncodeFailure()) {
+                        case qvdp::EncodeFailureAction::kNone:
+                            break;
+                        case qvdp::EncodeFailureAction::kRebuildEncoder: {
+                            std::printf(
+                                "video: repeated encode failures; rebuilding the HEVC encoder\n");
+                            std::fflush(stdout);
+                            videoEncoder = std::make_unique<qvdp::VideoEncoder>();
+                            std::string rebuildError;
+                            const int encoderFps = std::max(1, static_cast<int>(std::lround(fps)));
+                            if (videoEncoder->Init(grid.width, grid.height, encoderFps,
+                                                   options.videoBitrateMbps, &rebuildError)) {
+                                std::printf("video: HEVC encoder rebuilt (usage=%s)\n",
+                                            videoEncoder->UsageName().c_str());
+                                std::fflush(stdout);
+                            } else {
+                                std::printf(
+                                    "video: HEVC encoder rebuild failed (%s); falling back to "
+                                    "lossless tile_batch\n",
+                                    rebuildError.c_str());
+                                std::fflush(stdout);
+                                videoEncoder.reset();
+                                videoSession.SetSupported(false);
+                            }
+                            break;
+                        }
+                        case qvdp::EncodeFailureAction::kGiveUp:
+                            std::printf(
+                                "video: encode still failing after rebuilding the encoder; "
+                                "falling back to lossless tile_batch\n");
+                            std::fflush(stdout);
+                            videoEncoder.reset();
+                            videoSession.SetSupported(false);
+                            break;
+                    }
+                } else {
+                    lastVideoEncodeError.clear();
+                    videoSession.OnEncodeSuccess();
+                    std::vector<uint8_t> packet = qvdp::BuildHevcFrame(
+                        frameSeq, isIdr, static_cast<uint16_t>(grid.width),
+                        static_cast<uint16_t>(grid.height), encoded.data(), encoded.size());
+                    const size_t packetBytes = packet.size();
+                    std::vector<std::vector<uint8_t>> packets;
+                    packets.push_back(std::move(packet));
+                    const Clock::time_point sendStart = Clock::now();
+                    // 未確認の記録に積んでから送る（tile_batch と同じ経路。batch_ack が
+                    // 追いつくまで次のフレームは送らない）
+                    if (!server.SendTileBatches(packets, frameSeq)) {
+                        return SessionEnd::kDisconnected;
+                    }
+                    const Clock::time_point sent = Clock::now();
+                    statSend.Add(sent - sendStart);
+                    statPacketBytes += packetBytes;
+                    if (originTimed) {
+                        statTotal.Add(sent - originArrived);
+                        statEndToEnd.Add(sent - originCaptured);
+                    }
+                    lastChange = now;
+                    ++statFrames;
+                    ++statVideoFrames;
+                    if (isIdr) {
+                        ++statIdrCount;
+                    }
+                }
+                // tile_batch の diffed と同じ役目（上限の間隔は実際に処理した周回だけ数える）
+                if (frameDriven) {
+                    nextFrame = now + period;
+                }
+            }
+            // 動画モード中は tile_batch も tile_hashes も送らない（ping は続ける。docs/protocol.md）
+        } else {
+            // ---- 可逆差分（既定。動画モードへ入る前・リファイン中も含む） ----
+
+            // 差分検出。前に送った画面と memcmp で比べる。キャプチャは画面が変わったときしか
+            // 更新されないので、更新がなければ比べない。変化領域が分かればそのタイルだけを比べる
+            const Clock::time_point diffStart = Clock::now();
+            if (flowBlocked) {
+                if (source.Updated()) {
+                    ++statSkippedFrames;
+                }
+                if (timed) {
+                    pending.NoteSkippedFrame(timing.captured, timing.arrived);
+                }
+            } else if (pending.Updated() || resized || previousFrame.size() != frame.size()) {
+                if (pending.SkippedFrameTiming(&originCaptured, &originArrived)) {
+                    originTimed = true;
+                }
+                qvdp::UpdateChangedTiles(frame, grid, pending.Candidates(), &previousFrame,
+                                        &changed);
+                for (size_t i = 0; i < changed.size() && i < hashStale.size(); ++i) {
+                    hashStale[i] |= changed[i];
+                }
+                pending.Reset();
+                diffed = true;
+                // 上限の間隔は画面を比べた周回だけ数える。届かない間の起床と、見送った周回では
+                // 進めない（batch_ack の直後に溜まった変化を送るとき、上限の待ちを乗せない）。
+                // 見送り中に読み戻すのは WGC のフレームが届いたときだけなので、回数はリフレッシュ
+                // レートで頭打ち
+                if (frameDriven) {
+                    nextFrame = now + period;
+                }
+            } else {
+                changed.assign(static_cast<size_t>(grid.TileCount()), 0);
+            }
+
+            // 再送要求は kResendInterval に 1 回だけ取り出す。残りは受信スレッド側に溜まったまま
+            std::vector<qvdp::TileIndex> resendTiles;
+            bool resendAll = false;
+            if (flowBlocked) {
+                // 見送っている間は取り出さない（送れるようになってから応える）。
+                // 起きるのは batch_ack の Wake なので、再送の間隔待ちの時刻では起きなくてよい
+                resendDeferred = false;
+            } else if (now - lastResend >= kResendInterval) {
+                server.TakeResendRequests(&resendTiles, &resendAll);
+                if (resendAll || !resendTiles.empty()) {
+                    lastResend = now;
+                }
+                resendDeferred = false;
+            } else {
+                resendDeferred = true;
+            }
+
+            // keyframe を消費してタイルを送り切ったら、動画モードへ入る・リファインを終える
+            // 判定に使う（videoSession.OnFullLosslessSent()）
+            const bool keyframeThisFrame = keyframe;
+            if (!flowBlocked) {
+                qvdp::CollectTiles(grid, changed, keyframe, resendTiles, resendAll, &marks, &tiles,
+                                   &changedCount);
+                keyframe = false;
+            }
+            if (diffed) {
+                statDiff.Add(Clock::now() - diffStart);
+            }
+
+            // 変化がなければ tile_batch は送らない。その間も tile_hashes は送り続けるので、
+            // クライアントは取りこぼしを検出でき、無通信での切断判定にも引っかからない
+            if (!tiles.empty()) {
+                const Clock::time_point encodeStart = Clock::now();
+                const std::vector<std::vector<uint8_t>> packets =
+                    qvdp::EncodeTileBatches(frame, grid, tiles, frameSeq, &encodeStats);
+                const Clock::time_point sendStart = Clock::now();
+                statEncode.Add(sendStart - encodeStart);
+                // 未確認の記録に積んでから送る。batch_ack が追いつくまで次のフレームは送らない
+                if (!server.SendTileBatches(packets, frameSeq)) {
                     return SessionEnd::kDisconnected;
                 }
+                const Clock::time_point sent = Clock::now();
+                statSend.Add(sent - sendStart);
+                if (originTimed) {
+                    statTotal.Add(sent - originArrived);
+                    statEndToEnd.Add(sent - originCaptured);
+                }
+            }
+            if (!flowBlocked && keyframeThisFrame) {
+                videoSession.OnFullLosslessSent();
+            }
+
+            // 再送要求に応えたフレームも「送っている」ので idle にはしない
+            if (encodeStats.tileCount > 0) {
+                lastChange = now;
+            }
+
+            // tile_hashes は流量制御の対象外。previousFrame（最後に送った画面）のハッシュを送るので、
+            // 見送っている間の変化は載らない（載せると Quest が送る予定のタイルまで再送要求してくる）。
+            // 解像度が変わってから最初の tile_batch を見送っている間、動画モードへ入る前の
+            // キーフレーム待ち・リファイン中は、載せる画面がないか再開してはいけないので送らない
+            if (now - lastHashes >= kHashInterval) {
+                lastHashes = now;
+                if (!videoSession.NeedsRefine() && HasSentScreen(previousFrame, grid)) {
+                    const Clock::time_point hashStart = Clock::now();
+                    RefreshStaleHashes(previousFrame, grid, &hashStale, &hashes);
+                    statHash.Add(Clock::now() - hashStart);
+                    if (!server.Send(qvdp::BuildTileHashes(hashes, frameSeq))) {
+                        return SessionEnd::kDisconnected;
+                    }
+                }
+            }
+
+            // fps は画面を比べたか何か送った周回だけ数える（ping や統計のための起床は数えない）
+            if (diffed || !tiles.empty()) {
+                ++statFrames;
             }
         }
 
         ++frameSeq;
-        // fps は画面を比べたか何か送った周回だけ数える（ping や統計のための起床は数えない）
-        if (diffed || !tiles.empty()) {
-            ++statFrames;
-        }
         statChangedTiles += changedCount;
         statRawBytes += encodeStats.rawBytes;
         statEncodedBytes += encodeStats.encodedTileBytes;
@@ -610,13 +875,23 @@ SessionEnd RunSession(qvdp::Server& server, qvdp::FrameSource& source, const Opt
             std::snprintf(flowText, sizeof(flowText), " skipped=%zu unacked_max=%zu(%.1f KiB)",
                           statSkippedFrames, flow.maxUnackedFrames,
                           static_cast<double>(flow.maxUnackedBytes) / 1024.0);
-            std::printf("[stat] fps=%.1f tiles=%.1f/%d sent=%.1f KiB/s ratio=%.2fx%s%s%s%s\n",
-                        static_cast<double>(statFrames) / seconds,
-                        statFrames > 0 ? static_cast<double>(statChangedTiles) /
-                                             static_cast<double>(statFrames)
-                                       : 0.0,
-                        grid.TileCount(), static_cast<double>(statPacketBytes) / 1024.0 / seconds,
-                        ratio, captureText, rttText, flowText, idle ? " (idle)" : "");
+            // mode: この 1 秒に hevc_frame を送っていれば video、そうでなければ lossless
+            // （動画モードの出入りが 1 秒の途中で起きても、送った実績で決める）。
+            // idr: --video hevc のときだけ、その 1 秒で送った IDR フレーム数を出す
+            // （--video off の出力形式は変えない）
+            const char* modeText = statVideoFrames > 0 ? "video" : "lossless";
+            char idrText[24] = "";
+            if (options.video == Options::VideoMode::kHevc) {
+                std::snprintf(idrText, sizeof(idrText), " idr=%zu", statIdrCount);
+            }
+            std::printf(
+                "[stat] fps=%.1f tiles=%.1f/%d sent=%.1f KiB/s ratio=%.2fx%s%s%s mode=%s%s%s\n",
+                static_cast<double>(statFrames) / seconds,
+                statFrames > 0 ? static_cast<double>(statChangedTiles) /
+                                     static_cast<double>(statFrames)
+                               : 0.0,
+                grid.TileCount(), static_cast<double>(statPacketBytes) / 1024.0 / seconds, ratio,
+                captureText, rttText, flowText, modeText, idrText, idle ? " (idle)" : "");
             // 遅延の内訳（ミリ秒、平均(max 最大)）
             std::string latency = "[lat]";
             AppendTiming(&latency, "cap", statCaptureLatency);
@@ -637,6 +912,8 @@ SessionEnd RunSession(qvdp::Server& server, qvdp::FrameSource& source, const Opt
             statEncodedBytes = 0;
             statPacketBytes = 0;
             statSkippedFrames = 0;
+            statIdrCount = 0;
+            statVideoFrames = 0;
             statCaptureLatency = TimingStat();
             statWait = TimingStat();
             statDiff = TimingStat();
@@ -718,6 +995,29 @@ int main(int argc, char** argv) {
     }
     std::printf("screen: %dx%d tiles=%dx%d (%d) %s\n", grid.width, grid.height, grid.tilesX,
                 grid.tilesY, grid.TileCount(), fpsText);
+
+    // --video hevc: 起動時にこの解像度でエンコーダを作れるか確かめ、結果を 1 行出す
+    // （実際に使うインスタンスは RunSession が解像度ごとに作り直す。ここでは疎通確認だけ）
+    if (options.video == Options::VideoMode::kHevc) {
+        qvdp::VideoEncoder probeEncoder;
+        std::string videoError;
+        const bool frameDriven = source->FrameDriven();
+        const double probeFpsD =
+            frameDriven && !options.fpsSpecified ? kDefaultCaptureMaxFps : options.fps;
+        const int probeFps = std::max(1, static_cast<int>(std::lround(probeFpsD)));
+        if (probeEncoder.Init(grid.width, grid.height, probeFps, options.videoBitrateMbps,
+                              &videoError)) {
+            std::printf("video: HEVC encoder available (%dx%d, usage=%s, bitrate=%dMbps)\n",
+                        grid.width, grid.height, probeEncoder.UsageName().c_str(),
+                        options.videoBitrateMbps);
+        } else {
+            std::printf(
+                "video: HEVC encoder init failed (%s); vellum-server will fall back to "
+                "lossless tile_batch only\n",
+                videoError.c_str());
+        }
+        std::fflush(stdout);
+    }
 
     qvdp::Server server;
     std::string error;

@@ -69,7 +69,18 @@ void TestConfigRoundTrip() {
     assert(info.width == 1280 && info.height == 800);
     assert(info.tileSize == 64);
     assert(info.tilesX == 20 && info.tilesY == 13);
+    // flags を渡さない既定は 0（サーバーが hevc_frame を送れない）
+    assert(info.flags == 0);
     assert(!ParseConfig(packet.data() + kHeaderSize, 11, &info));
+
+    // flags（bit0: サーバーが hevc_frame を送れる）の往復
+    const std::vector<uint8_t> withFlags =
+        BuildConfig(1280, 800, 64, 20, 13, 8, kConfigFlagHevc);
+    assert(ParseHeader(withFlags.data(), withFlags.size(), &header));
+    assert(header.payloadLen == 12);
+    ConfigInfo infoWithFlags;
+    assert(ParseConfig(withFlags.data() + kHeaderSize, header.payloadLen, &infoWithFlags));
+    assert(infoWithFlags.flags == kConfigFlagHevc);
 }
 
 void TestTileBatchRoundTrip() {
@@ -255,6 +266,88 @@ void TestPingHistory() {
     assert(rtt == 20000 - (10000 + kPingHistory));
 }
 
+void TestHevcFrameRoundTrip() {
+    std::vector<uint8_t> data(37);
+    for (size_t i = 0; i < data.size(); ++i) {
+        data[i] = static_cast<uint8_t>(i * 11 + 3);
+    }
+
+    const std::vector<uint8_t> idr = BuildHevcFrame(3, true, 1280, 800, data.data(), data.size());
+    PacketHeader header;
+    assert(ParseHeader(idr.data(), idr.size(), &header));
+    assert(header.type == kTypeHevcFrame);
+    assert(header.codec == kCodecRaw);
+    assert(header.frameSeq == 3);
+    assert(header.payloadLen == kHevcFrameHeaderSize + data.size());
+    assert(header.screenId == 0);
+    assert(idr.size() == kHeaderSize + header.payloadLen);
+
+    HevcFrameInfo info;
+    assert(ParseHevcFrame(idr.data() + kHeaderSize, header.payloadLen, &info));
+    assert(info.videoCodec == kVideoCodecHevc);
+    assert(info.isIdr);
+    assert(info.width == 1280 && info.height == 800);
+    assert(info.data == data);
+
+    // IDR でないフレームは flags の bit0 が立たない
+    const std::vector<uint8_t> nonIdr =
+        BuildHevcFrame(4, false, 1280, 800, data.data(), data.size());
+    assert(ParseHeader(nonIdr.data(), nonIdr.size(), &header));
+    assert(ParseHevcFrame(nonIdr.data() + kHeaderSize, header.payloadLen, &info));
+    assert(!info.isIdr);
+
+    std::vector<uint8_t> payload(idr.begin() + kHeaderSize, idr.end());
+
+    // payload_len が 8 未満は不正
+    assert(!ParseHevcFrame(payload.data(), kHevcFrameHeaderSize - 1, &info));
+
+    // video_codec が 1 以外は不正
+    std::vector<uint8_t> brokenCodec = payload;
+    brokenCodec[0] = 0;
+    assert(!ParseHevcFrame(brokenCodec.data(), brokenCodec.size(), &info));
+
+    // data が 0 バイトは不正
+    std::vector<uint8_t> empty(payload.begin(), payload.begin() + kHevcFrameHeaderSize);
+    assert(!ParseHevcFrame(empty.data(), empty.size(), &info));
+}
+
+void TestClientCaps() {
+    const std::vector<uint8_t> packet = BuildClientCaps(kClientCapHevc, 11);
+    PacketHeader header;
+    assert(ParseHeader(packet.data(), packet.size(), &header));
+    assert(header.type == kTypeClientCaps);
+    assert(header.codec == kCodecRaw);
+    assert(header.frameSeq == 11);
+    assert(header.payloadLen == kClientCapsPayloadLen);
+    assert(header.screenId == 0);
+
+    uint32_t flags = 0;
+    assert(ParseClientCaps(packet.data() + kHeaderSize, header.payloadLen, &flags));
+    assert(flags == kClientCapHevc);
+
+    // payload_len は 4 ちょうどでなければ不正
+    assert(!ParseClientCaps(packet.data() + kHeaderSize, kClientCapsPayloadLen - 1, &flags));
+    std::vector<uint8_t> longer(packet.begin() + kHeaderSize, packet.end());
+    longer.push_back(0);
+    assert(!ParseClientCaps(longer.data(), longer.size(), &flags));
+}
+
+void TestKeyframeReq() {
+    const std::vector<uint8_t> packet = BuildKeyframeReq(12);
+    PacketHeader header;
+    assert(ParseHeader(packet.data(), packet.size(), &header));
+    assert(header.type == kTypeKeyframeReq);
+    assert(header.codec == kCodecRaw);
+    assert(header.frameSeq == 12);
+    assert(header.payloadLen == 0);
+    assert(packet.size() == kHeaderSize);
+
+    assert(ParseKeyframeReq(packet.data() + kHeaderSize, 0));
+    // payload_len は 0 ちょうどでなければ不正
+    std::vector<uint8_t> extra = {0};
+    assert(!ParseKeyframeReq(extra.data(), extra.size()));
+}
+
 void TestBatchAck() {
     const std::vector<uint8_t> packet = BuildBatchAck(0xabcd);
     PacketHeader header;
@@ -381,6 +474,27 @@ void TestBatchAckTrackerSplitFrame() {
     assert(tracker.UnackedFrames() == 0);
 }
 
+void TestBatchAckTrackerMixedPacketTypes() {
+    // hevc_frame（1 フレーム = 1 パケット）と tile_batch を交互に送っても、
+    // AddFrame・Ack はパケットの種類を区別せず送った順に照合できる
+    BatchAckTracker tracker;
+    tracker.AddFrame(30, {50});         // hevc_frame 1 パケット
+    tracker.AddFrame(31, {1000, 4000});  // tile_batch（lz4 と raw の 2 パケット）
+    assert(tracker.UnackedFrames() == 2);
+    assert(tracker.UnackedPackets() == 3);
+    assert(tracker.UnackedBytes() == 5050);
+
+    assert(tracker.Ack(30));
+    assert(tracker.UnackedFrames() == 1);
+    assert(tracker.UnackedPackets() == 2);
+    assert(tracker.Ack(31));
+    assert(tracker.UnackedFrames() == 1);
+    assert(tracker.Ack(31));
+    assert(tracker.UnackedFrames() == 0);
+    assert(tracker.UnackedPackets() == 0);
+    assert(tracker.UnackedBytes() == 0);
+}
+
 }  // namespace
 
 int main() {
@@ -391,11 +505,15 @@ int main() {
     TestResendReqRoundTrip();
     TestPingPong();
     TestPingHistory();
+    TestHevcFrameRoundTrip();
+    TestClientCaps();
+    TestKeyframeReq();
     TestBatchAck();
     TestBatchAckTrackerInOrder();
     TestBatchAckTrackerRejects();
     TestBatchAckTrackerWrap();
     TestBatchAckTrackerSplitFrame();
+    TestBatchAckTrackerMixedPacketTypes();
     std::printf("test_protocol: ok\n");
     return 0;
 }

@@ -34,12 +34,24 @@ add_library(vellum_core STATIC
     src/protocol.cpp
     src/tiles.cpp
     src/encoder.cpp
-    src/address.cpp)
+    src/address.cpp
+    src/annexb.cpp
+    src/video_session.cpp)
 target_include_directories(vellum_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(vellum_core PUBLIC lz4)
 target_compile_options(vellum_core PRIVATE ${VELLUM_WARNINGS})
+
+# HEVC 動画モードの下準備（AMD AMF、third_party/amf は公開ヘッダのみ）。amfrt64.dll 本体は
+# リンクせず、video_encoder.cpp が実行時に LoadLibraryExW で読み込む。vellum_core とは別にして
+# あるが、annexb（IDR/パラメータセット判定）は使うので vellum_core に依存する
+add_library(video_encoder STATIC src/video_encoder.cpp)
+target_include_directories(video_encoder PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/amf/amf/public/include)
+target_link_libraries(video_encoder PUBLIC vellum_core d3d11 dxgi)
+target_compile_options(video_encoder PRIVATE ${VELLUM_WARNINGS})
 
 add_executable(vellum-server
     src/main.cpp
@@ -48,7 +60,9 @@ add_executable(vellum-server
     src/capture_source.cpp)
 # キャプチャは Windows.Graphics.Capture（C++/WinRT）。C++/WinRT は Windows SDK 同梱の
 # ヘッダ（Include/<ver>/cppwinrt）を使うので NuGet は不要。co_await は使わず /std:c++17 のまま
-target_link_libraries(vellum-server PRIVATE vellum_core ws2_32 d3d11 dxgi windowsapp winmm)
+# video_encoder は --video hevc（フェーズ4 段階1）のためにリンクする。amfrt64.dll 自体は
+# 実行時ロードなので、ドライバが無い環境でも vellum-server 自体は起動できる
+target_link_libraries(vellum-server PRIVATE vellum_core video_encoder ws2_32 d3d11 dxgi windowsapp winmm)
 target_compile_options(vellum-server PRIVATE ${VELLUM_WARNINGS})
 
 enable_testing()
