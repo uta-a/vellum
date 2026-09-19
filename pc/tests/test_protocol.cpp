@@ -1,5 +1,6 @@
 // パケットのシリアライズ / デシリアライズと、不正入力の弾き方を確認する
 #undef NDEBUG
+#include <algorithm>
 #include <cassert>
 #include <cstdio>
 #include <vector>
@@ -332,6 +333,63 @@ void TestClientCaps() {
     assert(!ParseClientCaps(longer.data(), longer.size(), &flags));
 }
 
+void TestScreenList() {
+    std::vector<ScreenListEntry> entries(2);
+    entries[0].screenId = 0;
+    entries[0].key = {'m', 'a', 'i', 'n'};
+    entries[1].screenId = 3;
+    entries[1].key.assign(5, 0xab);
+
+    const std::vector<uint8_t> packet = BuildScreenList(entries, 9);
+    PacketHeader header;
+    assert(ParseHeader(packet.data(), packet.size(), &header));
+    assert(header.type == kTypeScreenList);
+    assert(header.codec == kCodecRaw);
+    assert(header.frameSeq == 9);
+    assert(header.screenId == 0);  // 接続全体のパケット
+    const size_t expectedPayload = 4 + (8 + entries[0].key.size()) + (8 + entries[1].key.size());
+    assert(header.payloadLen == expectedPayload);
+    assert(packet.size() == kHeaderSize + header.payloadLen);
+
+    const uint8_t* payload = packet.data() + kHeaderSize;
+    assert(GetU32(payload) == entries.size());
+    const uint8_t* entry0 = payload + 4;
+    assert(GetU32(entry0) == 0);
+    assert(entry0[4] == entries[0].key.size());
+    assert(entry0[5] == 0 && entry0[6] == 0 && entry0[7] == 0);  // reserved
+    assert(std::equal(entries[0].key.begin(), entries[0].key.end(), entry0 + 8));
+
+    const uint8_t* entry1 = entry0 + 8 + entries[0].key.size();
+    assert(GetU32(entry1) == 3);
+    assert(entry1[4] == entries[1].key.size());
+    assert(std::equal(entries[1].key.begin(), entries[1].key.end(), entry1 + 8));
+
+    // 0 画面（screen_list は count=0 でも形として成り立つ）
+    const std::vector<uint8_t> empty = BuildScreenList({}, 1);
+    assert(ParseHeader(empty.data(), empty.size(), &header));
+    assert(header.payloadLen == 4);
+    assert(GetU32(empty.data() + kHeaderSize) == 0);
+}
+
+void TestClientCapMultiScreen() {
+    // bit1（複数画面対応）と bits 8-15（最大画面数）は client_caps の既存の 4 バイト payload に収まる
+    const uint32_t flags = kClientCapHevc | kClientCapMultiScreen | (3u << kClientCapMaxScreensShift);
+    const std::vector<uint8_t> packet = BuildClientCaps(flags, 5);
+    PacketHeader header;
+    assert(ParseHeader(packet.data(), packet.size(), &header));
+    assert(header.payloadLen == kClientCapsPayloadLen);
+
+    uint32_t parsed = 0;
+    assert(ParseClientCaps(packet.data() + kHeaderSize, header.payloadLen, &parsed));
+    assert(parsed == flags);
+    assert((parsed & kClientCapHevc) != 0);
+    assert((parsed & kClientCapMultiScreen) != 0);
+    assert(ClientCapMaxScreens(parsed) == 3);
+
+    // bit1 を立てなければ最大画面数は無視してよい値になる（0 のときは複数画面非対応の意味）
+    assert(ClientCapMaxScreens(kClientCapHevc) == 0);
+}
+
 void TestKeyframeReq() {
     const std::vector<uint8_t> packet = BuildKeyframeReq(12);
     PacketHeader header;
@@ -507,6 +565,8 @@ int main() {
     TestPingHistory();
     TestHevcFrameRoundTrip();
     TestClientCaps();
+    TestScreenList();
+    TestClientCapMultiScreen();
     TestKeyframeReq();
     TestBatchAck();
     TestBatchAckTrackerInOrder();

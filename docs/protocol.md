@@ -16,11 +16,11 @@ PC 側サーバーと Quest 側クライアントの間の映像転送。TCP、�
 
 ```
 u32 magic        = 'QVDP' (0x50445651)
-u8  type         0:tile_batch 1:hevc_frame 2:resend_req 3:config 4:tile_hashes 5:ping 6:pong 7:batch_ack 8:client_caps 9:keyframe_req
+u8  type         0:tile_batch 1:hevc_frame 2:resend_req 3:config 4:tile_hashes 5:ping 6:pong 7:batch_ack 8:client_caps 9:keyframe_req 10:screen_list
 u8  codec        0:raw 1:lz4
 u16 frame_seq    フレーム連番（ラップする）
 u32 payload_len  ヘッダを除くバイト数
-u32 screen_id    予約。現在は常に 0（将来のマルチモニタ用）
+u32 screen_id    画面 ID。単一画面なら常に 0。複数画面の交渉が成立すると 0 以外も使う（「複数画面」節）
 ```
 
 `payload_len` の上限は 32MiB。超える値を受けたら接続を切る。
@@ -168,6 +168,79 @@ payload_len=0。次の hevc_frame を IDR にしてほしいという要求。
 エンコーダは BT.709 limited range で符号化し、SPS の VUI（video usability information）に色情報
 （colour_primaries / transfer_characteristics / matrix_coeffs / video_full_range_flag）を書く。
 
+## 複数画面
+
+フェーズ9 で、1 接続の中に複数のモニタ（画面）を screen_id で多重化する。単一画面（screen 0 のみ）
+のときの挙動・パケット形式は変えない。
+
+### 交渉
+
+- screen 0 の `config` の `flags` bit1:「サーバーが複数画面を送れる」。旧サーバーはこのビットを立てないので、
+  新クライアントにも従来どおり screen 0 だけが届く。
+- `client_caps` の `flags` bit1:「クライアントが複数画面を受けられる」、bits 8-15:「クライアントが受けられる
+  最大画面数（screen 0 を含めて 1〜3）」。payload は既存の 4 バイトのまま。
+- クライアントは config の bit1 が立っているのを見たときだけ、`client_caps` に bit1 と最大画面数を乗せて送る
+  （bit0 の HEVC 対応と同じ組み立て方）。
+- サーバーは `client_caps` の bit1 を受けるまで screen 0 以外を送らない（旧クライアントは screen_id≠0 の
+  パケットを不正として切断するため必須）。
+
+### type=10 screen_list（サーバー → クライアント、接続全体のパケット。ヘッダの screen_id は常に 0）
+
+```
+u32 count
+繰り返し:
+  u32 screen_id
+  u8  key_len
+  u8[3] reserved = 0
+  u8[key_len] key    そのモニタの安定した識別子
+```
+
+- `count` はクライアントが `client_caps` で申告した最大画面数以下、かつ 3 以下。違反は切断する。
+- `key_len` は 64 以下。違反は切断する。
+- `reserved` は前方互換のため受信側では検査しない。
+
+### screen_id の規則
+
+- `screen_id` は接続中に再利用しない（同じ接続の中で、一度使った番号を別のモニタに割り当て直さない）。
+- screen 0 は接続中ずっと存在する（`screen_list` から消えることはない）。
+- 直近の `screen_list` に載っていない `screen_id` が付いたパケットがサーバーから届いたら、クライアントは切断する。
+- 削除済みの `screen_id` 宛てに届いた `batch_ack` などは、サーバーは黙って捨てる（切断しない）。
+  削除の通知（新しい `screen_list`）と、その画面あてに送信中だったパケットとの間に順序のずれがありうるため。
+
+### 画面ごとのパケットと接続全体のパケット
+
+- 画面ごと（ヘッダの `screen_id` で多重化する）: `config`、`tile_batch`、`tile_hashes`、`hevc_frame`、
+  `batch_ack`、`client_caps` の bit0（HEVC 対応）、`keyframe_req`、`resend_req`。
+- 接続全体（ヘッダの `screen_id` は常に 0）: `ping`/`pong`、`client_caps` の bit1（複数画面対応）、
+  `screen_list`。
+
+### 追加・削除の順序
+
+- 追加: `screen_list`（追加後の全画面の構成）→ 追加した画面の `config` → その画面の `tile_batch` /
+  `hevc_frame`。
+- 削除: その画面の送信を止めてから `screen_list`（削除後の構成）を送る。
+
+### 画面ごとの流量制御
+
+`tile_batch`/`batch_ack` の「未確認の tile_batch が 2 フレーム分以上残っている間は送らない」という
+流量制御（本書冒頭の batch_ack の節）は画面ごとに独立して数える。ある画面の詰まりが他の画面の
+送信を止めない。
+
+### 互換性（新旧の組み合わせ）
+
+- 旧クライアント + 旧サーバー: 従来どおり screen 0 のみ。
+- 旧クライアント + 新サーバー: サーバーは `client_caps` の bit1 を受け取れないので、screen 0 以外を送らない。
+- 新クライアント + 旧サーバー: config の bit1 が立たないので、クライアントは `client_caps` に bit1 を乗せない。
+  サーバーは `screen_list` を送らず、screen 0 のみで従来どおり動く。
+- 新クライアント + 新サーバー: 上の交渉が成立し、複数画面を送受信する。
+
+どの組み合わせでも切断は起きない。
+
+### 信頼境界の追記
+
+`screen_list` の `key` はサーバー側のモニタの安定識別子で、多くの場合モニタ名などの情報を含む。
+LAN 探索の返事（コンピューター名）と同様、LAN 上の第三者に見える情報が増える。
+
 ## 同期の流れ
 
 1. クライアントが接続 → サーバーが config → 全タイルの tile_batch（キーフレーム）
@@ -186,7 +259,8 @@ payload_len=0。次の hevc_frame を IDR にしてほしいという要求。
 
 - 不一致タイルが全体の半数を超えたときは、個別列挙をやめて `count=0`（全画面再送）を送ってよい。
 - `frame_seq` を順序の判断には使わない（TCP なので順序は保証される）。batch_ack では受信した tile_batch の値をそのまま返す。
-- `screen_id` が 0 以外のパケットは不正として切断する。
+- `screen_id` が 0 以外のパケットは不正として切断する。ただし複数画面の交渉が成立した後は、直近の
+  `screen_list` に載っている `screen_id` のパケットは受け付ける（「複数画面」節）。
 
 ## LAN 探索
 

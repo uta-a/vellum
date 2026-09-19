@@ -66,6 +66,20 @@ std::vector<uint8_t> MakeConfigPayload(uint16_t width, uint16_t height, uint16_t
     return payload;
 }
 
+std::vector<uint8_t> MakeScreenListPayload(const std::vector<ScreenListEntry>& entries) {
+    std::vector<uint8_t> payload;
+    AppendU32(&payload, static_cast<uint32_t>(entries.size()));
+    for (const ScreenListEntry& entry : entries) {
+        AppendU32(&payload, entry.screenId);
+        payload.push_back(static_cast<uint8_t>(entry.key.size()));
+        payload.push_back(0);  // reserved
+        payload.push_back(0);  // reserved
+        payload.push_back(0);  // reserved
+        payload.insert(payload.end(), entry.key.begin(), entry.key.end());
+    }
+    return payload;
+}
+
 // 中身が分かるダミーの BGRA タイル
 std::vector<uint8_t> MakeTilePixels(int width, int height, uint8_t seed) {
     std::vector<uint8_t> pixels(static_cast<size_t>(width) * height * 4);
@@ -670,6 +684,85 @@ void TestHevcFrame() {
                    "0 bytes of data");
 }
 
+void TestScreenList() {
+    std::string error;
+    std::vector<ScreenListEntry> entries(2);
+    entries[0].screenId = 0;
+    entries[0].key = {'m', 'a', 'i', 'n'};
+    entries[1].screenId = 2;
+    entries[1].key.assign(kMaxScreenKeyLen, 0xcd);  // 境界値 64
+
+    const std::vector<uint8_t> payload = MakeScreenListPayload(entries);
+    std::vector<ScreenListEntry> parsed;
+    assert(ParseScreenList(payload.data(), payload.size(), kMaxScreens, &parsed, &error));
+    assert(parsed.size() == 2);
+    assert(parsed[0].screenId == 0 && parsed[0].key == entries[0].key);
+    assert(parsed[1].screenId == 2 && parsed[1].key == entries[1].key);
+
+    // count はクライアントが申告した最大画面数以下。maxScreens=1 なら count=2 は超過
+    AssertRejected(ParseScreenList(payload.data(), payload.size(), 1, &parsed, &error), error,
+                   "count 2 exceeds");
+
+    // count は kMaxScreens(3) 以下。maxScreens に大きい値を渡しても 3 でクランプされる
+    std::vector<ScreenListEntry> four(4);
+    for (uint32_t i = 0; i < 4; ++i) {
+        four[i].screenId = i;
+    }
+    const std::vector<uint8_t> tooMany = MakeScreenListPayload(four);
+    AssertRejected(ParseScreenList(tooMany.data(), tooMany.size(), 10, &parsed, &error), error,
+                   "exceeds the max 3");
+
+    // key_len が 64 を超える
+    std::vector<ScreenListEntry> bigKey(1);
+    bigKey[0].key.assign(kMaxScreenKeyLen + 1, 0);
+    const std::vector<uint8_t> badKey = MakeScreenListPayload(bigKey);
+    AssertRejected(ParseScreenList(badKey.data(), badKey.size(), kMaxScreens, &parsed, &error), error,
+                   "key_len 65 exceeds");
+
+    // 末尾のエントリの key が途中で切れている
+    std::vector<uint8_t> truncated = payload;
+    truncated.pop_back();
+    AssertRejected(ParseScreenList(truncated.data(), truncated.size(), kMaxScreens, &parsed, &error),
+                   error, "does not fit");
+
+    // 末尾に余りがある
+    std::vector<uint8_t> trailing = payload;
+    trailing.push_back(0);
+    AssertRejected(ParseScreenList(trailing.data(), trailing.size(), kMaxScreens, &parsed, &error), error,
+                   "trailing bytes");
+
+    // count（先頭の u32）すら読めない
+    AssertRejected(ParseScreenList(payload.data(), 3, kMaxScreens, &parsed, &error), error,
+                   "expected at least 4");
+
+    // count=0（画面なし）でも形として成り立つ
+    const std::vector<uint8_t> empty = MakeScreenListPayload({});
+    assert(ParseScreenList(empty.data(), empty.size(), kMaxScreens, &parsed, &error));
+    assert(parsed.empty());
+}
+
+void TestBuildClientCapsMultiScreen() {
+    std::vector<uint8_t> packet;
+
+    BuildClientCaps(kClientCapsHevcDecode, 3, &packet);
+    assert(packet.size() == kHeaderSize + kClientCapsPayloadSize);
+    uint32_t flags = GetU32(packet.data() + kHeaderSize);
+    assert((flags & kClientCapsHevcDecode) != 0);
+    assert((flags & kClientCapsMultiScreen) != 0);
+    assert(ClientCapsMaxScreens(flags) == 3);
+
+    // maxScreens<=0 は複数画面非対応として送る（bit1 を立てない）
+    BuildClientCaps(kClientCapsHevcDecode, 0, &packet);
+    flags = GetU32(packet.data() + kHeaderSize);
+    assert((flags & kClientCapsMultiScreen) == 0);
+    assert(flags == kClientCapsHevcDecode);
+
+    // 255 を超えるぶんは切り詰める
+    BuildClientCaps(0, 1000, &packet);
+    flags = GetU32(packet.data() + kHeaderSize);
+    assert(ClientCapsMaxScreens(flags) == 255);
+}
+
 void TestBuildClientCapsAndKeyframeReq() {
     std::string error;
     std::vector<uint8_t> packet;
@@ -712,6 +805,8 @@ int main() {
     TestPingPong();
     TestBatchAck();
     TestHevcFrame();
+    TestScreenList();
+    TestBuildClientCapsMultiScreen();
     TestBuildClientCapsAndKeyframeReq();
     std::printf("test_net_protocol: ok\n");
     return 0;

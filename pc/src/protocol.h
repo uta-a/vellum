@@ -31,6 +31,7 @@ enum PacketType : uint8_t {
     kTypeBatchAck = 7,
     kTypeClientCaps = 8,
     kTypeKeyframeReq = 9,
+    kTypeScreenList = 10,
 };
 
 enum Codec : uint8_t {
@@ -40,9 +41,26 @@ enum Codec : uint8_t {
 
 // config の flags（bit0）: サーバーが hevc_frame を送れる
 constexpr uint16_t kConfigFlagHevc = 0x0001;
+// config の flags（bit1）: サーバーが複数画面を送れる（docs/protocol.md 「複数画面」節）
+constexpr uint16_t kConfigFlagMultiScreen = 0x0002;
 
 // client_caps の flags（bit0）: クライアントが HEVC をデコードできる
 constexpr uint32_t kClientCapHevc = 0x0001;
+// client_caps の flags（bit1）: クライアントが複数画面を受けられる
+constexpr uint32_t kClientCapMultiScreen = 0x0002;
+// client_caps の flags（bits 8-15）: クライアントが受けられる最大画面数（screen 0 を含む）
+constexpr uint32_t kClientCapMaxScreensShift = 8;
+constexpr uint32_t kClientCapMaxScreensMask = 0xff;
+
+// client_caps の flags から、クライアントが申告した最大画面数（bits 8-15）を取り出す
+inline uint32_t ClientCapMaxScreens(uint32_t flags) {
+    return (flags >> kClientCapMaxScreensShift) & kClientCapMaxScreensMask;
+}
+
+// 同時に送る画面数の上限。type=10 screen_list の count はこれ以下でなければならない
+constexpr size_t kMaxScreens = 3;
+// screen_list の 1 画面ぶんの key の上限バイト数
+constexpr size_t kMaxScreenKeyLen = 64;
 
 // hevc_frame の flags（bit0）: IDR（VPS/SPS/PPS を含む）
 constexpr uint8_t kHevcFlagIdr = 0x01;
@@ -78,6 +96,12 @@ struct TileIndex {
 struct TilePayload {
     TileIndex index;
     std::vector<uint8_t> data;
+};
+
+// screen_list に載せる 1 画面分。key はそのモニタの安定した識別子
+struct ScreenListEntry {
+    uint32_t screenId = 0;
+    std::vector<uint8_t> key;
 };
 
 // --- リトルエンディアンの読み書き ---
@@ -143,6 +167,10 @@ std::vector<uint8_t> BuildPing(uint64_t serverTimeUs, uint16_t frameSeq);
 // isIdr が true なら flags の bit0（IDR）を立てる
 std::vector<uint8_t> BuildHevcFrame(uint16_t frameSeq, bool isIdr, uint16_t width, uint16_t height,
                                     const uint8_t* data, size_t size);
+
+// type=10 screen_list。接続全体のパケットなのでヘッダの screen_id は常に 0。
+// entries.size() は kMaxScreens 以下、各 key.size() は kMaxScreenKeyLen 以下であること（呼び出し側の責任）
+std::vector<uint8_t> BuildScreenList(const std::vector<ScreenListEntry>& entries, uint16_t frameSeq);
 
 // --- クライアント → サーバー ---
 

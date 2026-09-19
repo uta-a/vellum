@@ -151,6 +151,38 @@ std::vector<uint8_t> BuildHevcFrame(uint16_t frameSeq, bool isIdr, uint16_t widt
     return packet;
 }
 
+std::vector<uint8_t> BuildScreenList(const std::vector<ScreenListEntry>& entries, uint16_t frameSeq) {
+    assert(entries.size() <= kMaxScreens);
+    size_t payloadLen = 4;
+    for (const ScreenListEntry& entry : entries) {
+        assert(entry.key.size() <= kMaxScreenKeyLen);
+        payloadLen += 8 + entry.key.size();
+    }
+    assert(payloadLen <= kMaxPayloadLen);
+
+    std::vector<uint8_t> packet;
+    packet.reserve(kHeaderSize + payloadLen);
+
+    PacketHeader header;
+    header.type = kTypeScreenList;
+    header.codec = kCodecRaw;
+    header.frameSeq = frameSeq;
+    header.payloadLen = static_cast<uint32_t>(payloadLen);
+    header.screenId = 0;  // 接続全体のパケット
+    WriteHeader(packet, header);
+
+    PutU32(packet, static_cast<uint32_t>(entries.size()));
+    for (const ScreenListEntry& entry : entries) {
+        PutU32(packet, entry.screenId);
+        PutU8(packet, static_cast<uint8_t>(entry.key.size()));
+        PutU8(packet, 0);  // reserved
+        PutU8(packet, 0);  // reserved
+        PutU8(packet, 0);  // reserved
+        packet.insert(packet.end(), entry.key.begin(), entry.key.end());
+    }
+    return packet;
+}
+
 bool ParsePong(const uint8_t* payload, size_t payloadLen, uint64_t* serverTimeUs) {
     if (payloadLen != kPingPayloadLen) {
         return false;

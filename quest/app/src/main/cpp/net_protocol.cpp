@@ -335,6 +335,59 @@ void BuildClientCaps(uint32_t flags, std::vector<uint8_t>* packet) {
     PutU32(&p[kHeaderSize], flags);
 }
 
+void BuildClientCaps(uint32_t flags, int maxScreens, std::vector<uint8_t>* packet) {
+    uint32_t combined = flags;
+    if (maxScreens > 0) {
+        const uint32_t clamped = static_cast<uint32_t>(std::min(maxScreens, 255));
+        combined |= kClientCapsMultiScreen;
+        combined |= (clamped & kClientCapsMaxScreensMask) << kClientCapsMaxScreensShift;
+    }
+    BuildClientCaps(combined, packet);
+}
+
+bool ParseScreenList(const uint8_t* payload, size_t size, int maxScreens,
+                     std::vector<ScreenListEntry>* entries, std::string* error) {
+    entries->clear();
+    PayloadReader reader(payload, size);
+    uint32_t count = 0;
+    if (!reader.U32(&count)) {
+        return Fail(error, "screen_list payload is %zu bytes (expected at least 4)", size);
+    }
+    const int effectiveMax = std::max(0, std::min(maxScreens, kMaxScreens));
+    if (count > static_cast<uint32_t>(effectiveMax)) {
+        return Fail(error, "screen_list count %u exceeds the max %d screens", count, effectiveMax);
+    }
+
+    entries->reserve(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t screenId = 0;
+        const uint8_t* keyLenAndReserved = nullptr;
+        if (!reader.U32(&screenId) || !reader.Bytes(4, &keyLenAndReserved)) {
+            return Fail(error, "screen_list entry %u is truncated", i);
+        }
+        const uint8_t keyLen = keyLenAndReserved[0];
+        // keyLenAndReserved[1..3] は reserved。前方互換のため検査しない
+        if (keyLen > kMaxScreenKeyLen) {
+            return Fail(error, "screen_list entry %u key_len %u exceeds %zu", i, keyLen, kMaxScreenKeyLen);
+        }
+        const uint8_t* keyBytes = nullptr;
+        if (keyLen > 0 && !reader.Bytes(keyLen, &keyBytes)) {
+            return Fail(error, "screen_list entry %u key does not fit in the payload", i);
+        }
+        ScreenListEntry entry;
+        entry.screenId = screenId;
+        if (keyLen > 0) {
+            entry.key.assign(keyBytes, keyBytes + keyLen);
+        }
+        entries->push_back(std::move(entry));
+    }
+
+    if (reader.remaining() != 0) {
+        return Fail(error, "screen_list has %zu trailing bytes", reader.remaining());
+    }
+    return true;
+}
+
 void BuildKeyframeReq(std::vector<uint8_t>* packet) {
     packet->assign(kHeaderSize, 0);
     uint8_t* p = packet->data();

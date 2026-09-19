@@ -31,6 +31,7 @@ constexpr uint8_t kTypePong = 6;
 constexpr uint8_t kTypeBatchAck = 7;
 constexpr uint8_t kTypeClientCaps = 8;
 constexpr uint8_t kTypeKeyframeReq = 9;
+constexpr uint8_t kTypeScreenList = 10;
 
 constexpr uint8_t kCodecRaw = 0;
 constexpr uint8_t kCodecLz4 = 1;
@@ -40,10 +41,27 @@ constexpr uint8_t kVideoCodecHevc = 1;
 
 // config の flags bit0: サーバーが hevc_frame を送れる（同一判定には含めない）
 constexpr uint16_t kConfigFlagHevcCapable = 1u << 0;
+// config の flags bit1: サーバーが複数画面を送れる（docs/protocol.md 「複数画面」節）
+constexpr uint16_t kConfigFlagMultiScreen = 1u << 1;
 // client_caps の flags bit0: クライアントが HEVC をデコードできる
 constexpr uint32_t kClientCapsHevcDecode = 1u << 0;
+// client_caps の flags bit1: クライアントが複数画面を受けられる
+constexpr uint32_t kClientCapsMultiScreen = 1u << 1;
+// client_caps の flags bits 8-15: クライアントが受けられる最大画面数（screen 0 を含む）
+constexpr uint32_t kClientCapsMaxScreensShift = 8;
+constexpr uint32_t kClientCapsMaxScreensMask = 0xff;
 // hevc_frame の flags bit0: IDR（VPS/SPS/PPS を含む）
 constexpr uint8_t kHevcFrameFlagIdr = 1u << 0;
+
+// 同時に受けられる画面数の上限。screen_list の count はこれ以下でなければならない
+constexpr int kMaxScreens = 3;
+// screen_list の 1 画面ぶんの key の上限バイト数
+constexpr size_t kMaxScreenKeyLen = 64;
+
+// client_caps の flags から、クライアントが申告した最大画面数（bits 8-15）を取り出す
+inline uint32_t ClientCapsMaxScreens(uint32_t flags) {
+    return (flags >> kClientCapsMaxScreensShift) & kClientCapsMaxScreensMask;
+}
 
 // 仕様の上限。これを超える payload_len を受けたら接続を切る
 constexpr uint32_t kMaxPayload = 32u * 1024 * 1024;
@@ -129,6 +147,12 @@ struct HevcFrame {
     size_t dataLen = 0;
 };
 
+// screen_list の 1 画面ぶんのエントリ
+struct ScreenListEntry {
+    uint32_t screenId = 0;
+    std::vector<uint8_t> key;
+};
+
 // 展開済みタイルの受け取り先。ParseTileBatch が 1 枚ごとに呼ぶ
 class TileSink {
 public:
@@ -176,7 +200,17 @@ bool ParseHevcFrame(const PacketHeader& header, const uint8_t* payload, size_t s
 // クライアントのデコード能力を通知する client_caps を組み立てる
 void BuildClientCaps(uint32_t flags, std::vector<uint8_t>* packet);
 
+// bit1（複数画面を受けられる）と bits 8-15（受けられる最大画面数）を追加して client_caps を組み立てる。
+// maxScreens が 1 以上のときだけ bit1 を立てる（0 以下は複数画面非対応として送る）。255 を超えるぶんは切り詰める
+void BuildClientCaps(uint32_t flags, int maxScreens, std::vector<uint8_t>* packet);
+
 // 次の hevc_frame を IDR にしてほしいという keyframe_req を組み立てる（payload なし）
 void BuildKeyframeReq(std::vector<uint8_t>* packet);
+
+// type=10 screen_list を解析する。maxScreens は呼び出し側（クライアント自身）が申告した最大画面数。
+// count は maxScreens 以下、かつ kMaxScreens(3) 以下でなければならない。key_len は kMaxScreenKeyLen(64) 以下。
+// reserved は検査しない
+bool ParseScreenList(const uint8_t* payload, size_t size, int maxScreens,
+                     std::vector<ScreenListEntry>* entries, std::string* error);
 
 }  // namespace qvdp
