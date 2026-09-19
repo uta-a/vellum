@@ -1,6 +1,9 @@
 #include "layer_viewer.h"
 
+// gl2ext.h は GLenum 等の型を GLES3/gl3.h に依存するので先に include する
+// （GL_TEXTURE_EXTERNAL_OES と GL_FRAMEBUFFER_SRGB_EXT / GL_EXT_sRGB_write_control 用）
 #include <GLES3/gl3.h>
+#include <GLES2/gl2ext.h>
 #include <dirent.h>
 #include <sys/stat.h>
 
@@ -9,9 +12,11 @@
 #include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 
 #include "log.h"
+#include "video_decoder.h"
 
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_ONLY_PNG
@@ -73,6 +78,106 @@ int64_t NowMicros() {
         .count();
 }
 
+// 動画用の頂点シェーダ。NDC の全画面 quad を描く。aTexCoord は position の左下 (-1,-1) が (0,0) になる
+// GL のテクスチャ行順（下から上）。SurfaceTexture の ST 行列（uSTMatrix、クロップを含む）は
+// すでに GL のテクスチャ座標系（下から上）を前提に組まれているので、独自に Y 反転を挟まず
+// そのまま乗算する（Grafika の GLES2 版 drawFrame と同じ流儀）。
+// FBO の描画先（スワップチェーンのイメージ）も t=0 が下端という GL の規約のままなので、
+// タイル経路が FlipRows で PNG の行順を GL の行順へ直しているのと向きが揃う
+constexpr char kVideoVertexShader[] = R"(#version 300 es
+layout(location = 0) in vec2 aPosition;
+layout(location = 1) in vec2 aTexCoord;
+uniform mat4 uSTMatrix;
+out vec2 vTexCoord;
+void main() {
+    gl_Position = vec4(aPosition, 0.0, 1.0);
+    vTexCoord = (uSTMatrix * vec4(aTexCoord, 0.0, 1.0)).xy;
+}
+)";
+
+// uDecodeSrgb は GL_EXT_sRGB_write_control が無い環境向け。ここで sRGB(gamma)→linear を先に戻すと、
+// ハードウェアが書き込み時に linear→sRGB へ再エンコードするので、結果的に元の値がそのまま乗る
+// （EXT_sRGB_write_control で書き込み時の変換自体を止められる場合は uDecodeSrgb=false で素通し）
+constexpr char kVideoFragmentShader[] = R"(#version 300 es
+#extension GL_OES_EGL_image_external_essl3 : require
+precision mediump float;
+in vec2 vTexCoord;
+uniform samplerExternalOES uTex;
+uniform bool uDecodeSrgb;
+out vec4 fragColor;
+
+float SrgbToLinear(float c) {
+    return (c <= 0.04045) ? (c / 12.92) : pow((c + 0.055) / 1.055, 2.4);
+}
+
+void main() {
+    vec4 color = texture(uTex, vTexCoord);
+    if (uDecodeSrgb) {
+        color.rgb = vec3(SrgbToLinear(color.r), SrgbToLinear(color.g), SrgbToLinear(color.b));
+    }
+    fragColor = color;
+}
+)";
+
+// 全画面 quad。position は NDC、texCoord は GL の行順（下から上）で (0,0)-(1,1)
+constexpr float kVideoQuad[] = {
+    // position     texCoord
+    -1.0f, -1.0f,   0.0f, 0.0f,
+    1.0f, -1.0f,   1.0f, 0.0f,
+    -1.0f, 1.0f,   0.0f, 1.0f,
+    1.0f, 1.0f,   1.0f, 1.0f,
+};
+
+GLuint CompileShader(GLenum type, const char* source, std::string* error) {
+    const GLuint shader = glCreateShader(type);
+    glShaderSource(shader, 1, &source, nullptr);
+    glCompileShader(shader);
+    GLint status = GL_FALSE;
+    glGetShaderiv(shader, GL_COMPILE_STATUS, &status);
+    if (status == GL_TRUE) {
+        return shader;
+    }
+    char log[512] = {};
+    GLsizei length = 0;
+    glGetShaderInfoLog(shader, sizeof(log), &length, log);
+    if (error != nullptr) {
+        *error = std::string(log, static_cast<size_t>(length));
+    }
+    glDeleteShader(shader);
+    return 0;
+}
+
+GLuint LinkVideoProgram(std::string* error) {
+    const GLuint vertex = CompileShader(GL_VERTEX_SHADER, kVideoVertexShader, error);
+    if (vertex == 0) {
+        return 0;
+    }
+    const GLuint fragment = CompileShader(GL_FRAGMENT_SHADER, kVideoFragmentShader, error);
+    if (fragment == 0) {
+        glDeleteShader(vertex);
+        return 0;
+    }
+    const GLuint program = glCreateProgram();
+    glAttachShader(program, vertex);
+    glAttachShader(program, fragment);
+    glLinkProgram(program);
+    glDeleteShader(vertex);
+    glDeleteShader(fragment);
+    GLint status = GL_FALSE;
+    glGetProgramiv(program, GL_LINK_STATUS, &status);
+    if (status == GL_TRUE) {
+        return program;
+    }
+    char log[512] = {};
+    GLsizei length = 0;
+    glGetProgramInfoLog(program, sizeof(log), &length, log);
+    if (error != nullptr) {
+        *error = std::string(log, static_cast<size_t>(length));
+    }
+    glDeleteProgram(program);
+    return 0;
+}
+
 }  // namespace
 
 XrPosef MakeYawOnlyPose(const XrPosef& head, float* yawDeg) {
@@ -121,6 +226,11 @@ void LayerViewer::Init(XrSession session, uint32_t maxWidth, uint32_t maxHeight)
     // そのため拡張の有無にかかわらず受信スレッド側で BGRA→RGBA に変換する（記録用にログだけ残す）
     LOGI("GL_EXT_texture_format_BGRA8888: %s (tiles are converted to RGBA on the receive thread either way)",
          HasGlExtension("GL_EXT_texture_format_BGRA8888") ? "supported" : "NOT supported");
+
+    // 動画描画（FBO 経由で GL_SRGB8_ALPHA8 のスワップチェーンに書く）で二重にガンマがかからないように、
+    // 書き込み時の sRGB エンコードを止められるか確認する。無ければシェーダ側で先に sRGB→linear を戻す
+    hasSrgbWriteControl_ = HasGlExtension("GL_EXT_sRGB_write_control");
+    LOGI("GL_EXT_sRGB_write_control: %s", hasSrgbWriteControl_ ? "supported" : "NOT supported");
 }
 
 void LayerViewer::LoadImages(const char* dir) {
@@ -260,6 +370,14 @@ std::vector<uint8_t> LayerViewer::MakeTestPattern(int width, int height) {
 
 void LayerViewer::Shutdown() {
     DestroySwapchain();
+    if (videoFbo_ != 0) {
+        glDeleteFramebuffers(1, &videoFbo_);
+        videoFbo_ = 0;
+    }
+    if (videoProgram_ != 0) {
+        glDeleteProgram(videoProgram_);
+        videoProgram_ = 0;
+    }
 }
 
 bool LayerViewer::CreateSwapchain(int width, int height, int64_t format) {
@@ -303,6 +421,9 @@ bool LayerViewer::CreateSwapchain(int width, int height, int64_t format) {
     swapchainFormat_ = format;
     uploadedImage_.assign(count, kNotUploaded);
     imageGeneration_.assign(count, 0);
+    // 新しい swapchain には何も描いていないので、動画表示への固定も作り直す
+    // （静止画モードの swapchain でも無害。次の PrepareNetFrame で最初のフレームを見て決め直す）
+    videoActive_ = false;
     LOGI("swapchain created: %dx%d %s images=%u", width, height, FormatName(format), count);
     return true;
 }
@@ -480,7 +601,165 @@ bool LayerViewer::ReleaseNetImage() {
     return true;
 }
 
-bool LayerViewer::PrepareNetFrame(NetClient* net, bool srgb) {
+bool LayerViewer::EnsureVideoProgram() {
+    if (videoProgram_ != 0) {
+        return true;
+    }
+    if (videoProgramFailed_) {
+        return false;
+    }
+    std::string error;
+    const GLuint program = LinkVideoProgram(&error);
+    if (program == 0) {
+        LOGE("video shader link failed: %s", error.c_str());
+        videoProgramFailed_ = true;
+        return false;
+    }
+    videoProgram_ = program;
+    videoMatrixLoc_ = glGetUniformLocation(program, "uSTMatrix");
+    videoDecodeSrgbLoc_ = glGetUniformLocation(program, "uDecodeSrgb");
+    videoTexLoc_ = glGetUniformLocation(program, "uTex");
+    if (videoFbo_ == 0) {
+        glGenFramebuffers(1, &videoFbo_);
+    }
+    return true;
+}
+
+bool LayerViewer::DrainVideoDecoder(NetClient* net, VideoDecoder* videoDecoder, int64_t* receivedMicros,
+                                    int64_t* decodeMicros) {
+    // 1 回の呼び出しにつき 1 出力バッファを release+updateTexImage するので、詰まっている間は
+    // timeoutUs=0 で最後まで drain する。SurfaceTexture の updateTexImage は常に最新のバッファを
+    // 取り込むので、複数フレームが溜まっていても古いものは自動的に読み飛ばされる
+    bool got = false;
+    for (;;) {
+        int64_t recvUs = 0;
+        int64_t decUs = 0;
+        std::string error;
+        if (!videoDecoder->DequeueOutputFrame(0, &recvUs, &decUs, &error)) {
+            if (!error.empty()) {
+                LOGW("video_decoder: %s; resetting", error.c_str());
+                std::string resetError;
+                if (!videoDecoder->Reset(&resetError)) {
+                    LOGE("video_decoder: reset failed: %s", resetError.c_str());
+                }
+                // IDR 待ちに戻す・keyframe_req（上限つき）を送るのは受信スレッドの責務
+                net->ReportVideoDecodeError();
+            }
+            break;
+        }
+        got = true;
+        *receivedMicros = recvUs;
+        *decodeMicros = decUs;
+        net->ReportVideoFrame(decUs);
+    }
+    return got;
+}
+
+bool LayerViewer::DrawVideoFrame(VideoDecoder* videoDecoder, uint32_t index) {
+    if (videoDecoder == nullptr || !EnsureVideoProgram()) {
+        return false;
+    }
+    while (glGetError() != GL_NO_ERROR) {
+    }
+
+    GLint prevFbo = 0;
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prevFbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, videoFbo_);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
+                           swapchainImages_[index].image, 0);
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+        LOGE("video FBO incomplete");
+        glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(prevFbo));
+        return false;
+    }
+
+    // GL_SRGB8_ALPHA8 は GLES3 の仕様上、書き込み時に linear→sRGB へ自動エンコードされる。
+    // 入力（OES テクスチャ）はすでに non-linear な値なので、そのまま書くと二重にガンマがかかる。
+    // EXT_sRGB_write_control があればこの自動エンコードを止めて素通しにする
+    // （タイル経路の glTexSubImage2D と同じ「生の値をそのまま書く」動作に揃う）。
+    // 無ければシェーダ側で先に sRGB→linear を戻し、ハードウェアの再エンコードで元の値に近づける
+    const bool isSrgb = swapchainFormat_ == GL_SRGB8_ALPHA8;
+    const bool disableAutoSrgb = isSrgb && hasSrgbWriteControl_;
+    if (disableAutoSrgb) {
+        glDisable(GL_FRAMEBUFFER_SRGB_EXT);
+    }
+
+    glViewport(0, 0, swapchainWidth_, swapchainHeight_);
+    glUseProgram(videoProgram_);
+
+    float matrix[16];
+    videoDecoder->GetTransformMatrix(matrix);
+    glUniformMatrix4fv(videoMatrixLoc_, 1, GL_FALSE, matrix);
+    glUniform1i(videoDecodeSrgbLoc_, (isSrgb && !hasSrgbWriteControl_) ? 1 : 0);
+    glUniform1i(videoTexLoc_, 0);
+
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_EXTERNAL_OES, videoDecoder->OesTexture());
+
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), kVideoQuad);
+    glEnableVertexAttribArray(1);
+    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), kVideoQuad + 2);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glDisableVertexAttribArray(0);
+    glDisableVertexAttribArray(1);
+
+    glBindTexture(GL_TEXTURE_EXTERNAL_OES, 0);
+    glUseProgram(0);
+    if (disableAutoSrgb) {
+        glEnable(GL_FRAMEBUFFER_SRGB_EXT);  // 既定値に戻す
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(prevFbo));
+
+    const GLenum error = glGetError();
+    if (error != GL_NO_ERROR) {
+        LOGE("video draw failed: 0x%x", error);
+        return false;
+    }
+    return true;
+}
+
+void LayerViewer::MaybeProbePixel(uint32_t index) {
+    if (probeX_ < 0 || probeY_ < 0) {
+        return;
+    }
+    const int64_t now = NowMicros();
+    if (now < nextProbeMicros_) {
+        return;
+    }
+    nextProbeMicros_ = now + 1000000;
+    if (probeX_ >= swapchainWidth_ || probeY_ >= swapchainHeight_) {
+        LOGW("probe(%d,%d) is outside the %dx%d swapchain", probeX_, probeY_, swapchainWidth_,
+             swapchainHeight_);
+        return;
+    }
+    if (videoFbo_ == 0) {
+        glGenFramebuffers(1, &videoFbo_);
+    }
+    GLint prevFbo = 0;
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prevFbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, videoFbo_);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, swapchainImages_[index].image,
+                           0);
+    uint8_t pixel[4] = {0, 0, 0, 0};
+    glReadPixels(probeX_, probeY_, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
+    glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(prevFbo));
+    LOGI("probe(%d,%d): rgba=%u,%u,%u,%u", probeX_, probeY_, pixel[0], pixel[1], pixel[2], pixel[3]);
+}
+
+void LayerViewer::SetProbe(const std::string& spec) {
+    int x = -1;
+    int y = -1;
+    if (spec.empty() || std::sscanf(spec.c_str(), "%d,%d", &x, &y) != 2 || x < 0 || y < 0) {
+        probeX_ = -1;
+        probeY_ = -1;
+        return;
+    }
+    probeX_ = x;
+    probeY_ = y;
+}
+
+bool LayerViewer::PrepareNetFrame(NetClient* net, VideoDecoder* videoDecoder, bool srgb) {
     const int64_t format = srgb ? GL_SRGB8_ALPHA8 : GL_RGBA8;
 
     // 保留タイルの取り出しは、このフレームで待たされうる処理をすべて済ませた後に行う。
@@ -554,6 +833,12 @@ bool LayerViewer::PrepareNetFrame(NetClient* net, bool srgb) {
             LOGW("dropped %zu of %zu tiles that do not match the current config",
                  netUpdate_.tiles.size() - merged, netUpdate_.tiles.size());
         }
+        // 動画表示中に tile_batch を受けた（PC がエンコーダ故障などで可逆に戻った。docs/protocol.md
+        // 同期規則: 戻るときは全タイルを送る）。以降はタイル表示に戻す
+        if (videoActive_) {
+            videoActive_ = false;
+            LOGI("net video: switching from decoded video to tiles (tile_batch received)");
+        }
     }
 
     if (!acquired) {
@@ -578,60 +863,87 @@ bool LayerViewer::PrepareNetFrame(NetClient* net, bool srgb) {
         }
     }
 
+    // 動画デコーダの出力を drain する。新しいフレームを取り込めたら、config が変わるまで
+    // 動画表示に固定する（tile_batch の適用はしなくなる）。videoActive_ へ切り替わった最初の
+    // フレームは、以前タイルを適用済みのイメージにも動画を描き直す必要があるので世代を作り直す
+    if (videoDecoder != nullptr) {
+        int64_t videoReceivedMicros = 0;
+        int64_t videoDecodeMicros = 0;
+        if (DrainVideoDecoder(net, videoDecoder, &videoReceivedMicros, &videoDecodeMicros)) {
+            if (!videoActive_) {
+                videoActive_ = true;
+                std::fill(imageGeneration_.begin(), imageGeneration_.end(), 0);
+                LOGI("net video: switching from tiles to decoded video (%dx%d)", netConfig_.width,
+                     netConfig_.height);
+            }
+            ++netGeneration_;
+            videoLatency_.Add(videoReceivedMicros);
+        }
+    }
+
     const uint64_t applied = imageGeneration_[index];
     if (applied < netGeneration_) {
-        const int64_t start = NowMicros();
-        // 以前の呼び出しで残ったエラーをアップロードの失敗と誤認しないよう、先に空にする
-        while (glGetError() != GL_NO_ERROR) {
-        }
-        glBindTexture(GL_TEXTURE_2D, swapchainImages_[index].image);
-
-        size_t uploadedTiles = 0;
-        if (applied == 0) {
-            // このイメージに書くのは初めてなので、未受信の黒も含めて画面全体を 1 回貼る
-            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, netConfig_.width, netConfig_.height, GL_RGBA,
-                            GL_UNSIGNED_BYTE, netPixels_.data());
-            uploadedTiles = tileGeneration_.size();
+        if (videoActive_) {
+            if (!DrawVideoFrame(videoDecoder, index)) {
+                LOGE("video draw failed");
+            } else {
+                imageGeneration_[index] = netGeneration_;
+            }
         } else {
-            // 同じタイル行で連続して未適用のタイルは 1 つの矩形にまとめて貼る。
-            // 同じ行のタイルは高さも y オフセットも同じなので、幅を伸ばすだけで 1 回の転送にできる
-            for (int tileY = 0; tileY < netConfig_.tilesY; ++tileY) {
-                const size_t rowBase = static_cast<size_t>(tileY) * netConfig_.tilesX;
-                const int height = netConfig_.TileHeight(tileY);
-                const int y = netConfig_.height - tileY * netConfig_.tileSize - height;
-                int runStart = -1;
-                for (int tileX = 0; tileX <= netConfig_.tilesX; ++tileX) {
-                    const bool needsUpload =
-                        tileX < netConfig_.tilesX && tileGeneration_[rowBase + tileX] > applied;
-                    if (needsUpload) {
-                        if (runStart < 0) {
-                            runStart = tileX;
+            const int64_t start = NowMicros();
+            // 以前の呼び出しで残ったエラーをアップロードの失敗と誤認しないよう、先に空にする
+            while (glGetError() != GL_NO_ERROR) {
+            }
+            glBindTexture(GL_TEXTURE_2D, swapchainImages_[index].image);
+
+            size_t uploadedTiles = 0;
+            if (applied == 0) {
+                // このイメージに書くのは初めてなので、未受信の黒も含めて画面全体を 1 回貼る
+                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, netConfig_.width, netConfig_.height, GL_RGBA,
+                                GL_UNSIGNED_BYTE, netPixels_.data());
+                uploadedTiles = tileGeneration_.size();
+            } else {
+                // 同じタイル行で連続して未適用のタイルは 1 つの矩形にまとめて貼る。
+                // 同じ行のタイルは高さも y オフセットも同じなので、幅を伸ばすだけで 1 回の転送にできる
+                for (int tileY = 0; tileY < netConfig_.tilesY; ++tileY) {
+                    const size_t rowBase = static_cast<size_t>(tileY) * netConfig_.tilesX;
+                    const int height = netConfig_.TileHeight(tileY);
+                    const int y = netConfig_.height - tileY * netConfig_.tileSize - height;
+                    int runStart = -1;
+                    for (int tileX = 0; tileX <= netConfig_.tilesX; ++tileX) {
+                        const bool needsUpload =
+                            tileX < netConfig_.tilesX && tileGeneration_[rowBase + tileX] > applied;
+                        if (needsUpload) {
+                            if (runStart < 0) {
+                                runStart = tileX;
+                            }
+                            continue;
                         }
-                        continue;
+                        if (runStart < 0) {
+                            continue;
+                        }
+                        const int lastX = tileX - 1;
+                        const int x = runStart * netConfig_.tileSize;
+                        const int width = lastX * netConfig_.tileSize + netConfig_.TileWidth(lastX) - x;
+                        UploadNetRegion(x, y, width, height);
+                        uploadedTiles += static_cast<size_t>(lastX - runStart + 1);
+                        runStart = -1;
                     }
-                    if (runStart < 0) {
-                        continue;
-                    }
-                    const int lastX = tileX - 1;
-                    const int x = runStart * netConfig_.tileSize;
-                    const int width = lastX * netConfig_.tileSize + netConfig_.TileWidth(lastX) - x;
-                    UploadNetRegion(x, y, width, height);
-                    uploadedTiles += static_cast<size_t>(lastX - runStart + 1);
-                    runStart = -1;
                 }
             }
-        }
 
-        glBindTexture(GL_TEXTURE_2D, 0);
-        // glFinish は入れない。xrReleaseSwapchainImage までにランタイムが同期する
-        const GLenum error = glGetError();
-        if (error != GL_NO_ERROR) {
-            LOGE("glTexSubImage2D failed: 0x%x", error);
-        } else {
-            imageGeneration_[index] = netGeneration_;
+            glBindTexture(GL_TEXTURE_2D, 0);
+            // glFinish は入れない。xrReleaseSwapchainImage までにランタイムが同期する
+            const GLenum error = glGetError();
+            if (error != GL_NO_ERROR) {
+                LOGE("glTexSubImage2D failed: 0x%x", error);
+            } else {
+                imageGeneration_[index] = netGeneration_;
+            }
+            net->ReportApply(uploadedTiles, NowMicros() - start);
         }
-        net->ReportApply(uploadedTiles, NowMicros() - start);
     }
+    MaybeProbePixel(index);
 
     if (!ReleaseNetImage()) {
         return false;
@@ -643,11 +955,17 @@ bool LayerViewer::PrepareNetFrame(NetClient* net, bool srgb) {
 
 void LayerViewer::ReportNetLatency(NetClient* net, bool submitted, int64_t endMicros, bool hasDisplay,
                                    int64_t displayMicros) {
-    // 提出しなかったフレームでは、取り込んだタイルはまだ表示されていない。次に提出したフレームで数える
-    if (!submitted || netLatency_.tiles() == 0) {
+    // 提出しなかったフレームでは、取り込んだタイル・動画フレームはまだ表示されていない。
+    // 次に提出したフレームで数える
+    if (!submitted) {
         return;
     }
-    net->ReportLatency(netLatency_.Take(endMicros, hasDisplay, displayMicros));
+    if (netLatency_.tiles() != 0) {
+        net->ReportLatency(netLatency_.Take(endMicros, hasDisplay, displayMicros));
+    }
+    if (videoLatency_.tiles() != 0) {
+        net->ReportVideoLatency(videoLatency_.Take(endMicros, hasDisplay, displayMicros));
+    }
 }
 
 const XrCompositionLayerBaseHeader* LayerViewer::BuildLayer(XrSpace space, const XrPosef& center,

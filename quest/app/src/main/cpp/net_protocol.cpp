@@ -128,6 +128,7 @@ bool ParseConfig(const uint8_t* payload, size_t size, int maxWidth, int maxHeigh
     parsed.tileSize = GetU16(&payload[4]);
     parsed.tilesX = GetU16(&payload[6]);
     parsed.tilesY = GetU16(&payload[8]);
+    parsed.flags = GetU16(&payload[10]);
 
     const int limitWidth = (maxWidth > 0) ? std::min(kMaxDimension, maxWidth) : kMaxDimension;
     const int limitHeight = (maxHeight > 0) ? std::min(kMaxDimension, maxHeight) : kMaxDimension;
@@ -289,6 +290,60 @@ void BuildBatchAck(uint16_t frameSeq, std::vector<uint8_t>* packet) {
     PutU32(&p[12], 0);
     PutU16(&p[kHeaderSize], frameSeq);
     PutU16(&p[kHeaderSize + 2], 0);  // reserved
+}
+
+bool ParseHevcFrame(const PacketHeader& header, const uint8_t* payload, size_t size,
+                    const ScreenConfig& config, HevcFrame* out, std::string* error) {
+    // 仕様上 hevc_frame は常に codec=0。lz4 が来るのは想定外の実装なので拒否する
+    if (header.codec != kCodecRaw) {
+        return Fail(error, "hevc_frame codec %u is not raw", header.codec);
+    }
+    if (size < kHevcFrameHeaderSize) {
+        return Fail(error, "hevc_frame payload is %zu bytes (expected at least %zu)", size,
+                    kHevcFrameHeaderSize);
+    }
+    const uint8_t videoCodec = payload[0];
+    const uint8_t flags = payload[1];
+    const uint16_t width = GetU16(&payload[4]);
+    const uint16_t height = GetU16(&payload[6]);
+    if (videoCodec != kVideoCodecHevc) {
+        return Fail(error, "hevc_frame video_codec %u is not supported", videoCodec);
+    }
+    if (width != config.width || height != config.height) {
+        return Fail(error, "hevc_frame %dx%d does not match config %dx%d", width, height, config.width,
+                    config.height);
+    }
+    const size_t dataLen = size - kHevcFrameHeaderSize;
+    if (dataLen == 0) {
+        return Fail(error, "hevc_frame has 0 bytes of data");
+    }
+    out->isIdr = (flags & kHevcFrameFlagIdr) != 0;
+    out->data = payload + kHevcFrameHeaderSize;
+    out->dataLen = dataLen;
+    return true;
+}
+
+void BuildClientCaps(uint32_t flags, std::vector<uint8_t>* packet) {
+    packet->assign(kHeaderSize + kClientCapsPayloadSize, 0);
+    uint8_t* p = packet->data();
+    PutU32(&p[0], kMagic);
+    p[4] = kTypeClientCaps;
+    p[5] = kCodecRaw;
+    PutU16(&p[6], 0);
+    PutU32(&p[8], static_cast<uint32_t>(kClientCapsPayloadSize));
+    PutU32(&p[12], 0);
+    PutU32(&p[kHeaderSize], flags);
+}
+
+void BuildKeyframeReq(std::vector<uint8_t>* packet) {
+    packet->assign(kHeaderSize, 0);
+    uint8_t* p = packet->data();
+    PutU32(&p[0], kMagic);
+    p[4] = kTypeKeyframeReq;
+    p[5] = kCodecRaw;
+    PutU16(&p[6], 0);
+    PutU32(&p[8], 0);
+    PutU32(&p[12], 0);
 }
 
 }  // namespace qvdp

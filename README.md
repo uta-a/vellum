@@ -87,6 +87,9 @@ Quest への転送（転送後にアプリを再起動する）:
 | `debug.vellum.recenter` | 0 | 値を変えると今向いている方向に出し直す |
 | `debug.vellum.host` | （空） | QVDP サーバーのホスト。設定すると受信モードになる |
 | `debug.vellum.port` | 9631 | QVDP サーバーのポート |
+| `debug.vellum.video` | 1 | 0 で動画デコード能力なしを宣言する（client_caps。A/B 比較用） |
+| `debug.vellum.decoder` | （空） | HEVC デコーダ名。空なら既定（AMediaCodec_createDecoderByType） |
+| `debug.vellum.probe` | （空） | `x,y` を設定すると 1 秒に 1 回その画素の RGBA を logcat に出す（デバッグ専用） |
 
 例:
 
@@ -140,11 +143,13 @@ ctest --test-dir pc/build -C Release --output-on-failure
 | `--capture [index]` | - | モニタをキャプチャして送る。index は `--list-monitors` の番号（省略時 0 = 主モニタ） |
 | `--list-monitors` | - | モニタの一覧（index、デバイス名、解像度、主モニタか）を出して終了する |
 | `--no-cursor` | - | マウスカーソルをキャプチャに描き込まない |
-| `--synthetic` | ○ | 合成パターンを送る（`--scenario idle / typing / window / full`） |
+| `--synthetic` | ○ | 合成パターンを送る（`--scenario idle / typing / window / full / burst`） |
 | `--dir <path>` | - | `<path>` の PNG をファイル名順に送る（`--width` / `--height` と同じサイズであること） |
 | `--bind <addr>` | 127.0.0.1 | 待ち受ける IPv4 アドレス |
 | `--port <n>` | 9631 | 待ち受けるポート |
 | `--fps <n>` | 10（`--capture` 時は 120） | 合成パターン・PNG では画面を調べて送る回数（毎秒）。`--capture` では送る頻度の上限（画面が変わったときだけ送る） |
+| `--video <mode>` | off | `hevc` にすると全画面を HEVC で送る実験モード（フェーズ4 段階1）。AMD GPU（AMF 対応）が必要で、非可逆になる。エンコーダの初期化に失敗した場合は可逆差分（tile_batch）のみで動く |
+| `--video-bitrate <n>` | 50 | `--video hevc` のビットレート（Mbps） |
 
 `--capture` の画面サイズはモニタの解像度で決まる（`--width` / `--height` は無視）。Quest が受け付ける
 1 辺 8192px 以下・合計 16M ピクセル以下を超える画面は送らない。解像度を変えると config を送り直し、

@@ -9,6 +9,9 @@
 
 #include "display_timing.h"
 #include "net_protocol.h"
+#include "video_sync.h"
+
+class VideoDecoder;
 
 // QVDP v1（docs/protocol.md）の受信クライアント。
 // 受信スレッドが TCP 接続・パケット解析・LZ4 展開までを行い、展開済みのタイルを保留キューに積む。
@@ -56,8 +59,27 @@ public:
     // update->tiles に残っているバッファは回収して使い回すので、同じ NetUpdate を渡し続けること
     bool TakeUpdate(NetUpdate* update);
 
+    // 今知っている config を返す（TakeUpdate と違い保留タイルは消費しない）。config 未受信なら false。
+    // レンダースレッドが動画デコーダの初期化・再初期化を判断するために使う
+    bool GetConfig(qvdp::ScreenConfig* config);
+
     // アプリ復帰（FOCUSED 復帰）時に count=0 の resend_req（全画面再送）を要求する
     void RequestFullResend();
+
+    // レンダースレッド（EGL コンテキストがカレント）から呼ぶ。decoder が config と同じ解像度で
+    // 初期化済みなら hevc_frame をそこへ渡す。nullptr なら動画デコード能力なしを宣言する
+    // （decoder が使えなくなった・destroy した・config の解像度と食い違う間はこちらを渡すこと）。
+    // このポインタの寿命は呼び出し側（main.cpp）が管理し、次に別の値を渡すまで有効であること。
+    //
+    // videoMutex_ を保持したままポインタを差し替えるので、この呼び出しが返った時点で受信スレッドは
+    // 古い decoder への QueueAccessUnit / Reset を進行中でない（呼び出し側は decoder(nullptr, 0, 0)
+    // で差し替えた後に安全に Shutdown できる）。
+    // decoder が非 null（新しく用意できた）なら、次に渡す isIdr=true を保証するため
+    // videoSync_ を IDR 待ちに戻し keyframe_req を送る（受信スレッドで行う）
+    void SetVideoDecoder(VideoDecoder* decoder, int width, int height);
+
+    // debug.vellum.video の反映。false ならデコーダがあっても能力なしを宣言する（A/B 比較用）
+    void SetVideoEnabled(bool enabled);
 
     // レンダースレッドからタイル適用の実測を渡す（統計ログ用）
     void ReportApply(size_t tiles, int64_t micros);
@@ -65,6 +87,15 @@ public:
     void ReportLatency(const NetLatency& latency);
     // レンダースレッドから毎フレームの predictedDisplayPeriod を渡す（統計ログのリフレッシュレート）
     void ReportDisplayPeriod(int64_t periodNs);
+
+    // レンダースレッドから、デコード完了した動画フレーム 1 枚ぶんの受信→デコード完了の時間を渡す
+    // （統計ログの dec / vfps 用）
+    void ReportVideoFrame(int64_t decodeMicros);
+    // レンダースレッドから表示した動画フレームの遅延を渡す（統計ログの vlatency_end / vlatency_display 用）
+    void ReportVideoLatency(const NetLatency& latency);
+    // レンダースレッド（DequeueOutputFrame）がデコーダのエラーを検出したときに呼ぶ。
+    // 受信スレッドが IDR 待ちに戻り、keyframe_req（上限つき）で復旧を試みる
+    void ReportVideoDecodeError();
 
     // 状態ログ用。いずれもレンダースレッドから呼べる
     const char* StatusText() const;
@@ -112,12 +143,23 @@ private:
     bool HandleTileHashes(const uint8_t* payload, size_t size);
     // ping を受けたら描画を待たずにこのスレッドから pong を返す
     bool HandlePing(const uint8_t* payload, size_t size, uint8_t codec);
+    // ParseHevcFrame で検証し、video_sync の判定に従ってデコーダへ渡す（または捨てて keyframe_req）。
+    // 投入が詰まっている間（背圧）は videoSync_ の計測で一定時間（kBackpressureTimeoutMicros）
+    // までリトライし、それでも詰まっていればフレームを捨てて IDR 待ちに戻る（セッション停止中に
+    // 受信スレッドの ping/pong・生存確認を長時間止めないため）。
+    // 投入を試みた（成功・失敗・デコーダ未準備・タイムアウトのいずれか）直後に batch_ack を返す
+    bool HandleHevcFrame(const qvdp::PacketHeader& header, const uint8_t* payload, size_t size);
     void PushTile(int tileX, int tileY, int width, int height, const uint8_t* bgra);
 
     // tiles はタイル番号（行優先）。空なら count=0（全画面再送）として送る
     bool SendResendRequest(const std::vector<uint32_t>& tiles);
     // レンダースレッドから積まれた全画面再送要求を送る。送信に失敗したら false
     bool FlushRequests();
+    // capsDirty_ が立っていれば、今の config・デコーダの状態から求めた client_caps を送る
+    // （前回送った値と同じなら送らない）。送信に失敗したら false
+    bool SendClientCapsIfNeeded();
+    // video_sync が許すなら keyframe_req を送る。送らなくてよい・送れた場合は true
+    bool SendKeyframeReqIfAllowed();
 
     // 1 読み取り可能 / 0 待機継続 / -1 中断（停止・接続先変更・ソケットエラー）
     int WaitReadable();
@@ -164,6 +206,38 @@ private:
     // いま処理しているパケットを読み終えた時刻。PushTile がタイルに付ける
     int64_t packetReceivedMicros_ = 0;
 
+    // 動画モード（hevc_frame）。IDR 待ち・keyframe_req の送信間隔は受信スレッドだけが触るので
+    // video_sync_ 自体は排他不要（VideoSync は非スレッドセーフ）
+    VideoSync videoSync_;
+    // 直前に ParseConfig できた config の flags。config == config_（画面構成が同じ）でも
+    // flags だけ変わることがあるので、config_ の代わりにこれで変化を検知する
+    uint16_t lastConfigFlags_ = 0;
+    // client_caps を送り直すべきかどうか。config の変化・デコーダの状態変化のたびに立てる
+    std::atomic<bool> capsDirty_{true};
+    bool capsSentValid_ = false;
+    bool configSeenThisSession_ = false;  // この接続で config を受けたか（受信スレッドだけが触る）
+    uint32_t capsSentValue_ = 0;
+
+    // レンダースレッドから渡される動画デコーダ。Init/Shutdown はレンダースレッド（EGL コンテキスト）が
+    // 行うが、QueueAccessUnit と Reset は受信スレッドから呼ぶ。
+    // videoMutex_ は「decoder の使用」（QueueAccessUnit・Reset の呼び出し区間そのもの）と
+    // ポインタの差し替え（SetVideoDecoder）を排他する。受信スレッドは videoMutex_ を保持したまま
+    // ポインタを読んで decoder を呼ぶので、SetVideoDecoder(nullptr, 0, 0) が返った時点で
+    // 古い decoder は使用中でないことが保証される（呼び出し側はその後に安全に Shutdown できる）
+    std::mutex videoMutex_;
+    VideoDecoder* videoDecoder_ = nullptr;
+    int videoDecoderWidth_ = 0;
+    int videoDecoderHeight_ = 0;
+    bool videoEnabled_ = true;  // debug.vellum.video（既定 1）
+
+    // レンダースレッドが DequeueOutputFrame のエラーを検出したときに立てる。
+    // 受信スレッドが FlushRequests で拾い、videoSync_ を IDR 待ちへ戻して keyframe_req を送る
+    std::atomic<bool> videoDecodeErrorPending_{false};
+    // SetVideoDecoder で非 null のデコーダが新たに登録されたときに立てる。
+    // 受信スレッドが FlushRequests で拾い、videoSync_ を IDR 待ちへ戻して keyframe_req を送る
+    // （新しいデコーダは次の入力が isIdr=true であることを前提とするため）
+    std::atomic<bool> videoDecoderChangedPending_{false};
+
     // 保留タイルキュー。受信スレッドが積み、レンダースレッドが TakeUpdate で取り出す
     std::mutex queueMutex_;
     bool hasConfig_ = false;
@@ -182,6 +256,12 @@ private:
     std::atomic<int64_t> displayPeriodNs_{0};
     std::mutex latencyMutex_;
     NetLatency latency_;
+    // 動画（vfps / dec / vlatency_end / vlatency_display）。tile と同じ考え方で、
+    // レンダースレッドが ReportVideoFrame / ReportVideoLatency で渡し、LogStats が集計する
+    std::atomic<uint64_t> decodedVideoFrames_{0};
+    std::atomic<int64_t> videoDecodeMicrosSum_{0};
+    std::mutex videoLatencyMutex_;
+    NetLatency videoLatency_;
     uint64_t statsTiles_ = 0;
     uint64_t statsBytes_ = 0;
     uint64_t statsPingBytes_ = 0;  // ping のぶん。ping だけの秒は「何も動いていない」とみなす

@@ -55,14 +55,14 @@ std::vector<uint8_t> MakeHeaderBytes(uint8_t type, uint8_t codec, uint32_t paylo
 }
 
 std::vector<uint8_t> MakeConfigPayload(uint16_t width, uint16_t height, uint16_t tileSize,
-                                       uint16_t tilesX, uint16_t tilesY) {
+                                       uint16_t tilesX, uint16_t tilesY, uint16_t flags = 0) {
     std::vector<uint8_t> payload;
     AppendU16(&payload, width);
     AppendU16(&payload, height);
     AppendU16(&payload, tileSize);
     AppendU16(&payload, tilesX);
     AppendU16(&payload, tilesY);
-    AppendU16(&payload, 0);  // reserved
+    AppendU16(&payload, flags);
     return payload;
 }
 
@@ -260,6 +260,18 @@ void TestConfig() {
     // 総ピクセル数の上限（16M px）。8192x8192 は超える
     const std::vector<uint8_t> big = MakeConfigPayload(8192, 8192, 64, 128, 128);
     AssertRejected(ParseConfig(big.data(), big.size(), 0, 0, &config, &error), error, "pixel limit");
+
+    // flags（bit0: サーバーが hevc_frame を送れる）を読み取る
+    const std::vector<uint8_t> withFlags =
+        MakeConfigPayload(kWidth, kHeight, kTileSize, kTilesX, kTilesY, kConfigFlagHevcCapable);
+    assert(ParseConfig(withFlags.data(), withFlags.size(), 0, 0, &config, &error));
+    assert(config.flags == kConfigFlagHevcCapable);
+
+    // flags だけが違う config は画面構成の同一判定に含めない
+    ScreenConfig withoutFlags = MakeConfig();
+    assert(withoutFlags.flags == 0);
+    assert(config == withoutFlags);
+    assert(!(config != withoutFlags));
 }
 
 void TestTileBatchRoundTrip() {
@@ -582,6 +594,110 @@ void TestBatchAck() {
     assert(GetU16(reused.data() + kHeaderSize + 2) == 0);
 }
 
+std::vector<uint8_t> MakeHevcFramePayload(uint8_t videoCodec, uint8_t flags, uint16_t width,
+                                          uint16_t height, const std::vector<uint8_t>& data) {
+    std::vector<uint8_t> payload;
+    payload.push_back(videoCodec);
+    payload.push_back(flags);
+    AppendU16(&payload, 0);  // reserved
+    AppendU16(&payload, width);
+    AppendU16(&payload, height);
+    payload.insert(payload.end(), data.begin(), data.end());
+    return payload;
+}
+
+void TestHevcFrame() {
+    std::string error;
+    const ScreenConfig config = MakeConfig();
+    PacketHeader header;
+    header.type = kTypeHevcFrame;
+    header.codec = kCodecRaw;
+
+    const std::vector<uint8_t> data = {0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0c, 0xab};
+    const std::vector<uint8_t> idrPayload =
+        MakeHevcFramePayload(kVideoCodecHevc, kHevcFrameFlagIdr,
+                             static_cast<uint16_t>(config.width), static_cast<uint16_t>(config.height), data);
+
+    HevcFrame frame;
+    assert(ParseHevcFrame(header, idrPayload.data(), idrPayload.size(), config, &frame, &error));
+    assert(frame.isIdr);
+    assert(frame.dataLen == data.size());
+    assert(std::memcmp(frame.data, data.data(), data.size()) == 0);
+
+    // flags のbit0 が立っていなければ IDR ではない
+    const std::vector<uint8_t> nonIdrPayload = MakeHevcFramePayload(
+        kVideoCodecHevc, 0, static_cast<uint16_t>(config.width), static_cast<uint16_t>(config.height), data);
+    assert(ParseHevcFrame(header, nonIdrPayload.data(), nonIdrPayload.size(), config, &frame, &error));
+    assert(!frame.isIdr);
+
+    // ヘッダの codec が raw 以外なら拒否
+    PacketHeader lz4Header = header;
+    lz4Header.codec = kCodecLz4;
+    AssertRejected(
+        ParseHevcFrame(lz4Header, idrPayload.data(), idrPayload.size(), config, &frame, &error), error,
+        "hevc_frame codec 1 is not raw");
+
+    // payload が 8 バイト未満（固定部に届かない）
+    AssertRejected(ParseHevcFrame(header, idrPayload.data(), 7, config, &frame, &error), error,
+                   "expected at least 8");
+
+    // video_codec が 1 以外
+    std::vector<uint8_t> badCodec = idrPayload;
+    badCodec[0] = 0;
+    AssertRejected(ParseHevcFrame(header, badCodec.data(), badCodec.size(), config, &frame, &error), error,
+                   "video_codec 0 is not supported");
+
+    // width が config と不一致
+    std::vector<uint8_t> badWidth = idrPayload;
+    badWidth[4] = static_cast<uint8_t>((config.width + 1) & 0xff);
+    badWidth[5] = static_cast<uint8_t>((config.width + 1) >> 8);
+    AssertRejected(ParseHevcFrame(header, badWidth.data(), badWidth.size(), config, &frame, &error), error,
+                   "does not match config");
+
+    // height が config と不一致
+    std::vector<uint8_t> badHeight = idrPayload;
+    badHeight[6] = static_cast<uint8_t>((config.height + 1) & 0xff);
+    badHeight[7] = static_cast<uint8_t>((config.height + 1) >> 8);
+    AssertRejected(ParseHevcFrame(header, badHeight.data(), badHeight.size(), config, &frame, &error),
+                   error, "does not match config");
+
+    // data が 0 バイト（payload がちょうど 8 バイト）
+    const std::vector<uint8_t> noData =
+        MakeHevcFramePayload(kVideoCodecHevc, kHevcFrameFlagIdr, static_cast<uint16_t>(config.width),
+                             static_cast<uint16_t>(config.height), {});
+    assert(noData.size() == kHevcFrameHeaderSize);
+    AssertRejected(ParseHevcFrame(header, noData.data(), noData.size(), config, &frame, &error), error,
+                   "0 bytes of data");
+}
+
+void TestBuildClientCapsAndKeyframeReq() {
+    std::string error;
+    std::vector<uint8_t> packet;
+    PacketHeader header;
+
+    BuildClientCaps(kClientCapsHevcDecode, &packet);
+    assert(packet.size() == kHeaderSize + kClientCapsPayloadSize);
+    assert(ParseHeader(packet.data(), packet.size(), &header, &error));
+    assert(header.type == kTypeClientCaps);
+    assert(header.codec == kCodecRaw);
+    assert(header.frameSeq == 0);
+    assert(header.payloadLen == kClientCapsPayloadSize);
+    assert(header.screenId == 0);
+    assert(GetU32(packet.data() + kHeaderSize) == kClientCapsHevcDecode);
+
+    BuildClientCaps(0, &packet);
+    assert(GetU32(packet.data() + kHeaderSize) == 0);
+
+    BuildKeyframeReq(&packet);
+    assert(packet.size() == kHeaderSize);
+    assert(ParseHeader(packet.data(), packet.size(), &header, &error));
+    assert(header.type == kTypeKeyframeReq);
+    assert(header.codec == kCodecRaw);
+    assert(header.frameSeq == 0);
+    assert(header.payloadLen == 0);
+    assert(header.screenId == 0);
+}
+
 }  // namespace
 
 int main() {
@@ -595,6 +711,8 @@ int main() {
     TestBuildResendReq();
     TestPingPong();
     TestBatchAck();
+    TestHevcFrame();
+    TestBuildClientCapsAndKeyframeReq();
     std::printf("test_net_protocol: ok\n");
     return 0;
 }

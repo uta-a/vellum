@@ -17,6 +17,7 @@
 
 #include "log.h"
 #include "third_party/lz4.h"
+#include "video_decoder.h"
 
 namespace {
 
@@ -34,6 +35,9 @@ constexpr int64_t kSendDeadlineMs = 2000;
 constexpr int64_t kStatsIntervalMs = 1000;
 // 相手が落ちている間、1 秒ごとの接続失敗ログで logcat を埋めないよう間引く
 constexpr uint64_t kConnectFailureLogInterval = 30;
+// VideoDecoder::QueueAccessUnit の 1 回あたりの待ち。mutex_ で入出力を直列化しているクラスなので
+// 短く保ち、レンダースレッドの DequeueOutputFrame を長く止めない（video_decoder.h の前提）
+constexpr int kDecoderQueueTimeoutUs = 5000;
 
 int64_t NowMs() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -147,8 +151,46 @@ bool NetClient::TakeUpdate(NetUpdate* update) {
     return true;
 }
 
+bool NetClient::GetConfig(qvdp::ScreenConfig* config) {
+    std::lock_guard<std::mutex> lock(queueMutex_);
+    if (!hasConfig_) {
+        return false;
+    }
+    *config = queuedConfig_;
+    return true;
+}
+
 void NetClient::RequestFullResend() {
     fullResendRequested_.store(true, std::memory_order_relaxed);
+    Wake();
+}
+
+void NetClient::SetVideoDecoder(VideoDecoder* decoder, int width, int height) {
+    {
+        std::lock_guard<std::mutex> lock(videoMutex_);
+        videoDecoder_ = decoder;
+        videoDecoderWidth_ = width;
+        videoDecoderHeight_ = height;
+    }
+    // デコーダの用意ができた・使えなくなった・解像度が変わったので、client_caps を再評価する
+    capsDirty_.store(true, std::memory_order_relaxed);
+    if (decoder != nullptr) {
+        // 新しく用意されたデコーダは、次に渡すアクセスユニットが isIdr=true であることを前提とする
+        // （video_decoder.h の契約）。videoSync_ を IDR 待ちに戻して keyframe_req を送る
+        videoDecoderChangedPending_.store(true, std::memory_order_relaxed);
+    }
+    Wake();
+}
+
+void NetClient::SetVideoEnabled(bool enabled) {
+    {
+        std::lock_guard<std::mutex> lock(videoMutex_);
+        if (videoEnabled_ == enabled) {
+            return;
+        }
+        videoEnabled_ = enabled;
+    }
+    capsDirty_.store(true, std::memory_order_relaxed);
     Wake();
 }
 
@@ -167,6 +209,24 @@ void NetClient::ReportLatency(const NetLatency& latency) {
 
 void NetClient::ReportDisplayPeriod(int64_t periodNs) {
     displayPeriodNs_.store(periodNs, std::memory_order_relaxed);
+}
+
+void NetClient::ReportVideoFrame(int64_t decodeMicros) {
+    decodedVideoFrames_.fetch_add(1, std::memory_order_relaxed);
+    videoDecodeMicrosSum_.fetch_add(decodeMicros < 0 ? 0 : decodeMicros, std::memory_order_relaxed);
+}
+
+void NetClient::ReportVideoLatency(const NetLatency& latency) {
+    if (latency.tiles == 0) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(videoLatencyMutex_);
+    videoLatency_.Merge(latency);
+}
+
+void NetClient::ReportVideoDecodeError() {
+    videoDecodeErrorPending_.store(true, std::memory_order_relaxed);
+    Wake();
 }
 
 const char* NetClient::StatusText() const {
@@ -438,6 +498,25 @@ bool NetClient::FlushRequests() {
     if (socket_ < 0) {
         return true;
     }
+    if (!SendClientCapsIfNeeded()) {
+        return false;
+    }
+    // レンダースレッド（DequeueOutputFrame）がデコーダのエラーを検出し、Reset した後に伝える。
+    // 入力側（QueueAccessUnit）のエラーは HandleHevcFrame が直接処理するので、ここでは出力側だけ
+    if (videoDecodeErrorPending_.exchange(false, std::memory_order_relaxed)) {
+        videoSync_.Reset();
+        if (!SendKeyframeReqIfAllowed()) {
+            return false;
+        }
+    }
+    // レンダースレッド（SetVideoDecoder）が新しいデコーダを用意した直後に伝える。
+    // そのデコーダへの最初の入力は isIdr=true である必要があるので、IDR 待ちに戻る
+    if (videoDecoderChangedPending_.exchange(false, std::memory_order_relaxed)) {
+        videoSync_.Reset();
+        if (!SendKeyframeReqIfAllowed()) {
+            return false;
+        }
+    }
     if (!fullResendRequested_.exchange(false, std::memory_order_relaxed)) {
         return true;
     }
@@ -447,6 +526,56 @@ bool NetClient::FlushRequests() {
     // 送れなかった要求は繋ぎ直した後にもう一度送る（要求を落としたまま回り続けない）
     fullResendRequested_.store(true, std::memory_order_relaxed);
     return false;
+}
+
+bool NetClient::SendClientCapsIfNeeded() {
+    if (!capsDirty_.exchange(false, std::memory_order_relaxed)) {
+        return true;
+    }
+    // config のflags bit0（サーバーが hevc_frame を送れる）を見たときだけ送る。
+    // 立っていないサーバーは無視するとはいえ、送る意味が無いので送らない
+    // configValid_ は前の接続の config でも立っているので、この接続で config を受けるまでは送らない
+    // （サーバーは config を送る前に届いた client_caps を、flags を立てる前のものとして無視する）
+    if (!configSeenThisSession_ || !configValid_ ||
+        (config_.flags & qvdp::kConfigFlagHevcCapable) == 0) {
+        return true;
+    }
+
+    bool decoderReady = false;
+    bool videoEnabled = true;
+    {
+        std::lock_guard<std::mutex> lock(videoMutex_);
+        decoderReady = videoDecoder_ != nullptr && videoDecoderWidth_ == config_.width &&
+                      videoDecoderHeight_ == config_.height;
+        videoEnabled = videoEnabled_;
+    }
+    const uint32_t desired = (decoderReady && videoEnabled) ? qvdp::kClientCapsHevcDecode : 0;
+    if (capsSentValid_ && capsSentValue_ == desired) {
+        return true;
+    }
+
+    qvdp::BuildClientCaps(desired, &sendScratch_);
+    if (!SendExact(sendScratch_.data(), sendScratch_.size())) {
+        // 送れなかった値は繋ぎ直した後にもう一度送る（能力の通知を落としたまま回り続けない）
+        capsDirty_.store(true, std::memory_order_relaxed);
+        return false;
+    }
+    capsSentValid_ = true;
+    capsSentValue_ = desired;
+    LOGI("client_caps sent: hevc_decode=%d", desired != 0);
+    return true;
+}
+
+bool NetClient::SendKeyframeReqIfAllowed() {
+    if (!videoSync_.ShouldRequestKeyframe(NowMicros())) {
+        return true;
+    }
+    qvdp::BuildKeyframeReq(&sendScratch_);
+    if (!SendExact(sendScratch_.data(), sendScratch_.size())) {
+        return false;
+    }
+    LOGI("keyframe_req sent");
+    return true;
 }
 
 bool NetClient::SendResendRequest(const std::vector<uint32_t>& tiles) {
@@ -460,6 +589,12 @@ bool NetClient::SendResendRequest(const std::vector<uint32_t>& tiles) {
 }
 
 void NetClient::RunSession() {
+    // 接続直後は IDR 待ちに戻る（docs/protocol.md 同期規則）。client_caps も繋ぎ直すたびに送り直す
+    // （サーバーは前の接続で受け取った値を覚えていない）
+    videoSync_.Reset();
+    capsSentValid_ = false;
+    configSeenThisSession_ = false;
+    capsDirty_.store(true, std::memory_order_relaxed);
     // 復帰直後に接続した場合でも、最初の tile_batch を待たずにキーフレームを要求できるようにする
     if (!FlushRequests()) {
         return;
@@ -503,8 +638,11 @@ void NetClient::RunSession() {
                 statsPingBytes_ += qvdp::kHeaderSize + header.payloadLen;
                 ok = HandlePing(payload_.data(), payload_.size(), header.codec);
                 break;
+            case qvdp::kTypeHevcFrame:
+                ok = HandleHevcFrame(header, payload_.data(), payload_.size());
+                break;
             default:
-                // hevc_frame（フェーズ4）や将来の型は読み飛ばす。payload は上限内なので安全
+                // 将来の型は読み飛ばす。payload は上限内なので安全
                 LOGW("ignoring packet type %u (%s) with %u bytes", header.type, TypeName(header.type),
                      header.payloadLen);
                 break;
@@ -521,9 +659,20 @@ bool NetClient::HandleConfig(const uint8_t* payload, size_t size) {
         LOGE("%s; dropping the connection", error_.c_str());
         return false;
     }
+    // flags（サーバーが hevc_frame を送れるか）は画面構成の同一判定に含めないので、
+    // 構成が同じでも変わることがある。client_caps の再評価はここで必ず捉える
+    if (config.flags != lastConfigFlags_ || !configSeenThisSession_) {
+        lastConfigFlags_ = config.flags;
+        capsDirty_.store(true, std::memory_order_relaxed);
+    }
+    configSeenThisSession_ = true;
+
     // 同じ内容の config は無視する。再接続のたびに作り直すと画面が一瞬黒くなるうえ、
     // サーバーが config を連投してきた場合に swapchain の作り直しが止まらなくなる
     if (configValid_ && config == config_) {
+        config_.flags = config.flags;
+        std::lock_guard<std::mutex> lock(queueMutex_);
+        queuedConfig_.flags = config.flags;
         return true;
     }
 
@@ -533,6 +682,8 @@ bool NetClient::HandleConfig(const uint8_t* payload, size_t size) {
     tileHashes_.assign(tileCount, 0);
     tileValid_.assign(tileCount, 0);
     scratch_.assign(static_cast<size_t>(config.tileSize) * config.tileSize * 4, 0);
+    // 画面構成が変わったので、動画モードも IDR 待ちに戻る（docs/protocol.md 同期規則）
+    videoSync_.Reset();
 
     {
         std::lock_guard<std::mutex> lock(queueMutex_);
@@ -547,8 +698,9 @@ bool NetClient::HandleConfig(const uint8_t* payload, size_t size) {
         pending_.clear();
         pendingSlot_.assign(tileCount, -1);
     }
-    LOGI("config: %dx%d tile=%d tiles=%dx%d (seq=%llu)", config.width, config.height, config.tileSize,
-         config.tilesX, config.tilesY, static_cast<unsigned long long>(configSeq_));
+    LOGI("config: %dx%d tile=%d tiles=%dx%d flags=0x%x (seq=%llu)", config.width, config.height,
+         config.tileSize, config.tilesX, config.tilesY, config.flags,
+         static_cast<unsigned long long>(configSeq_));
     return true;
 }
 
@@ -635,6 +787,125 @@ bool NetClient::HandlePing(const uint8_t* payload, size_t size, uint8_t codec) {
     return true;
 }
 
+bool NetClient::HandleHevcFrame(const qvdp::PacketHeader& header, const uint8_t* payload, size_t size) {
+    if (!configValid_) {
+        LOGE("hevc_frame before config; dropping the connection");
+        return false;
+    }
+    qvdp::HevcFrame frame;
+    if (!qvdp::ParseHevcFrame(header, payload, size, config_, &frame, &error_)) {
+        LOGE("%s; dropping the connection", error_.c_str());
+        return false;
+    }
+
+    // decoder の有無は videoSync_ の状態を変える前に確かめる（AcceptFrame は waitingForIdr_ を
+    // 更新してしまうので、デコーダが無いフレームには適用しない。デコードできず捨てるフレームで
+    // IDR 待ちを外してしまうと、後でデコーダが用意できたときに非 IDR フレームを先頭として渡す
+    // ことになり video_decoder.h の契約に違反する）
+    bool hasDecoderNow = false;
+    {
+        std::lock_guard<std::mutex> lock(videoMutex_);
+        hasDecoderNow = videoDecoder_ != nullptr && videoDecoderWidth_ == config_.width &&
+                       videoDecoderHeight_ == config_.height;
+    }
+
+    if (!hasDecoderNow) {
+        // client_caps を送っていない・送り直す前・decoder の差し替え中などの短い過渡期以外は
+        // 来ないはずだが、来た場合はデコードできないので捨てる（batch_ack は返す）
+        LOGW("hevc_frame received but no video decoder is ready; dropping the frame");
+    } else if (!videoSync_.AcceptFrame(frame.isIdr)) {
+        // IDR 待ちの間に IDR 以外を受けた。捨てて keyframe_req を検討する
+        if (!SendKeyframeReqIfAllowed()) {
+            return false;
+        }
+    } else {
+        // decoder の取得（ポインタの読み出し）と QueueAccessUnit の呼び出しは videoMutex_ を
+        // 保持したまま行う。これにより SetVideoDecoder(nullptr, 0, 0) が videoMutex_ を取れた
+        // 時点で、この呼び出しが進行中でないことが保証される（main.cpp は decoder.Shutdown() の
+        // 前に必ず SetVideoDecoder(nullptr, 0, 0) を呼ぶ）。
+        // 投入が詰まっている間（背圧）は受信スレッドで待つが、1 回ごとにロックを取り直して
+        // ポインタを読み直し、null になっていたら（decoder の差し替え中）このフレームを捨てる。
+        // その間 batch_ack を返さないことでサーバー側に背圧をかける（docs/protocol.md）が、
+        // 詰まったまま kBackpressureTimeoutMicros（video_sync.h、200ms 目安）を過ぎたら諦めて
+        // フレームを捨て、IDR 待ちに戻って keyframe_req を送る。これでセッション停止中などに
+        // 受信スレッドが ping/pong・生存確認（tile_hashes 等）を長時間止めないようにする
+        std::string decodeError;
+        bool queued = false;
+        bool hasDecoder = false;
+        bool timedOut = false;
+        videoSync_.BeginBackpressure(NowMicros());
+        for (;;) {
+            bool backpressure = false;
+            {
+                std::lock_guard<std::mutex> lock(videoMutex_);
+                VideoDecoder* decoder = (videoDecoder_ != nullptr && videoDecoderWidth_ == config_.width &&
+                                         videoDecoderHeight_ == config_.height)
+                                            ? videoDecoder_
+                                            : nullptr;
+                if (decoder == nullptr) {
+                    hasDecoder = false;
+                    break;
+                }
+                hasDecoder = true;
+                queued = decoder->QueueAccessUnit(frame.data, frame.dataLen, packetReceivedMicros_,
+                                                  frame.isIdr, kDecoderQueueTimeoutUs, &decodeError);
+                backpressure = !queued && decodeError.empty();
+            }
+            if (!backpressure) {
+                break;
+            }
+            if (Aborted()) {
+                return false;
+            }
+            if (videoSync_.BackpressureTimedOut(NowMicros())) {
+                timedOut = true;
+                break;
+            }
+        }
+        videoSync_.EndBackpressure();
+
+        if (!hasDecoder) {
+            // 背圧の途中でデコーダが差し替えられた（もう使われていない）。捨てて keyframe_req は
+            // 出さない。差し替え後の新デコーダは videoDecoderChangedPending_ 側で IDR 待ちに戻る
+            LOGW("hevc_frame: video decoder was replaced while queuing; dropping the frame");
+        } else if (timedOut) {
+            LOGW("video_decoder: input stalled; dropping the frame");
+            videoSync_.Reset();
+            if (!SendKeyframeReqIfAllowed()) {
+                return false;
+            }
+        } else if (!queued) {
+            // 本物のデコーダエラー。作り直して IDR 待ちに戻り、keyframe_req で復旧を試みる。
+            // Reset も videoMutex_ を保持したまま呼ぶ（QueueAccessUnit と同じ理由）。この間に
+            // decoder が差し替えられていたら（もう使われていないので）何もしない
+            LOGW("video_decoder: %s; resetting", decodeError.c_str());
+            {
+                std::lock_guard<std::mutex> lock(videoMutex_);
+                if (videoDecoder_ != nullptr && videoDecoderWidth_ == config_.width &&
+                    videoDecoderHeight_ == config_.height) {
+                    std::string resetError;
+                    if (!videoDecoder_->Reset(&resetError)) {
+                        LOGE("video_decoder: reset failed: %s", resetError.c_str());
+                    }
+                }
+            }
+            videoSync_.Reset();
+            if (!SendKeyframeReqIfAllowed()) {
+                return false;
+            }
+        }
+    }
+
+    // デコーダへの投入を試みた（成功・失敗・デコーダ未準備・タイムアウトのいずれか）直後に返す。
+    // デコード完了は待たない
+    qvdp::BuildBatchAck(header.frameSeq, &sendScratch_);
+    if (!SendExact(sendScratch_.data(), sendScratch_.size())) {
+        return false;
+    }
+    ++statsAcks_;
+    return true;
+}
+
 void NetClient::PushTile(int tileX, int tileY, int width, int height, const uint8_t* bgra) {
     std::lock_guard<std::mutex> lock(queueMutex_);
     const size_t index = static_cast<size_t>(tileY) * config_.tilesX + tileX;
@@ -695,8 +966,14 @@ void NetClient::LogStats(bool reset) {
         statsRxQueueMax_ = 0;
         appliedTiles_.exchange(0, std::memory_order_relaxed);
         applyMicros_.exchange(0, std::memory_order_relaxed);
-        std::lock_guard<std::mutex> lock(latencyMutex_);
-        latency_ = NetLatency();
+        decodedVideoFrames_.exchange(0, std::memory_order_relaxed);
+        videoDecodeMicrosSum_.exchange(0, std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> lock(latencyMutex_);
+            latency_ = NetLatency();
+        }
+        std::lock_guard<std::mutex> lock(videoLatencyMutex_);
+        videoLatency_ = NetLatency();
         return;
     }
     if (now < nextStatsLogMs_) {
@@ -712,8 +989,17 @@ void NetClient::LogStats(bool reset) {
         latency = latency_;
         latency_ = NetLatency();
     }
+    const uint64_t videoFrames = decodedVideoFrames_.exchange(0, std::memory_order_relaxed);
+    const int64_t videoDecodeMicros = videoDecodeMicrosSum_.exchange(0, std::memory_order_relaxed);
+    NetLatency videoLatency;
+    {
+        std::lock_guard<std::mutex> lock(videoLatencyMutex_);
+        videoLatency = videoLatency_;
+        videoLatency_ = NetLatency();
+    }
     // 何も動いていない間はログを埋めない（1 秒ごとの ping だけでは出さない）
-    if (statsTiles_ == 0 && statsBytes_ == statsPingBytes_ && applied == 0 && latency.tiles == 0) {
+    if (statsTiles_ == 0 && statsBytes_ == statsPingBytes_ && applied == 0 && latency.tiles == 0 &&
+        videoFrames == 0) {
         statsBytes_ = 0;
         statsPingBytes_ = 0;
         statsPongs_ = 0;
@@ -736,18 +1022,38 @@ void NetClient::LogStats(bool reset) {
                      static_cast<double>(latency.displayMaxMicros) / 1000.0);
         }
     }
+    // vfps はデコード完了した動画フレーム数（毎秒）、dec は受信からデコード完了までの平均。
+    // vlatency_end / vlatency_display は latency_end / latency_display と同じ定義を動画フレームに適用したもの
+    char videoText[192] = "";
+    if (videoFrames > 0) {
+        const double decAverageMs =
+            static_cast<double>(videoDecodeMicros) / static_cast<double>(videoFrames) / 1000.0;
+        int length = snprintf(videoText, sizeof(videoText), " vfps=%llu dec=%.1fms",
+                              static_cast<unsigned long long>(videoFrames), decAverageMs);
+        if (videoLatency.tiles > 0 && length > 0 && static_cast<size_t>(length) < sizeof(videoText)) {
+            length += snprintf(videoText + length, sizeof(videoText) - static_cast<size_t>(length),
+                               " vlatency_end=%.1f/%.1fms", videoLatency.EndAverageMs(),
+                               static_cast<double>(videoLatency.endMaxMicros) / 1000.0);
+            if (videoLatency.displayTiles > 0 && length > 0 &&
+                static_cast<size_t>(length) < sizeof(videoText)) {
+                snprintf(videoText + length, sizeof(videoText) - static_cast<size_t>(length),
+                         " vlatency_display=%.1f/%.1fms", videoLatency.DisplayAverageMs(),
+                         static_cast<double>(videoLatency.displayMaxMicros) / 1000.0);
+            }
+        }
+    }
     const int64_t periodNs = displayPeriodNs_.load(std::memory_order_relaxed);
     const double refreshHz = periodNs > 0 ? 1e9 / static_cast<double>(periodNs) : 0.0;
 
     // tile_cpu は展開・ハッシュ・RGBA 変換（受信スレッド）、apply は GL へのアップロード（レンダースレッド）。
     // rxq_max はパケットを読み終えた時点でカーネルに残っていた未読バイト数の最大（追いつけていれば 0 付近）。
-    // acks は返した batch_ack の数（受け取った tile_batch のパケット数と同じ）
-    LOGI("net: tiles=%llu/s bytes=%llu/s (%.2fMbps) tile_cpu=%.2fms apply=%.2fms/%llu tiles %s "
+    // acks は返した batch_ack の数（受け取った tile_batch・hevc_frame のパケット数と同じ）
+    LOGI("net: tiles=%llu/s bytes=%llu/s (%.2fMbps) tile_cpu=%.2fms apply=%.2fms/%llu tiles %s%s "
          "refresh=%.1fHz rxq_max=%lluKB pongs=%llu acks=%llu reconnect_attempts=%llu",
          static_cast<unsigned long long>(statsTiles_), static_cast<unsigned long long>(statsBytes_),
          static_cast<double>(statsBytes_) * 8.0 / 1e6, static_cast<double>(statsTileMicros_) / 1000.0,
          static_cast<double>(applyMicros) / 1000.0, static_cast<unsigned long long>(applied), latencyText,
-         refreshHz, static_cast<unsigned long long>(statsRxQueueMax_ / 1024),
+         videoText, refreshHz, static_cast<unsigned long long>(statsRxQueueMax_ / 1024),
          static_cast<unsigned long long>(statsPongs_), static_cast<unsigned long long>(statsAcks_),
          static_cast<unsigned long long>(reconnectAttempts_.load(std::memory_order_relaxed)));
     statsTiles_ = 0;

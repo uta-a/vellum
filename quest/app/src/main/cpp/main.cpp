@@ -7,6 +7,7 @@
 #include "log.h"
 #include "net_client.h"
 #include "params.h"
+#include "video_decoder.h"
 #include "xr_context.h"
 
 namespace {
@@ -46,6 +47,71 @@ size_t WrapIndex(long value, size_t count) {
     return static_cast<size_t>(((value % n) + n) % n);
 }
 
+// HEVC デコーダの状態。Init/Shutdown は EGL コンテキストがカレントなこのスレッド（android_main）から行う
+struct VideoDecoderState {
+    VideoDecoder decoder;
+    bool ready = false;
+    int width = 0;
+    int height = 0;
+    // 直前に Init が失敗した解像度。毎フレーム再試行してログを溢れさせないようにする
+    int failedWidth = 0;
+    int failedHeight = 0;
+};
+
+// net が伝える config（flags のサーバー側 hevc 対応と width/height）と debug.vellum.video を見て、
+// 動画デコーダの初期化・再初期化・破棄を判断する。準備できたデコーダは net に渡し、
+// 受信スレッドが hevc_frame をそのまま QueueAccessUnit できるようにする
+void UpdateVideoDecoder(JNIEnv* env, NetClient* net, const Params& params, bool netMode,
+                        VideoDecoderState* state) {
+    net->SetVideoEnabled(params.video != 0);
+
+    qvdp::ScreenConfig config;
+    const bool wantDecoder = netMode && params.video != 0 && net->GetConfig(&config) &&
+                             (config.flags & qvdp::kConfigFlagHevcCapable) != 0;
+
+    if (!wantDecoder) {
+        if (state->ready) {
+            LOGI("video decoder shutdown (video mode not wanted)");
+            // 受信スレッドが decoder を使い切っていることを保証してから Shutdown する
+            // （net_client.cpp: SetVideoDecoder(nullptr) は videoMutex_ を取ってポインタを
+            // クリアするので、これが返った時点で QueueAccessUnit/Reset の呼び出しは進行中でない）
+            net->SetVideoDecoder(nullptr, 0, 0);
+            state->decoder.Shutdown();
+            state->ready = false;
+        }
+        return;
+    }
+
+    if (state->ready && (state->width != config.width || state->height != config.height)) {
+        LOGI("video decoder reinit: %dx%d -> %dx%d", state->width, state->height, config.width,
+             config.height);
+        net->SetVideoDecoder(nullptr, 0, 0);
+        state->decoder.Shutdown();
+        state->ready = false;
+    }
+    if (state->ready) {
+        return;
+    }
+    if (config.width == state->failedWidth && config.height == state->failedHeight) {
+        return;
+    }
+
+    std::string error;
+    if (!state->decoder.Init(env, config.width, config.height, params.decoder, &error)) {
+        LOGE("video decoder init failed: %s; staying on tile_batch", error.c_str());
+        state->failedWidth = config.width;
+        state->failedHeight = config.height;
+        return;
+    }
+    state->ready = true;
+    state->width = config.width;
+    state->height = config.height;
+    state->failedWidth = 0;
+    state->failedHeight = 0;
+    net->SetVideoDecoder(&state->decoder, state->width, state->height);
+    LOGI("video decoder ready: %dx%d", state->width, state->height);
+}
+
 // 比較記録用に、現在の全状態を 1 行で出す
 void LogState(const char* reason, const Params& params, size_t imageIndex, const LayerViewer& viewer,
               const XrContext& xr, const NetClient& net) {
@@ -81,6 +147,7 @@ void android_main(android_app* app) {
     LayerViewer viewer;
     ControllerInput controller;
     NetClient net;
+    VideoDecoderState videoDecoderState;
 
     bool initialized = xr.Init(app);
     if (initialized) {
@@ -111,6 +178,7 @@ void android_main(android_app* app) {
     if (initialized) {
         net.SetEndpoint(params.host, params.port);
         xr.RequestRefreshRate(params.refresh);
+        viewer.SetProbe(params.probe);
         LogState("start", params, imageIndex, viewer, xr, net);
     }
     auto nextParamsPoll = std::chrono::steady_clock::now() + kParamsPollInterval;
@@ -186,10 +254,14 @@ void android_main(android_app* app) {
                 params = latest;
                 net.SetEndpoint(params.host, params.port);
                 xr.RequestRefreshRate(params.refresh);
+                viewer.SetProbe(params.probe);
                 stateChanged = true;
             }
         }
         const bool netMode = !params.host.empty() && net.Available();
+        // config（サーバーの hevc 対応・解像度）と debug.vellum.video に合わせてデコーダを用意する。
+        // Init/Shutdown は EGL コンテキストがカレントなこのスレッドから行う必要がある
+        UpdateVideoDecoder(env, &net, params, netMode, &videoDecoderState);
 
         // コントローラー A/B による画像送り。
         // ネットワークモード中も xrSyncActions は毎フレーム回して結果だけ捨てる。
@@ -229,9 +301,12 @@ void android_main(android_app* app) {
         }
 
         const XrCompositionLayerBaseHeader* layer = nullptr;
-        const bool ready = frameState.shouldRender && hasCenter &&
-                           (netMode ? viewer.PrepareNetFrame(&net, params.srgb != 0)
-                                    : viewer.PrepareFrame(imageIndex, params.srgb != 0));
+        const bool ready =
+            frameState.shouldRender && hasCenter &&
+            (netMode ? viewer.PrepareNetFrame(&net, videoDecoderState.ready ? &videoDecoderState.decoder
+                                                                            : nullptr,
+                                              params.srgb != 0)
+                     : viewer.PrepareFrame(imageIndex, params.srgb != 0));
         if (ready) {
             LayerOptions options;
             options.useCylinder = xr.hasCylinder && params.quad == 0;
@@ -260,8 +335,11 @@ void android_main(android_app* app) {
         }
     }
 
-    // 受信スレッドは viewer が参照するので、先に止めてから GL 資源を解放する
+    // 受信スレッドは viewer と videoDecoderState.decoder を参照するので、先に止めてから GL 資源を解放する
     net.Shutdown();
+    if (videoDecoderState.ready) {
+        videoDecoderState.decoder.Shutdown();
+    }
     controller.Shutdown();
     viewer.Shutdown();
     xr.Shutdown();

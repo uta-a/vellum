@@ -21,6 +21,8 @@ add_library(vellum SHARED
     net_protocol.cpp
     display_timing.cpp
     params.cpp
+    video_decoder.cpp
+    video_sync.cpp
     # LZ4 r1.10.0 の単一ファイル実装（lib/lz4.c, lib/lz4.h をそのまま取り込んだもの）
     third_party/lz4.c)
 
@@ -37,4 +39,7 @@ target_link_libraries(vellum PRIVATE
     EGL
     GLESv3
     android
-    log)
+    log
+    # video_decoder.cpp の AMediaCodec / AMediaFormat（NDK MediaCodec）用。
+    # ANativeWindow_fromSurface と ASurfaceTexture_* は libandroid.so 側にあるので android で足りる
+    mediandk)

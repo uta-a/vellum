@@ -29,9 +29,21 @@ constexpr uint8_t kTypeTileHashes = 4;
 constexpr uint8_t kTypePing = 5;
 constexpr uint8_t kTypePong = 6;
 constexpr uint8_t kTypeBatchAck = 7;
+constexpr uint8_t kTypeClientCaps = 8;
+constexpr uint8_t kTypeKeyframeReq = 9;
 
 constexpr uint8_t kCodecRaw = 0;
 constexpr uint8_t kCodecLz4 = 1;
+
+// hevc_frame の video_codec。それ以外を受けたら切断する
+constexpr uint8_t kVideoCodecHevc = 1;
+
+// config の flags bit0: サーバーが hevc_frame を送れる（同一判定には含めない）
+constexpr uint16_t kConfigFlagHevcCapable = 1u << 0;
+// client_caps の flags bit0: クライアントが HEVC をデコードできる
+constexpr uint32_t kClientCapsHevcDecode = 1u << 0;
+// hevc_frame の flags bit0: IDR（VPS/SPS/PPS を含む）
+constexpr uint8_t kHevcFrameFlagIdr = 1u << 0;
 
 // 仕様の上限。これを超える payload_len を受けたら接続を切る
 constexpr uint32_t kMaxPayload = 32u * 1024 * 1024;
@@ -49,6 +61,10 @@ constexpr size_t kMinTileEntrySize = 9;
 constexpr size_t kPingPayloadSize = 8;
 // batch_ack の payload は u16 frame_seq + u16 reserved
 constexpr size_t kBatchAckPayloadSize = 4;
+// client_caps の payload は u32 flags だけ
+constexpr size_t kClientCapsPayloadSize = 4;
+// hevc_frame の固定部（video_codec + flags + reserved + width + height）。これに続けて data
+constexpr size_t kHevcFrameHeaderSize = 8;
 
 struct PacketHeader {
     uint8_t type = 0;
@@ -65,6 +81,8 @@ struct ScreenConfig {
     int tileSize = 0;
     int tilesX = 0;
     int tilesY = 0;
+    // bit0: サーバーが hevc_frame を送れる。画面構成の同一判定には含めない（docs/protocol.md）
+    uint16_t flags = 0;
 
     bool operator==(const ScreenConfig& other) const {
         return width == other.width && height == other.height && tileSize == other.tileSize &&
@@ -102,6 +120,13 @@ private:
     const uint8_t* data_;
     size_t size_;
     size_t pos_ = 0;
+};
+
+// hevc_frame の解析結果。data はホストの payload バッファを指すので、呼び出し中しか有効でない
+struct HevcFrame {
+    bool isIdr = false;
+    const uint8_t* data = nullptr;
+    size_t dataLen = 0;
 };
 
 // 展開済みタイルの受け取り先。ParseTileBatch が 1 枚ごとに呼ぶ
@@ -142,5 +167,16 @@ void BuildPong(uint64_t serverTimeUs, std::vector<uint8_t>* packet);
 
 // 受信し終えた tile_batch のヘッダの frame_seq を返す batch_ack を組み立てる（流量制御）
 void BuildBatchAck(uint16_t frameSeq, std::vector<uint8_t>* packet);
+
+// ヘッダの codec は raw（それ以外は拒否）。width/height は config と一致しなければ拒否する。
+// data は payload の残り 1 バイト以上が必要（0 バイトは拒否）
+bool ParseHevcFrame(const PacketHeader& header, const uint8_t* payload, size_t size,
+                    const ScreenConfig& config, HevcFrame* out, std::string* error);
+
+// クライアントのデコード能力を通知する client_caps を組み立てる
+void BuildClientCaps(uint32_t flags, std::vector<uint8_t>* packet);
+
+// 次の hevc_frame を IDR にしてほしいという keyframe_req を組み立てる（payload なし）
+void BuildKeyframeReq(std::vector<uint8_t>* packet);
 
 }  // namespace qvdp

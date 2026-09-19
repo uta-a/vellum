@@ -16,6 +16,9 @@ struct Params {
     std::string host;            // debug.vellum.host     QVDP サーバー。空なら静止画モード
     int port = 9631;             // debug.vellum.port     QVDP サーバーのポート
     int refresh = 0;             // debug.vellum.refresh  表示リフレッシュレート（Hz）。0 なら対応する最大
+    std::string decoder;         // debug.vellum.decoder  HEVC デコーダ名。空なら既定（AMediaCodec_createDecoderByType）
+    int video = 1;               // debug.vellum.video    0 で動画デコード能力なしを宣言する（A/B 比較用）
+    std::string probe;           // debug.vellum.probe    "x,y"。1 秒に 1 回その画素をログに出す（既定は空 = 無効）
 
     bool operator==(const Params& other) const;
     bool operator!=(const Params& other) const { return !(*this == other); }

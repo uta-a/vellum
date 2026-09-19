@@ -30,11 +30,15 @@ target_link_libraries(vellum_net_protocol PUBLIC lz4)
 add_library(vellum_display_timing STATIC ${VELLUM_CPP_DIR}/display_timing.cpp)
 target_include_directories(vellum_display_timing PUBLIC ${VELLUM_CPP_DIR})
 
+# video_sync（動画モードの IDR 待ち・keyframe_req の送信間隔判定）も GL / OpenXR / AMediaCodec に依存しない
+add_library(vellum_video_sync STATIC ${VELLUM_CPP_DIR}/video_sync.cpp)
+target_include_directories(vellum_video_sync PUBLIC ${VELLUM_CPP_DIR})
+
 enable_testing()
 
 # テストフレームワークは使わない。assert が落ちなければ成功（Release でも assert を有効にする）
-foreach(name test_net_protocol test_display_timing)
+foreach(name test_net_protocol test_display_timing test_video_sync)
     add_executable(${name} ${name}.cpp)
-    target_link_libraries(${name} PRIVATE vellum_net_protocol vellum_display_timing)
+    target_link_libraries(${name} PRIVATE vellum_net_protocol vellum_display_timing vellum_video_sync)
     add_test(NAME ${name} COMMAND ${name})
 endforeach()

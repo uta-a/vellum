@@ -7,6 +7,8 @@
 #include "net_client.h"
 #include "xr_context.h"
 
+class VideoDecoder;
+
 // レイヤーの形状・品質設定
 struct LayerOptions {
     bool useCylinder = true;       // false なら quad
@@ -43,11 +45,19 @@ public:
     // ネットワークモード。net から config と保留タイルを取り出し、swapchain を config のサイズで
     // 用意したうえで、acquire したイメージに未適用のタイルだけを適用する。提出可能なら true。
     // 取り出しは swapchain イメージの acquire / wait の後（到着したタイルをこのフレームに乗せるため）
-    bool PrepareNetFrame(NetClient* net, bool srgb);
+    //
+    // videoDecoder が非 null なら、その出力（OES テクスチャ）を drain し、新しい動画フレームが
+    // 取り込めたら以降は config が変わるまで動画表示に固定する（tile_batch の適用はしなくなる）。
+    // nullptr なら常にタイル表示（デコーダ未準備・debug.vellum.video=0 など）
+    bool PrepareNetFrame(NetClient* net, VideoDecoder* videoDecoder, bool srgb);
+
+    // debug.vellum.probe=x,y の反映。空・不正な値なら無効（何もしない）にする
+    void SetProbe(const std::string& spec);
 
     // ネットワークモードで xrEndFrame の直後に呼ぶ。submitted はこのフレームでレイヤーを提出したか。
-    // 提出していれば、前回の報告以降に取り込んだタイルについて、受信から endMicros（xrEndFrame の後）と
-    // displayMicros（predictedDisplayTime）までの遅延を net の統計へ渡す。
+    // 提出していれば、前回の報告以降に取り込んだタイル・動画フレームについて、受信から
+    // endMicros（xrEndFrame の後）と displayMicros（predictedDisplayTime）までの遅延を net の統計へ渡す
+    // （タイルは latency_end/latency_display、動画フレームは vlatency_end/vlatency_display になる）。
     // 時刻はどちらも CLOCK_MONOTONIC のマイクロ秒。displayMicros が無ければ hasDisplay を false にする
     void ReportNetLatency(NetClient* net, bool submitted, int64_t endMicros, bool hasDisplay,
                           int64_t displayMicros);
@@ -78,6 +88,18 @@ private:
     // 今の swapchain のイメージを acquire して wait する。失敗したら swapchain を捨てて false
     bool AcquireNetImage(uint32_t* index);
     bool ReleaseNetImage();
+
+    // 動画シェーダ（外部 OES テクスチャ → FBO 経由でスワップチェーンのイメージ）を用意する
+    bool EnsureVideoProgram();
+    // videoDecoder の出力をすべて drain し、新しいフレームを取り込めたら true
+    // （GetTransformMatrix / OesTexture は最後に取り込んだフレームのものになる）。
+    // デコーダがエラーを返したら Reset して net にも伝える（IDR 待ち・keyframe_req は net 側の責務）
+    bool DrainVideoDecoder(NetClient* net, VideoDecoder* videoDecoder, int64_t* receivedMicros,
+                           int64_t* decodeMicros);
+    // OES テクスチャを acquire 済みの index 番目のスワップチェーンイメージへ描く
+    bool DrawVideoFrame(VideoDecoder* videoDecoder, uint32_t index);
+    // debug.vellum.probe が有効なら、1 秒に 1 回 index 番目のイメージの 1 画素を glReadPixels でログに出す
+    void MaybeProbePixel(uint32_t index);
 
     std::vector<Image> images_;
     // 表示中の画像のピクセル（RGBA8、行は下から上の順 = GL のテクスチャ行順）。切替時に前の画像は解放する
@@ -117,6 +139,33 @@ private:
     std::vector<uint64_t> imageGeneration_;
     // 取り込んだがまだ提出を報告していないタイルの受信時刻（遅延の統計用）
     LatencyAccumulator netLatency_;
+
+    // 動画表示。「動画を一度受けたら、config が変わるまで動画を表示」（docs/tasks.md フェーズ4 段階1）。
+    // config が変わるたびに false へ戻す（SetNetMode の config 切替と同じ箇所）。
+    // タイル → 動画へ切り替わった最初のフレームで imageGeneration_ を作り直し（動画は tile_batch とは
+    // 別の内容なので、以前タイルを適用済みだったイメージにも動画を描き直す必要がある）、
+    // 以降は netGeneration_ / imageGeneration_ をそのまま動画にも使い回す。
+    // PC がエンコーダ故障などで可逆へ戻ったときは tile_batch を送ってくる（docs/protocol.md
+    // 同期規則: 戻るときは全タイルを送る）ので、動画表示中に tiles を受けたら false に戻す
+    bool videoActive_ = false;
+    // 取り込んだがまだ提出を報告していない動画フレームの受信時刻（遅延の統計用）
+    LatencyAccumulator videoLatency_;
+
+    // 動画シェーダ・FBO。EnsureVideoProgram で 1 度だけ用意する
+    uint32_t videoProgram_ = 0;
+    int32_t videoMatrixLoc_ = -1;
+    int32_t videoDecodeSrgbLoc_ = -1;
+    int32_t videoTexLoc_ = -1;
+    uint32_t videoFbo_ = 0;
+    bool videoProgramFailed_ = false;
+    // GL_EXT_sRGB_write_control（GL_FRAMEBUFFER_SRGB_EXT の enable/disable）が使えるか。
+    // 使えない sRGB スワップチェーンではシェーダ側で sRGB→linear を先に戻す
+    bool hasSrgbWriteControl_ = false;
+
+    // debug.vellum.probe=x,y。無効なら負
+    int probeX_ = -1;
+    int probeY_ = -1;
+    int64_t nextProbeMicros_ = 0;
 
     // 作成に失敗した組み合わせ。毎フレーム作成を再試行してログが溢れないようにする
     int failedWidth_ = 0;

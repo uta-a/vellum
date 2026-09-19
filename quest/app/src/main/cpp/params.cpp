@@ -75,7 +75,8 @@ bool Params::operator==(const Params& other) const {
     return angleDeg == other.angleDeg && radius == other.radius && srgb == other.srgb &&
            flags == other.flags && image == other.image && quad == other.quad &&
            recenter == other.recenter && host == other.host && port == other.port &&
-           refresh == other.refresh;
+           refresh == other.refresh && decoder == other.decoder && video == other.video &&
+           probe == other.probe;
 }
 
 Params ReadParams() {
@@ -90,6 +91,9 @@ Params ReadParams() {
     ReadProperty("debug.vellum.host", &params.host);
     ReadInt("debug.vellum.port", &params.port);
     ReadInt("debug.vellum.refresh", &params.refresh);
+    ReadProperty("debug.vellum.decoder", &params.decoder);
+    ReadInt("debug.vellum.video", &params.video);
+    ReadProperty("debug.vellum.probe", &params.probe);
 
     // シリンダーの centralAngle は (0, 2π]、radius は正である必要がある
     params.angleDeg = std::clamp(params.angleDeg, 1.0f, 360.0f);
