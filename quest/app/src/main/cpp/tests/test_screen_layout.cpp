@@ -281,9 +281,9 @@ void TestGrab() {
     const Vec3f ray = Forward(c0.orientation);
     assert(NearVec(far.position, {layout.pose.position.x + ray.x * 2.0f, layout.pose.position.y + ray.y * 2.0f,
                                   layout.pose.position.z + ray.z * 2.0f}));
-    // 30m を超える押し出しはしない
+    // kMaxDistance を超える押し出しはしない
     GrabState tooFar = grab;
-    PushGrab(&tooFar, c0, head, 50.0f);
+    PushGrab(&tooFar, c0, head, kMaxDistance + 20.0f);
     assert(NearVec(tooFar.relative.position, grab.relative.position));
 }
 

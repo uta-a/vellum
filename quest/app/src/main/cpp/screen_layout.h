@@ -38,9 +38,9 @@ Quatf RemoveRoll(const Quatf& q);
 
 // 値の範囲（操作バーのスライドバーと、保存・setprop の検証に使う）
 constexpr float kMinAngleDeg = 20.0f;
-constexpr float kMaxAngleDeg = 120.0f;
+constexpr float kMaxAngleDeg = 180.0f;
 constexpr float kMinDistance = 0.5f;
-constexpr float kMaxDistance = 30.0f;
+constexpr float kMaxDistance = 100.0f;
 // 丸まり具合がこれ以下なら平面（quad）で出す
 constexpr float kFlatCurve = 0.02f;
 
