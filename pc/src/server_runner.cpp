@@ -14,6 +14,7 @@
 #include <cstring>
 
 #include "address.h"
+#include "discovery_responder.h"
 #include "encoder.h"
 #include "protocol.h"
 #include "tiles.h"
@@ -268,6 +269,24 @@ bool ServerRunner::Start(const ServerConfig& config, std::string* error) {
     if (!IsLoopbackAddress(config.bindAddress)) {
         Logf("WARNING: serving the screen without authentication or encryption on %s:%u\n",
              config.bindAddress.c_str(), static_cast<unsigned>(config.port));
+        // LAN 探索の問い合わせに答える（USB の既定＝ループバックでは待ち受けない）。
+        // 待ち受けられなくても画面の配信は続ける（Quest 側で接続先を指定すればつながる）
+        DiscoveryResponderOptions discoveryOptions;
+        discoveryOptions.bindAddress = config.bindAddress;
+        discoveryOptions.tcpPort = config.port;
+        discoveryOptions.serverName = LocalComputerName();
+        discovery_ = std::make_unique<DiscoveryResponder>();
+        discovery_->SetErrorCallback([this](const std::string& line) { Errorf("%s", line.c_str()); });
+        std::string discoveryError;
+        if (discovery_->Start(discoveryOptions, &discoveryError)) {
+            Logf("discovery: answering on %s:%u\n", config.bindAddress.c_str(),
+                 static_cast<unsigned>(discovery_->BoundPort()));
+        } else {
+            Errorf("discovery: cannot listen on %s:%u (%s); LAN discovery is disabled\n",
+                   config.bindAddress.c_str(), static_cast<unsigned>(kDiscoveryPort),
+                   discoveryError.c_str());
+            discovery_.reset();
+        }
     }
 
     running_.store(true);
@@ -314,6 +333,10 @@ void ServerRunner::ThreadMain(ServerConfig config) {
         server_->Disconnect();
         server_->CloseListenSocket();
     }
+    // サーバーが止まったら探索にも答えない（join と破棄は Stop()/Join() が行う）
+    if (discovery_) {
+        discovery_->RequestStop();
+    }
     UpdateStats([this](ServerRunnerStats& s) {
         s.running = false;
         s.connected = false;
@@ -326,12 +349,20 @@ int ServerRunner::Join() {
     if (thread_.joinable()) {
         thread_.join();
     }
+    StopDiscovery();
     running_.store(false);
     if (timerResolutionActive_) {
         EndTimerResolution();
         timerResolutionActive_ = false;
     }
     return failed_.load() ? 1 : 0;
+}
+
+void ServerRunner::StopDiscovery() {
+    if (discovery_) {
+        discovery_->Stop();
+        discovery_.reset();
+    }
 }
 
 void ServerRunner::Stop() {
@@ -350,6 +381,7 @@ void ServerRunner::Stop() {
         server_->Stop();
     }
     thread_.join();
+    StopDiscovery();
     running_.store(false);
     server_.reset();
     source_.reset();

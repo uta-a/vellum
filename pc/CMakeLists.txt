@@ -36,7 +36,8 @@ add_library(vellum_core STATIC
     src/encoder.cpp
     src/address.cpp
     src/annexb.cpp
-    src/video_session.cpp)
+    src/video_session.cpp
+    src/discovery.cpp)
 target_include_directories(vellum_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -62,7 +63,8 @@ add_library(server_runner STATIC
     src/server_runner.cpp
     src/server.cpp
     src/frame_source.cpp
-    src/capture_source.cpp)
+    src/capture_source.cpp
+    src/discovery_responder.cpp)
 target_include_directories(server_runner PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(server_runner PUBLIC vellum_core video_encoder ws2_32 d3d11 dxgi windowsapp winmm)
 target_compile_options(server_runner PRIVATE ${VELLUM_WARNINGS})

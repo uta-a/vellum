@@ -1,9 +1,16 @@
 # テストフレームワークは使わない。assert が落ちなければ成功（Release でも assert を有効にする）
-foreach(name test_protocol test_tiles test_encoder test_address test_annexb test_video_session)
+foreach(name test_protocol test_tiles test_encoder test_address test_annexb test_video_session
+        test_discovery)
     add_executable(${name} ${name}.cpp)
     target_link_libraries(${name} PRIVATE vellum_core)
     add_test(NAME ${name} COMMAND ${name})
 endforeach()
+
+# LAN 探索の UDP 往復（127.0.0.1 の空きポートだけを使い、LAN へは送らない）
+add_executable(test_discovery_responder test_discovery_responder.cpp)
+target_link_libraries(test_discovery_responder PRIVATE server_runner)
+target_compile_options(test_discovery_responder PRIVATE ${VELLUM_WARNINGS})
+add_test(NAME test_discovery_responder COMMAND test_discovery_responder)
 
 # vellum（GUI）の OS 非依存ロジック（設定ファイル・adb 出力の解析・Quest 選択）
 add_executable(test_gui_core test_gui_core.cpp)

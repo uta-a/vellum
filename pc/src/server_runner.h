@@ -18,6 +18,8 @@
 
 namespace qvdp {
 
+class DiscoveryResponder;
+
 // --width/--height（合成パターン・連番 PNG）の既定値と上限。ParseArgs のバリデーションと
 // PrintUsage の表示にも使うので公開しておく
 constexpr int kDefaultWidth = 1280;
@@ -117,6 +119,8 @@ private:
     void Errorf(const char* fmt, ...);
     void EmitLog(const std::string& line);
     void UpdateStats(const std::function<void(ServerRunnerStats&)>& mutator);
+    // LAN 探索の待ち受けを止めて破棄する。thread_ を join した後に呼ぶ
+    void StopDiscovery();
 
     LogCallback logCallback_;
     LogCallback errorCallback_;
@@ -133,6 +137,9 @@ private:
     // 済ませてから thread_ を起動するので、スレッド開始後は他スレッドから読んでも安全
     std::unique_ptr<FrameSource> source_;
     std::unique_ptr<Server> server_;
+    // LAN 探索（docs/protocol.md「LAN 探索」）の待ち受け。bind アドレスがループバック以外のときだけ
+    // Start() が作る。ThreadMain は抜けるときに停止を要求するだけで、join と破棄は Stop()/Join() が行う
+    std::unique_ptr<DiscoveryResponder> discovery_;
 
     mutable std::mutex statsMutex_;
     ServerRunnerStats stats_;
