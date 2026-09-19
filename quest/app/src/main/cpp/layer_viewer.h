@@ -18,8 +18,14 @@ struct LayerOptions {
     int qualityFlags = 0;          // bit0 SHARPENING, bit1 NORMAL_SUPER_SAMPLING
 };
 
-// 頭部 pose から位置と yaw だけを残した pose を作る（pitch/roll は捨てる）
-XrPosef MakeYawOnlyPose(const XrPosef& head, float* yawDeg);
+// 頭部 pose から位置と yaw・pitch だけを残した pose を作る（roll は捨てる。画面は傾けない）
+XrPosef MakeYawPitchPose(const XrPosef& head, float* yawDeg, float* pitchDeg);
+
+// q で v を回転する
+XrVector3f RotateVector(const XrQuaternionf& q, const XrVector3f& v);
+
+// a の後に b を回す合成（a * b）
+XrQuaternionf MultiplyQuaternion(const XrQuaternionf& a, const XrQuaternionf& b);
 
 // PNG の一覧を持ち、表示中の 1 枚だけをデコードして 1 本の swapchain に載せ、コンポジションレイヤーとして提出する
 class LayerViewer {
@@ -54,6 +60,9 @@ public:
     // debug.vellum.probe=x,y の反映。空・不正な値なら無効（何もしない）にする
     void SetProbe(const std::string& spec);
 
+    // 状態表示（HUD）用。ネットワークモードで、今表示しているのが動画（tile_batch ではなく hevc_frame）か
+    bool NetVideoActive() const { return netMode_ && videoActive_; }
+
     // ネットワークモードで xrEndFrame の直後に呼ぶ。submitted はこのフレームでレイヤーを提出したか。
     // 提出していれば、前回の報告以降に取り込んだタイル・動画フレームについて、受信から
     // endMicros（xrEndFrame の後）と displayMicros（predictedDisplayTime）までの遅延を net の統計へ渡す
@@ -65,6 +74,9 @@ public:
     // PrepareFrame が true を返したフレームで呼ぶ。戻り値は次の PrepareFrame/BuildLayer まで有効
     const XrCompositionLayerBaseHeader* BuildLayer(XrSpace space, const XrPosef& center,
                                                    const LayerOptions& options);
+
+    // 直前の BuildLayer で出した画面の、中心から上下端までの角度（ラジアン）
+    float LastHalfHeightRad() const { return lastHalfHeightRad_; }
 
 private:
     struct Image {
@@ -121,6 +133,7 @@ private:
     // 今フレームで提出するレイヤーの寸法（静止画なら画像、ネットワークなら config のサイズ）
     int layerWidth_ = 0;
     int layerHeight_ = 0;
+    float lastHalfHeightRad_ = 0.0f;
 
     // ネットワークモード。
     // swapchain は複数のイメージを巡回するため、あるイメージが最後に提出された後に届いたタイルを

@@ -89,6 +89,12 @@ Params ReadParams() {
     ReadInt("debug.vellum.quad", &params.quad);
     ReadProperty("debug.vellum.recenter", &params.recenter);
     ReadProperty("debug.vellum.host", &params.host);
+    // 未設定（空）なら USB（adb reverse）の PC につなぎに行く。静止画モードは "none" で明示したときだけ
+    if (params.host.empty()) {
+        params.host = kDefaultHost;
+    } else if (params.host == "none") {
+        params.host.clear();
+    }
     ReadInt("debug.vellum.port", &params.port);
     ReadInt("debug.vellum.refresh", &params.refresh);
     ReadProperty("debug.vellum.decoder", &params.decoder);
@@ -122,18 +128,22 @@ bool ControllerInput::Init(XrInstance instance, XrSession session) {
     strncpy(setInfo.localizedActionSetName, "Viewer", XR_MAX_LOCALIZED_ACTION_SET_NAME_SIZE - 1);
     if (!XrCheck(instance_, xrCreateActionSet(instance_, &setInfo, &actionSet_), "xrCreateActionSet") ||
         !CreateBooleanAction(instance_, actionSet_, "next_image", "Next image", &nextImage_) ||
-        !CreateBooleanAction(instance_, actionSet_, "prev_image", "Previous image", &prevImage_)) {
+        !CreateBooleanAction(instance_, actionSet_, "prev_image", "Previous image", &prevImage_) ||
+        !CreateBooleanAction(instance_, actionSet_, "recenter", "Recenter", &recenter_)) {
         return false;
     }
 
     XrPath profile = XR_NULL_PATH;
     XrPath aClick = XR_NULL_PATH;
     XrPath bClick = XR_NULL_PATH;
+    XrPath xClick = XR_NULL_PATH;
     if (!XrCheck(instance_, xrStringToPath(instance_, "/interaction_profiles/oculus/touch_controller", &profile),
                  "xrStringToPath") ||
         !XrCheck(instance_, xrStringToPath(instance_, "/user/hand/right/input/a/click", &aClick),
                  "xrStringToPath") ||
         !XrCheck(instance_, xrStringToPath(instance_, "/user/hand/right/input/b/click", &bClick),
+                 "xrStringToPath") ||
+        !XrCheck(instance_, xrStringToPath(instance_, "/user/hand/left/input/x/click", &xClick),
                  "xrStringToPath")) {
         return false;
     }
@@ -141,6 +151,7 @@ bool ControllerInput::Init(XrInstance instance, XrSession session) {
     const XrActionSuggestedBinding bindings[] = {
         {nextImage_, aClick},
         {prevImage_, bClick},
+        {recenter_, xClick},
     };
     XrInteractionProfileSuggestedBinding suggested{XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
     suggested.interactionProfile = profile;
@@ -164,10 +175,14 @@ void ControllerInput::Shutdown() {
         actionSet_ = XR_NULL_HANDLE;
         nextImage_ = XR_NULL_HANDLE;
         prevImage_ = XR_NULL_HANDLE;
+        recenter_ = XR_NULL_HANDLE;
     }
 }
 
-int ControllerInput::PollImageStep(XrSessionState sessionState) {
+int ControllerInput::PollImageStep(XrSessionState sessionState, bool* recenterPressed) {
+    if (recenterPressed != nullptr) {
+        *recenterPressed = false;
+    }
     if (actionSet_ == XR_NULL_HANDLE || sessionState != XR_SESSION_STATE_FOCUSED) {
         return 0;
     }
@@ -178,6 +193,9 @@ int ControllerInput::PollImageStep(XrSessionState sessionState) {
     syncInfo.activeActionSets = &active;
     if (!XrCheck(instance_, xrSyncActions(session_, &syncInfo), "xrSyncActions")) {
         return 0;
+    }
+    if (recenterPressed != nullptr) {
+        *recenterPressed = WasPressed(recenter_);
     }
     return (WasPressed(nextImage_) ? 1 : 0) - (WasPressed(prevImage_) ? 1 : 0);
 }

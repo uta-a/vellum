@@ -15,7 +15,7 @@ adb shell getprop ro.product.model   # "Quest 3S" と出ること
 
 ## 0b. GUI で使う場合
 
-コマンドを毎回打ちたくなければ `pc\build\Release\vellum.exe` を使う。モニタ・動画/可逆・ビットレートを
+コマンドを毎回打ちたくなければ `pc\build\gui\Release\vellum.exe` を使う。モニタ・動画/可逆・ビットレートを
 選んで「開始」、Quest への接続は「Quest に接続」ボタン（内部で `adb reverse` / `am start` /
 `setprop debug.vellum.host` を実行する。複数の Android 機器がつながっているときはモデル名に
 "Quest" を含む機器を自動で選ぶ）。設定は `%APPDATA%\vellum\settings.ini` に保存され、最小化・×で
@@ -62,8 +62,9 @@ pc\build\Release\vellum-server.exe --capture 1
 ```powershell
 adb reverse tcp:9631 tcp:9631
 adb shell am start -n dev.uta.vellum/android.app.NativeActivity
-adb shell setprop debug.vellum.host 127.0.0.1
 ```
+
+Quest のアプリは起動するとすぐ 127.0.0.1:9631（`adb reverse` 経由で PC）につなぎに行く。
 
 ヘッドセットをかぶると PC の画面が見える。正面に出ていなければ出し直す（値は毎回変える）。
 
@@ -96,15 +97,14 @@ adb shell setprop debug.vellum.video 0    # 1 で戻す（既定 1）
 ## 3. 終了（必ずやる）
 
 1. ターミナル A で Ctrl+C してサーバーを止める
-2. 転送と接続先を消す
+2. 転送を消す
 
 ```powershell
 adb reverse --remove tcp:9631
-adb shell "setprop debug.vellum.host ''"
 ```
 
-`adb reverse` を残したままにすると、次にサーバーを起動した瞬間に Quest のアプリがつながり、
-画面が流れ始める。キャプチャ中の黄色い枠は常に消しているので、画面上では気づけない。
+Quest のアプリは接続先が未設定でも 127.0.0.1:9631 につなぎに行く。`adb reverse` を残したままにすると、
+次にサーバーを起動した瞬間に Quest のアプリがつながり、画面が流れ始める。キャプチャ中の黄色い枠は常に消しているので、画面上では気づけない。
 
 ## 4. よく使う調整
 
@@ -158,7 +158,7 @@ QVDP は平文で認証もない。`--bind 0.0.0.0` にすると同じネット�
 
 | 症状 | 確認すること |
 | --- | --- |
-| Quest に何も映らない | `adb reverse --list` に `tcp:9631` があるか。`adb shell getprop debug.vellum.host` が `127.0.0.1` か |
+| Quest に何も映らない | `adb reverse --list` に `tcp:9631` があるか。`adb shell getprop debug.vellum.host` が空か `127.0.0.1` か |
 | 真っ黒のまま | サーバーのログに `capture:` のエラーが出ていないか。`--list-monitors` の番号が合っているか |
 | `adb install` が失敗する | `adb devices` に別の機器（タブレットなど）が出ていないか |
 | ヘッドセットを外すと止まる | 正常。装着を外すとアプリが一時停止し、かぶり直すと再開する |

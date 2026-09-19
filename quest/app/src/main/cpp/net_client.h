@@ -99,10 +99,13 @@ public:
 
     // 状態ログ用。いずれもレンダースレッドから呼べる
     const char* StatusText() const;
+    bool Connected() const { return status_.load(std::memory_order_relaxed) == kConnected; }
     uint64_t ReceivedTiles() const { return receivedTiles_.load(std::memory_order_relaxed); }
     uint64_t ResendRequests() const { return resendRequests_.load(std::memory_order_relaxed); }
     // 接続を試みた回数（最初の 1 回を含む）。相手が落ちていると 1 秒ごとに増える
     uint64_t ReconnectAttempts() const { return reconnectAttempts_.load(std::memory_order_relaxed); }
+    // 状態表示（HUD）用。直近の切断理由（空なら理由なし）。接続に成功すると空へ戻る
+    std::string LastError() const;
 
 private:
     enum Status {
@@ -171,6 +174,8 @@ private:
     // 接続先が変わるか停止するまで最大 timeoutMs 待つ
     void WaitIdle(int timeoutMs);
     void LogStats(bool reset);
+    // 状態表示（HUD）用。直近の切断理由を記録する（受信スレッドから呼ぶ）
+    void SetLastError(const std::string& text);
 
     std::thread thread_;
     bool available_ = false;
@@ -272,4 +277,8 @@ private:
     // 受信スレッドが追いつけずにカーネルのバッファへ溜まると、そのぶんがそのまま遅延になる
     uint64_t statsRxQueueMax_ = 0;
     int64_t nextStatsLogMs_ = 0;
+
+    // 状態表示（HUD）用。receivedTiles_ 等と同じく受信スレッドが書き、レンダースレッドが読む
+    mutable std::mutex lastErrorMutex_;
+    std::string lastError_;
 };

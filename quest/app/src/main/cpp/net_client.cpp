@@ -116,6 +116,8 @@ void NetClient::SetEndpoint(const std::string& host, int port) {
     } else {
         LOGI("net endpoint: %s:%d", host.c_str(), port);
     }
+    // 状態表示（HUD）用。接続先が変わったので、前の相手のエラーは持ち越さない
+    SetLastError("");
     Wake();
 }
 
@@ -237,6 +239,16 @@ const char* NetClient::StatusText() const {
     }
 }
 
+void NetClient::SetLastError(const std::string& text) {
+    std::lock_guard<std::mutex> lock(lastErrorMutex_);
+    lastError_ = text;
+}
+
+std::string NetClient::LastError() const {
+    std::lock_guard<std::mutex> lock(lastErrorMutex_);
+    return lastError_;
+}
+
 void NetClient::Wake() {
     if (wakeFds_[1] < 0) {
         return;
@@ -285,6 +297,8 @@ void NetClient::ThreadMain() {
         if (Connect(endpoint)) {
             connectFailures_ = 0;
             status_.store(kConnected, std::memory_order_relaxed);
+            // 状態表示（HUD）用。繋がった以上、以前のエラーはもう「直近」ではない
+            SetLastError("");
             RunSession();
         } else {
             ++connectFailures_;
@@ -323,6 +337,7 @@ bool NetClient::Connect(const Endpoint& endpoint) {
             LOGW("getaddrinfo %s:%d failed: %s", endpoint.host.c_str(), endpoint.port,
                  rc != 0 ? gai_strerror(rc) : "no address returned");
         }
+        SetLastError("connect failed");
         if (results != nullptr) {
             freeaddrinfo(results);
         }
@@ -380,6 +395,7 @@ bool NetClient::Connect(const Endpoint& endpoint) {
             freeaddrinfo(results);
             return false;
         }
+        SetLastError("connect failed");
         if (logFailure) {
             LOGW("connect %s:%d failed: %s", endpoint.host.c_str(), endpoint.port, strerror(errno));
         }
@@ -403,6 +419,7 @@ int NetClient::WaitReadable() {
             return 0;
         }
         LOGW("poll failed: %s", strerror(errno));
+        SetLastError("poll failed");
         return -1;
     }
     DrainWake();
@@ -418,6 +435,7 @@ int NetClient::WaitReadable() {
     }
     if ((fds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
         LOGI("connection closed by the peer");
+        SetLastError("closed by peer");
         return -1;
     }
     return (fds[0].revents & POLLIN) != 0 ? 1 : 0;
@@ -436,6 +454,7 @@ bool NetClient::ReadExact(void* buffer, size_t size) {
         if (ready == 0) {
             if (NowMs() - lastProgressMs > kIdleTimeoutMs) {
                 LOGW("no data for %lldms; reconnecting", static_cast<long long>(kIdleTimeoutMs));
+                SetLastError("no response");
                 return false;
             }
             continue;
@@ -443,6 +462,7 @@ bool NetClient::ReadExact(void* buffer, size_t size) {
         const ssize_t received = recv(socket_, out + done, size - done, 0);
         if (received == 0) {
             LOGI("server closed the connection");
+            SetLastError("closed by peer");
             return false;
         }
         if (received < 0) {
@@ -450,6 +470,7 @@ bool NetClient::ReadExact(void* buffer, size_t size) {
                 continue;
             }
             LOGW("recv failed: %s", strerror(errno));
+            SetLastError("recv failed");
             return false;
         }
         done += static_cast<size_t>(received);
@@ -478,17 +499,20 @@ bool NetClient::SendExact(const void* buffer, size_t size) {
             if (NowMs() >= deadlineMs) {
                 LOGW("send stalled for %lldms; dropping the connection",
                      static_cast<long long>(kSendDeadlineMs));
+                SetLastError("send stalled");
                 return false;
             }
             pollfd fds[2] = {{socket_, POLLOUT, 0}, {wakeFds_[0], POLLIN, 0}};
             if (poll(fds, 2, kPollIntervalMs) < 0 && errno != EINTR) {
                 LOGW("poll failed while sending: %s", strerror(errno));
+                SetLastError("poll failed");
                 return false;
             }
             DrainWake();
             continue;
         }
         LOGW("send failed: %s", strerror(errno));
+        SetLastError("send failed");
         return false;
     }
     return true;
@@ -609,6 +633,7 @@ void NetClient::RunSession() {
         qvdp::PacketHeader header;
         if (!qvdp::ParseHeader(headerBytes, sizeof(headerBytes), &header, &error_)) {
             LOGE("%s; dropping the connection", error_.c_str());
+            SetLastError(error_);
             return;
         }
 
@@ -657,6 +682,7 @@ bool NetClient::HandleConfig(const uint8_t* payload, size_t size) {
     qvdp::ScreenConfig config;
     if (!qvdp::ParseConfig(payload, size, maxWidth_, maxHeight_, &config, &error_)) {
         LOGE("%s; dropping the connection", error_.c_str());
+        SetLastError(error_);
         return false;
     }
     // flags（サーバーが hevc_frame を送れるか）は画面構成の同一判定に含めないので、
@@ -716,6 +742,7 @@ void NetClient::QueueSink::OnTile(int tileX, int tileY, int width, int height, c
 bool NetClient::HandleTileBatch(const uint8_t* payload, size_t size, uint8_t codec, uint16_t frameSeq) {
     if (!configValid_) {
         LOGE("tile_batch before config; dropping the connection");
+        SetLastError("protocol error");
         return false;
     }
     const int64_t start = NowMicros();
@@ -726,6 +753,7 @@ bool NetClient::HandleTileBatch(const uint8_t* payload, size_t size, uint8_t cod
     statsTileMicros_ += static_cast<uint64_t>(NowMicros() - start);
     if (!ok) {
         LOGE("%s; dropping the connection", error_.c_str());
+        SetLastError(error_);
         return false;
     }
     statsTiles_ += tileCount;
@@ -745,11 +773,13 @@ bool NetClient::HandleTileBatch(const uint8_t* payload, size_t size, uint8_t cod
 bool NetClient::HandleTileHashes(const uint8_t* payload, size_t size) {
     if (!configValid_) {
         LOGE("tile_hashes before config; dropping the connection");
+        SetLastError("protocol error");
         return false;
     }
     const size_t tileCount = tileHashes_.size();
     if (!qvdp::ParseTileHashes(payload, size, tileCount, &hashScratch_, &error_)) {
         LOGE("%s; dropping the connection", error_.c_str());
+        SetLastError(error_);
         return false;
     }
 
@@ -776,6 +806,7 @@ bool NetClient::HandlePing(const uint8_t* payload, size_t size, uint8_t codec) {
     uint64_t serverTimeUs = 0;
     if (!qvdp::ParsePing(payload, size, codec, &serverTimeUs, &error_)) {
         LOGE("%s; dropping the connection", error_.c_str());
+        SetLastError(error_);
         return false;
     }
     // レンダースレッドを待たずにここで返す。RTT に描画のフレーム待ちを混ぜない
@@ -790,11 +821,13 @@ bool NetClient::HandlePing(const uint8_t* payload, size_t size, uint8_t codec) {
 bool NetClient::HandleHevcFrame(const qvdp::PacketHeader& header, const uint8_t* payload, size_t size) {
     if (!configValid_) {
         LOGE("hevc_frame before config; dropping the connection");
+        SetLastError("protocol error");
         return false;
     }
     qvdp::HevcFrame frame;
     if (!qvdp::ParseHevcFrame(header, payload, size, config_, &frame, &error_)) {
         LOGE("%s; dropping the connection", error_.c_str());
+        SetLastError(error_);
         return false;
     }
 

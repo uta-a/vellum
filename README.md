@@ -74,7 +74,13 @@ Quest への転送（転送後にアプリを再起動する）:
 
 ## 実行時の操作
 
-コントローラーの A / B で画像を切り替える。その他は `adb shell setprop` で変更し、500ms 以内に反映される。
+コントローラーの A / B で画像を切り替える。左コントローラーの X ボタンで、`debug.vellum.recenter` と
+同じ再センタリング（今向いている方向に画面を出し直す）を setprop なしで行える。その他は
+`adb shell setprop` で変更し、500ms 以内に反映される。
+
+メインの画面の下に、接続状態を示す小さな帯（静止画モード / 接続中（host:port） / 受信中 /
+エラー（直近の切断理由））が出る。受信中は 3 秒経つと見る邪魔にならないよう消え、状態が変わると
+再び表示される。
 
 | プロパティ | 既定 | 内容 |
 | --- | --- | --- |
@@ -85,7 +91,7 @@ Quest への転送（転送後にアプリを再起動する）:
 | `debug.vellum.image` | 0 | 画像のインデックス |
 | `debug.vellum.quad` | 0 | 1 で quad レイヤー |
 | `debug.vellum.recenter` | 0 | 値を変えると今向いている方向に出し直す |
-| `debug.vellum.host` | （空） | QVDP サーバーのホスト。設定すると受信モードになる |
+| `debug.vellum.host` | 127.0.0.1 | QVDP サーバーのホスト。未設定なら USB（adb reverse）の PC につなぎに行く。`none` で静止画モード |
 | `debug.vellum.port` | 9631 | QVDP サーバーのポート |
 | `debug.vellum.video` | 1 | 0 で動画デコード能力なしを宣言する（client_caps。A/B 比較用） |
 | `debug.vellum.decoder` | （空） | HEVC デコーダ名。空なら既定（AMediaCodec_createDecoderByType） |
@@ -98,12 +104,13 @@ adb shell setprop debug.vellum.angle 60
 adb shell setprop debug.vellum.recenter 1
 ```
 
-`debug.vellum.host` を設定している間は PC から受信した画面を表示し、PNG の切り替え（A/B ボタンと
-`debug.vellum.image`）は効かない。空にすると切断して静止画モードに戻る。
+アプリは起動するとすぐ PC（既定 127.0.0.1:9631）につなぎに行き、受信した画面を表示する。
+`debug.vellum.host` を `none` にしたときだけ静止画モードになり、PNG の切り替え（A/B ボタンと
+`debug.vellum.image`）が効く。
 
 ```
 adb shell setprop debug.vellum.host 127.0.0.1
-adb shell setprop debug.vellum.host ""
+adb shell setprop debug.vellum.host none
 ```
 
 `127.0.0.1` は USB 接続（`adb reverse`）の場合。Wi-Fi で繋ぐときは PC の LAN の IP を入れる

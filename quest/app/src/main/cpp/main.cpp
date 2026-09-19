@@ -3,10 +3,12 @@
 #include <chrono>
 #include <string>
 
+#include "hud_overlay.h"
 #include "layer_viewer.h"
 #include "log.h"
 #include "net_client.h"
 #include "params.h"
+#include "status_hud.h"
 #include "video_decoder.h"
 #include "xr_context.h"
 
@@ -112,6 +114,21 @@ void UpdateVideoDecoder(JNIEnv* env, NetClient* net, const Params& params, bool 
     LOGI("video decoder ready: %dx%d", state->width, state->height);
 }
 
+// 接続状態の表示（HUD）用。net / viewer の既存の情報から入力を組み立てる（docs/tasks.md フェーズ7）
+HudInput MakeHudInput(const Params& params, NetClient& net, const LayerViewer& viewer) {
+    HudInput input;
+    input.hostConfigured = !params.host.empty();
+    input.host = params.host;
+    input.port = params.port;
+    input.connected = net.Connected();
+    qvdp::ScreenConfig config;
+    const bool hasConfig = net.Connected() && net.GetConfig(&config);
+    input.receivingVideo = hasConfig && viewer.NetVideoActive();
+    input.receivingTiles = hasConfig && !viewer.NetVideoActive();
+    input.lastError = net.LastError();
+    return input;
+}
+
 // 比較記録用に、現在の全状態を 1 行で出す
 void LogState(const char* reason, const Params& params, size_t imageIndex, const LayerViewer& viewer,
               const XrContext& xr, const NetClient& net) {
@@ -148,6 +165,8 @@ void android_main(android_app* app) {
     ControllerInput controller;
     NetClient net;
     VideoDecoderState videoDecoderState;
+    HudOverlay hud;
+    HudTracker hudTracker;
 
     bool initialized = xr.Init(app);
     if (initialized) {
@@ -169,6 +188,8 @@ void android_main(android_app* app) {
             // 入力が無くても setprop で切り替えられるので続行する
             LOGW("controller input is unavailable");
         }
+        // 用意できなくても致命的にはしない（HUD なしで動く。hud_overlay.cpp 参照）
+        hud.Init(xr.session);
     } else {
         LOGE("OpenXR initialization failed");
     }
@@ -180,6 +201,7 @@ void android_main(android_app* app) {
         xr.RequestRefreshRate(params.refresh);
         viewer.SetProbe(params.probe);
         LogState("start", params, imageIndex, viewer, xr, net);
+        hud.SetState(hudTracker.Update(MakeHudInput(params, net, viewer), NowMicros()));
     }
     auto nextParamsPoll = std::chrono::steady_clock::now() + kParamsPollInterval;
 
@@ -257,19 +279,26 @@ void android_main(android_app* app) {
                 viewer.SetProbe(params.probe);
                 stateChanged = true;
             }
+            // 接続状態の表示（HUD）。3 秒での非表示判定があるので、params が変わっていなくても毎回呼ぶ
+            hud.SetState(hudTracker.Update(MakeHudInput(params, net, viewer), NowMicros()));
         }
         const bool netMode = !params.host.empty() && net.Available();
         // config（サーバーの hevc 対応・解像度）と debug.vellum.video に合わせてデコーダを用意する。
         // Init/Shutdown は EGL コンテキストがカレントなこのスレッドから行う必要がある
         UpdateVideoDecoder(env, &net, params, netMode, &videoDecoderState);
 
-        // コントローラー A/B による画像送り。
+        // コントローラー A/B による画像送りと、左 X ボタンによる再センタリング。
         // ネットワークモード中も xrSyncActions は毎フレーム回して結果だけ捨てる。
         // 同期を止めると押しっぱなしの状態が溜まり、静止画モードへ戻った瞬間に誤って送られる
-        const int step = controller.PollImageStep(xr.sessionState);
+        bool recenterButtonPressed = false;
+        const int step = controller.PollImageStep(xr.sessionState, &recenterButtonPressed);
         if (!netMode && step != 0) {
             imageIndex = WrapIndex(static_cast<long>(imageIndex) + step, viewer.ImageCount());
             stateChanged = true;
+        }
+        if (recenterButtonPressed) {
+            // debug.vellum.recenter と同じ再センタリングを、setprop を使わずに起こす
+            recenterRequested = true;
         }
         if (stateChanged) {
             LogState("changed", params, imageIndex, viewer, xr, net);
@@ -292,11 +321,12 @@ void android_main(android_app* app) {
             XrPosef head;
             if (xr.LocateHead(frameState.predictedDisplayTime, &head)) {
                 float yawDeg = 0.0f;
-                center = MakeYawOnlyPose(head, &yawDeg);
+                float pitchDeg = 0.0f;
+                center = MakeYawPitchPose(head, &yawDeg, &pitchDeg);
                 hasCenter = true;
                 recenterRequested = false;
-                LOGI("recenter: position=(%.3f, %.3f, %.3f) yaw=%.1fdeg", center.position.x, center.position.y,
-                     center.position.z, yawDeg);
+                LOGI("recenter: position=(%.3f, %.3f, %.3f) yaw=%.1fdeg pitch=%.1fdeg", center.position.x,
+                     center.position.y, center.position.z, yawDeg, pitchDeg);
             }
         }
 
@@ -317,12 +347,28 @@ void android_main(android_app* app) {
             layer = viewer.BuildLayer(xr.localSpace, center, options);
         }
 
-        // アイバッファ（projection layer）は出さず、画像のレイヤー 1 枚だけを提出する
+        // 接続状態の表示（HUD）。3 秒で非表示になった後や静止画モードでは PrepareFrame 自体を呼ばない
+        // （Visible() が false）ので、毎フレーム描き直したりアップロードし直したりはしない
+        const XrCompositionLayerBaseHeader* hudLayer = nullptr;
+        if (frameState.shouldRender && hasCenter && hud.PrepareFrame()) {
+            hudLayer = hud.BuildLayer(xr.localSpace, center, params.radius,
+                                     layer != nullptr ? viewer.LastHalfHeightRad() : 0.0f);
+        }
+
+        // アイバッファ（projection layer）は出さない
+        const XrCompositionLayerBaseHeader* layers[2];
+        uint32_t layerCount = 0;
+        if (layer != nullptr) {
+            layers[layerCount++] = layer;
+        }
+        if (hudLayer != nullptr) {
+            layers[layerCount++] = hudLayer;
+        }
         XrFrameEndInfo endInfo{XR_TYPE_FRAME_END_INFO};
         endInfo.displayTime = frameState.predictedDisplayTime;
         endInfo.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
-        endInfo.layerCount = (layer != nullptr) ? 1 : 0;
-        endInfo.layers = (layer != nullptr) ? &layer : nullptr;
+        endInfo.layerCount = layerCount;
+        endInfo.layers = layerCount > 0 ? layers : nullptr;
         const bool ended = XrCheck(xr.instance, xrEndFrame(xr.session, &endInfo), "xrEndFrame");
 
         if (netMode) {
@@ -341,6 +387,7 @@ void android_main(android_app* app) {
         videoDecoderState.decoder.Shutdown();
     }
     controller.Shutdown();
+    hud.Shutdown();
     viewer.Shutdown();
     xr.Shutdown();
     app->activity->vm->DetachCurrentThread();

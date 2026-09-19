@@ -34,11 +34,16 @@ target_include_directories(vellum_display_timing PUBLIC ${VELLUM_CPP_DIR})
 add_library(vellum_video_sync STATIC ${VELLUM_CPP_DIR}/video_sync.cpp)
 target_include_directories(vellum_video_sync PUBLIC ${VELLUM_CPP_DIR})
 
+# status_hud（接続状態表示の判定）も GL / OpenXR / Android に依存しない
+add_library(vellum_status_hud STATIC ${VELLUM_CPP_DIR}/status_hud.cpp)
+target_include_directories(vellum_status_hud PUBLIC ${VELLUM_CPP_DIR})
+
 enable_testing()
 
 # テストフレームワークは使わない。assert が落ちなければ成功（Release でも assert を有効にする）
-foreach(name test_net_protocol test_display_timing test_video_sync)
+foreach(name test_net_protocol test_display_timing test_video_sync test_status_hud)
     add_executable(${name} ${name}.cpp)
-    target_link_libraries(${name} PRIVATE vellum_net_protocol vellum_display_timing vellum_video_sync)
+    target_link_libraries(${name} PRIVATE vellum_net_protocol vellum_display_timing vellum_video_sync
+                          vellum_status_hud)
     add_test(NAME ${name} COMMAND ${name})
 endforeach()

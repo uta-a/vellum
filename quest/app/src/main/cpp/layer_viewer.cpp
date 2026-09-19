@@ -180,19 +180,39 @@ GLuint LinkVideoProgram(std::string* error) {
 
 }  // namespace
 
-XrPosef MakeYawOnlyPose(const XrPosef& head, float* yawDeg) {
-    // OpenXR は右手系・+Y 上・-Z 前方。頭部の前方ベクトル（回転後の -Z 軸）を水平面へ投影して yaw を求める
-    const XrQuaternionf& q = head.orientation;
-    const float forwardX = -2.0f * (q.x * q.z + q.w * q.y);
-    const float forwardZ = -(1.0f - 2.0f * (q.x * q.x + q.y * q.y));
-    // 真上・真下を向いていて水平成分が無い場合は yaw 0 とする
-    const float yaw = (std::hypot(forwardX, forwardZ) > 1e-4f) ? std::atan2(-forwardX, -forwardZ) : 0.0f;
+XrVector3f RotateVector(const XrQuaternionf& q, const XrVector3f& v) {
+    // v' = v + 2w(u×v) + 2u×(u×v)、u = (x, y, z)
+    const float tx = 2.0f * (q.y * v.z - q.z * v.y);
+    const float ty = 2.0f * (q.z * v.x - q.x * v.z);
+    const float tz = 2.0f * (q.x * v.y - q.y * v.x);
+    return {v.x + q.w * tx + (q.y * tz - q.z * ty), v.y + q.w * ty + (q.z * tx - q.x * tz),
+            v.z + q.w * tz + (q.x * ty - q.y * tx)};
+}
 
+XrQuaternionf MultiplyQuaternion(const XrQuaternionf& a, const XrQuaternionf& b) {
+    return {a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y, a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+            a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w, a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z};
+}
+
+XrPosef MakeYawPitchPose(const XrPosef& head, float* yawDeg, float* pitchDeg) {
+    // OpenXR は右手系・+Y 上・-Z 前方。頭部の前方ベクトル（回転後の -Z 軸）から yaw と pitch を求める
+    const XrVector3f forward = RotateVector(head.orientation, {0.0f, 0.0f, -1.0f});
+    const float horizontal = std::hypot(forward.x, forward.z);
+    // 真上・真下を向いていて水平成分が無い場合は yaw 0 とする
+    const float yaw = (horizontal > 1e-4f) ? std::atan2(-forward.x, -forward.z) : 0.0f;
+    const float pitch = std::atan2(forward.y, horizontal);
+
+    // yaw（Y 軸）で回してから、その横軸（X 軸）で pitch だけ起こす。roll は入れない
+    const XrQuaternionf yawQ = {0.0f, std::sin(yaw * 0.5f), 0.0f, std::cos(yaw * 0.5f)};
+    const XrQuaternionf pitchQ = {std::sin(pitch * 0.5f), 0.0f, 0.0f, std::cos(pitch * 0.5f)};
     XrPosef pose{};
-    pose.orientation = {0.0f, std::sin(yaw * 0.5f), 0.0f, std::cos(yaw * 0.5f)};
+    pose.orientation = MultiplyQuaternion(yawQ, pitchQ);
     pose.position = head.position;
     if (yawDeg != nullptr) {
         *yawDeg = yaw * 180.0f / kPi;
+    }
+    if (pitchDeg != nullptr) {
+        *pitchDeg = pitch * 180.0f / kPi;
     }
     return pose;
 }
@@ -1008,14 +1028,13 @@ const XrCompositionLayerBaseHeader* LayerViewer::BuildLayer(XrSpace space, const
         cylinder_.centralAngle = options.centralAngleRad;
         // 高さ = radius * centralAngle / aspectRatio
         cylinder_.aspectRatio = aspectRatio;
+        // 高さ radius*θ/a の半分を radius の距離から見た角度
+        lastHalfHeightRad_ = std::atan(options.centralAngleRad / (2.0f * aspectRatio));
         return reinterpret_cast<const XrCompositionLayerBaseHeader*>(&cylinder_);
     }
 
-    // quad は pose が板の中心なので、center の yaw 方向に radius だけ前へ出す。
-    // center.orientation は yaw のみ (0, sin(θ/2), 0, cos(θ/2)) なので、-Z を回すと (-sinθ, 0, -cosθ)
-    const XrQuaternionf& q = center.orientation;
-    const float sinYaw = 2.0f * q.y * q.w;
-    const float cosYaw = 1.0f - 2.0f * q.y * q.y;
+    // quad は pose が板の中心なので、center の向き（yaw・pitch）の前方へ radius だけ出す
+    const XrVector3f forward = RotateVector(center.orientation, {0.0f, 0.0f, -options.radius});
     // シリンダーと同じ水平視野角を占める幅にする（中心付近の ppd は quad の方がわずかに高くなる）
     // 180° に近づくと幅が発散するので 170° で頭打ちにする
     const float quadAngle = std::min(options.centralAngleRad, 170.0f * kPi / 180.0f);
@@ -1028,8 +1047,9 @@ const XrCompositionLayerBaseHeader* LayerViewer::BuildLayer(XrSpace space, const
     quad_.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
     quad_.subImage = subImage;
     quad_.pose.orientation = center.orientation;
-    quad_.pose.position = {center.position.x - options.radius * sinYaw, center.position.y,
-                           center.position.z - options.radius * cosYaw};
+    quad_.pose.position = {center.position.x + forward.x, center.position.y + forward.y,
+                           center.position.z + forward.z};
     quad_.size = {width, width / aspectRatio};
+    lastHalfHeightRad_ = std::atan(width / aspectRatio / (2.0f * options.radius));
     return reinterpret_cast<const XrCompositionLayerBaseHeader*>(&quad_);
 }

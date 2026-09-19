@@ -21,6 +21,8 @@ add_library(vellum SHARED
     net_protocol.cpp
     display_timing.cpp
     params.cpp
+    status_hud.cpp
+    hud_overlay.cpp
     video_decoder.cpp
     video_sync.cpp
     # LZ4 r1.10.0 の単一ファイル実装（lib/lz4.c, lib/lz4.h をそのまま取り込んだもの）

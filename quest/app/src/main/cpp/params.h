@@ -4,6 +4,9 @@
 
 #include "xr_context.h"
 
+// debug.vellum.host が未設定のときの接続先（USB の adb reverse で PC につながる）
+constexpr const char* kDefaultHost = "127.0.0.1";
+
 // 実行時パラメータ。`adb shell setprop debug.vellum.<name> <value>` で変更する
 struct Params {
     float angleDeg = 70.0f;      // debug.vellum.angle    centralAngle（度）
@@ -13,7 +16,7 @@ struct Params {
     int image = 0;               // debug.vellum.image    画像 index
     int quad = 0;                // debug.vellum.quad     1: quad レイヤーで表示
     std::string recenter = "0";  // debug.vellum.recenter 値が変わったら再センタリング
-    std::string host;            // debug.vellum.host     QVDP サーバー。空なら静止画モード
+    std::string host;            // debug.vellum.host     QVDP サーバー。未設定なら kDefaultHost、"none" で静止画モード（空）
     int port = 9631;             // debug.vellum.port     QVDP サーバーのポート
     int refresh = 0;             // debug.vellum.refresh  表示リフレッシュレート（Hz）。0 なら対応する最大
     std::string decoder;         // debug.vellum.decoder  HEVC デコーダ名。空なら既定（AMediaCodec_createDecoderByType）
@@ -27,15 +30,18 @@ struct Params {
 // debug.vellum.* を読む。未設定・解釈できない値は既定値を使う
 Params ReadParams();
 
-// 右コントローラーの A/B ボタンで画像を送る（/interaction_profiles/oculus/touch_controller）
+// 右コントローラーの A/B ボタンで画像を送り、左コントローラーの X ボタンで再センタリングする
+// （/interaction_profiles/oculus/touch_controller）
 class ControllerInput {
 public:
     // session 生成後、最初の xrSyncActions より前に 1 回呼ぶ
     bool Init(XrInstance instance, XrSession session);
     void Shutdown();
 
-    // FOCUSED のときだけ入力を同期し、A の押下で +1、B の押下で -1 を返す
-    int PollImageStep(XrSessionState sessionState);
+    // FOCUSED のときだけ入力を同期し、A の押下で +1、B の押下で -1 を返す。
+    // recenterPressed が非 null なら、左 X ボタンが押されたか（debug.vellum.recenter と同じ
+    // 再センタリングを起こす用）を返す
+    int PollImageStep(XrSessionState sessionState, bool* recenterPressed = nullptr);
 
 private:
     bool WasPressed(XrAction action) const;
@@ -45,4 +51,5 @@ private:
     XrActionSet actionSet_ = XR_NULL_HANDLE;
     XrAction nextImage_ = XR_NULL_HANDLE;
     XrAction prevImage_ = XR_NULL_HANDLE;
+    XrAction recenter_ = XR_NULL_HANDLE;
 };
