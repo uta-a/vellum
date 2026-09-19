@@ -138,8 +138,8 @@ C++ Win32 で作り、サーバーのコードを取り込んで 1 つの exe �
 仮想モニタを最大 3 枚使い、Quest の中で画面ごとに配置する。設計は `docs/phase9-design.md`。
 
 - [ ] S0 実測: 仮想モニタ 2〜3 枚で AMF の同時セッション数、Quest の同時デコーダ数、USB 帯域を測る
-- [ ] S1 PC のサーバーを画面単位（SessionScreen）に分割する（N=1、プロトコルは不変）
-- [ ] S2 プロトコル: screen_list・交渉・画面ごとの流量制御を docs/protocol.md と両側の解析に入れる
+- [x] S1 PC のサーバーを画面単位（SessionScreen）に分割する（N=1、プロトコルは不変）
+- [x] S2 プロトコル: screen_list・交渉・画面ごとの流量制御を docs/protocol.md と両側の解析に入れる
 - [ ] S3 PC で複数画面を送る（CLI `--capture 1,2`）
 - [ ] S4 Quest で複数画面を表示する（固定の横並び）
 - [ ] S5 画面ごとの配置の保存と、操作の対象の切り替え
