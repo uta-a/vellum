@@ -54,6 +54,8 @@ enum TrayCommandId : int {
 };
 
 constexpr UINT kWmTrayCallback = WM_APP + 1;
+// 2 つ目の起動から、先に動いている vellum.exe へ「前に出て」と伝えるメッセージ
+constexpr UINT kWmActivateExisting = WM_APP + 2;
 constexpr UINT_PTR kTimerId = 1;
 constexpr UINT kTimerIntervalMs = 1000;
 constexpr size_t kMaxLogLines = 500;  // ログの直近表示件数の上限
@@ -772,6 +774,10 @@ LRESULT CALLBACK WndProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam
                 OnTimerTick(app);
             }
             return 0;
+        case kWmActivateExisting:
+            // 2 つ目の vellum.exe が起動されたので、トレイにいても前に出す
+            RestoreFromTray(app);
+            return 0;
         case kWmTrayCallback:
             if (app == nullptr) {
                 break;
@@ -827,12 +833,28 @@ LRESULT CALLBACK WndProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam
 }  // namespace
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int showCommand) {
+    const wchar_t kClassName[] = L"VellumMainWindow";
+
+    // 多重起動しない。既に動いていれば（トレイに隠れていても）そのウィンドウを前に出して終わる。
+    // ミューテックスはプロセス終了時に OS が閉じるので、明示的には閉じない
+    HANDLE singleInstance = CreateMutexW(nullptr, FALSE, L"Local\\vellum-gui-single-instance");
+    if (singleInstance != nullptr && GetLastError() == ERROR_ALREADY_EXISTS) {
+        HWND existing = FindWindowW(kClassName, nullptr);
+        if (existing != nullptr) {
+            DWORD existingProcess = 0;
+            GetWindowThreadProcessId(existing, &existingProcess);
+            // 起動したばかりのこちらが持つ前面化の権利を、先に動いている側へ渡す
+            AllowSetForegroundWindow(existingProcess);
+            PostMessageW(existing, kWmActivateExisting, 0, 0);
+        }
+        return 0;
+    }
+
     INITCOMMONCONTROLSEX icc{};
     icc.dwSize = sizeof(icc);
     icc.dwICC = ICC_STANDARD_CLASSES | ICC_WIN95_CLASSES;
     InitCommonControlsEx(&icc);
 
-    const wchar_t kClassName[] = L"VellumMainWindow";
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = WndProc;
