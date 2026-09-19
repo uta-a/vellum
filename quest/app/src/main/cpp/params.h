@@ -2,11 +2,9 @@
 
 #include <string>
 
+#include "connection_store.h"
 #include "screen_layout.h"
 #include "xr_context.h"
-
-// debug.vellum.host が未設定のときの接続先（USB の adb reverse で PC につながる）
-constexpr const char* kDefaultHost = "127.0.0.1";
 
 // 実行時パラメータ。`adb shell setprop debug.vellum.<name> <value>` で変更する
 struct Params {
@@ -17,8 +15,9 @@ struct Params {
     int image = 0;               // debug.vellum.image    画像 index
     int quad = 0;                // debug.vellum.quad     1: quad レイヤーで表示
     std::string recenter = "0";  // debug.vellum.recenter 値が変わったら再センタリング
-    std::string host;            // debug.vellum.host     QVDP サーバー。未設定なら kDefaultHost、"none" で静止画モード（空）
-    int port = 9631;             // debug.vellum.port     QVDP サーバーのポート
+    std::string host;            // debug.vellum.host     QVDP サーバー。未設定なら保存値 → kDefaultHost、"none" で静止画モード（空）
+    int port = kDefaultPort;     // debug.vellum.port     QVDP サーバーのポート（host が保存値のときは保存したポート）
+    bool hostExplicit = false;   // host が debug.vellum.host の明示値か（connection.txt に保存する対象）
     int refresh = 0;             // debug.vellum.refresh  表示リフレッシュレート（Hz）。0 なら対応する最大
     std::string decoder;         // debug.vellum.decoder  HEVC デコーダ名。空なら既定（AMediaCodec_createDecoderByType）
     int video = 1;               // debug.vellum.video    0 で動画デコード能力なしを宣言する（A/B 比較用）
@@ -28,8 +27,9 @@ struct Params {
     bool operator!=(const Params& other) const { return !(*this == other); }
 };
 
-// debug.vellum.* を読む。未設定・解釈できない値は既定値を使う
-Params ReadParams();
+// debug.vellum.* を読む。未設定・解釈できない値は既定値を使う。
+// 接続先は「setprop の明示値 > savedConnection（保存値。無ければ nullptr）> 既定」の順で決める
+Params ReadParams(const ConnectionEndpoint* savedConnection);
 
 // 右コントローラーの A/B ボタンで画像を送り、左コントローラーの X ボタンで再センタリングする。
 // 左右の aim pose・トリガー・親指スティックの前後は、画面をつかむ・操作バーの操作に使う

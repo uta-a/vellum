@@ -104,6 +104,80 @@ struct LayoutStore {
     }
 };
 
+// 接続先（debug.vellum.host / port の明示値）の保存（internalDataPath/connection.txt）。
+// 一度 Wi-Fi の接続先を setprop すれば、以後は setprop が空でも（再起動後も）そこへつなぎに行く
+struct ConnectionStore {
+    std::string path;  // 空なら保存しない
+    ConnectionEndpoint saved;
+    bool hasSaved = false;
+
+    const ConnectionEndpoint* Saved() const { return hasSaved ? &saved : nullptr; }
+
+    // 保存があれば読む。壊れている・知らない版なら保存なし（既定の接続先）として扱う
+    void Load() {
+        hasSaved = false;
+        if (path.empty()) {
+            return;
+        }
+        FILE* file = std::fopen(path.c_str(), "rb");
+        if (file == nullptr) {
+            LOGI("connection: %s not found; using the default endpoint", path.c_str());
+            return;
+        }
+        std::string text;
+        char buffer[256];
+        size_t read = 0;
+        while (text.size() <= kMaxConnectionFileBytes && (read = std::fread(buffer, 1, sizeof(buffer), file)) > 0) {
+            text.append(buffer, read);
+        }
+        std::fclose(file);
+        if (text.size() > kMaxConnectionFileBytes) {
+            LOGW("connection: %s is too large; using the default endpoint", path.c_str());
+            return;
+        }
+        hasSaved = ParseConnection(text, &saved);
+        if (hasSaved) {
+            LOGI("connection loaded: %s:%d", saved.host.c_str(), saved.port);
+        } else {
+            LOGW("connection: %s is invalid; using the default endpoint", path.c_str());
+        }
+    }
+
+    // params の接続先が setprop の明示値で、保存と違えば保存する。
+    // 書き込みに失敗してもこの実行中は新しい値を保存値として使う（500ms ごとに書き直そうとしないように）
+    void Update(const Params& params) {
+        ResolvedEndpoint resolved;
+        resolved.host = params.host;
+        resolved.port = params.port;
+        resolved.explicitHost = params.hostExplicit;
+        if (!ShouldSaveConnection(resolved, Saved())) {
+            return;
+        }
+        saved.host = params.host;
+        saved.port = params.port;
+        hasSaved = true;
+        if (path.empty()) {
+            return;
+        }
+        // 一時ファイルに書いてから rename する（書き込み途中で落ちても前の内容が残る）
+        const std::string text = SerializeConnection(saved);
+        const std::string temp = path + ".tmp";
+        FILE* file = std::fopen(temp.c_str(), "wb");
+        if (file == nullptr) {
+            LOGW("connection: cannot open %s: %s", temp.c_str(), std::strerror(errno));
+            return;
+        }
+        const bool written = std::fwrite(text.data(), 1, text.size(), file) == text.size();
+        const bool closed = std::fclose(file) == 0;
+        if (!written || !closed || std::rename(temp.c_str(), path.c_str()) != 0) {
+            LOGW("connection: failed to save %s: %s", path.c_str(), std::strerror(errno));
+            std::remove(temp.c_str());
+            return;
+        }
+        LOGI("connection saved: %s:%d", saved.host.c_str(), saved.port);
+    }
+};
+
 // 保存が無い・壊れているときの既定値。setprop（未設定なら angle 70 / radius 20 / flags bit0）から作る
 ScreenLayout LayoutFromParams(const Params& params) {
     ScreenLayout layout;
@@ -332,18 +406,24 @@ void android_main(android_app* app) {
         LOGE("OpenXR initialization failed");
     }
 
-    Params params = ReadParams();
-    size_t imageIndex = initialized ? WrapIndex(params.image, viewer.ImageCount()) : 0;
-    // 画面の配置。保存があればそれを使い、無ければ setprop の値から作って最初の頭部 pose の正面に置く
+    // 画面の配置と接続先の保存先。接続先は ReadParams の前に読む（setprop が空なら保存値を使うため）
+    ConnectionStore connectionStore;
     if (app->activity->internalDataPath != nullptr) {
         const std::string dir = app->activity->internalDataPath;
         if (mkdir(dir.c_str(), 0700) != 0 && errno != EEXIST) {
             LOGW("layout: cannot create %s: %s", dir.c_str(), std::strerror(errno));
         }
         layoutStore.path = dir + "/layout.txt";
+        connectionStore.path = dir + "/connection.txt";
     } else {
-        LOGW("internalDataPath is unavailable; the screen layout is not saved");
+        LOGW("internalDataPath is unavailable; the screen layout and the endpoint are not saved");
     }
+    connectionStore.Load();
+
+    Params params = ReadParams(connectionStore.Saved());
+    connectionStore.Update(params);
+    size_t imageIndex = initialized ? WrapIndex(params.image, viewer.ImageCount()) : 0;
+    // 画面の配置。保存があればそれを使い、無ければ setprop の値から作って最初の頭部 pose の正面に置く
     layoutStore.Load(LayoutFromParams(params));
     if (initialized) {
         net.SetEndpoint(params.host, params.port);
@@ -415,7 +495,8 @@ void android_main(android_app* app) {
         const auto now = std::chrono::steady_clock::now();
         if (now >= nextParamsPoll) {
             nextParamsPoll = now + kParamsPollInterval;
-            const Params latest = ReadParams();
+            const Params latest = ReadParams(connectionStore.Saved());
+            connectionStore.Update(latest);
             if (latest != params) {
                 // ネットワークモードでは表示内容が受信側で決まるので、画像切替は受け付けない
                 if (latest.image != params.image && latest.host.empty()) {

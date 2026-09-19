@@ -21,6 +21,7 @@ add_library(vellum SHARED
     net_protocol.cpp
     display_timing.cpp
     params.cpp
+    connection_store.cpp
     status_hud.cpp
     hud_overlay.cpp
     screen_layout.cpp
