@@ -110,7 +110,11 @@ bool Server::Start(uint16_t port, const std::string& bindAddress, const TileGrid
         *error = "WSAStartup failed";
         return false;
     }
-    SetGrid(grid);
+    // 今は screen 0 だけ（docs/phase9-design.md の S1）。以後は増減しない
+    if (channels_.empty()) {
+        channels_.emplace(0u, std::make_unique<ScreenChannel>(0u));
+    }
+    channels_.at(0)->SetGrid(grid);
 
     sockaddr_in address{};
     address.sin_family = AF_INET;
@@ -233,27 +237,13 @@ AcceptResult Server::WaitForClient(std::string* error) {
                   ntohs(peer.sin_port));
     Log(connectedLine);
 
-    {
-        std::lock_guard<std::mutex> lock(resendMutex_);
-        resendTiles_.clear();
-        resendAll_ = false;
+    for (auto& entry : channels_) {
+        entry.second->ResetForConnection();
     }
     {
         std::lock_guard<std::mutex> lock(rttMutex_);
         rtt_ = RttStats();
         pings_ = PingHistory();
-    }
-    {
-        std::lock_guard<std::mutex> lock(ackMutex_);
-        acks_.Clear();
-        flow_ = FlowStats();
-    }
-    ackedPackets_.store(0);
-    {
-        std::lock_guard<std::mutex> lock(videoMutex_);
-        clientCapsHevc_ = false;
-        clientCapsChanged_ = false;
-        keyframeRequested_ = false;
     }
     clientSocket_ = static_cast<uintptr_t>(client);
     connected_.store(true);
@@ -261,7 +251,15 @@ AcceptResult Server::WaitForClient(std::string* error) {
     return AcceptResult::kConnected;
 }
 
+ScreenChannel* Server::Channel(uint32_t screenId) {
+    const auto it = channels_.find(screenId);
+    return it == channels_.end() ? nullptr : it->second.get();
+}
+
 bool Server::Send(const std::vector<uint8_t>& packet) {
+    // 画面ごとのスレッドが同じソケットに書くので、1 パケットを書き終えるまで排他する
+    // （途中で他のパケットが割り込むとストリームが壊れる）
+    std::lock_guard<std::mutex> sendLock(sendMutex_);
     if (!connected_.load()) {
         return false;
     }
@@ -286,7 +284,8 @@ bool Server::Send(const std::vector<uint8_t>& packet) {
     return true;
 }
 
-bool Server::SendTileBatches(const std::vector<std::vector<uint8_t>>& packets,
+bool Server::SendTileBatches(ScreenChannel& channel,
+                             const std::vector<std::vector<uint8_t>>& packets,
                              uint16_t frameSeq) {
     if (packets.empty()) {
         return true;
@@ -296,13 +295,8 @@ bool Server::SendTileBatches(const std::vector<std::vector<uint8_t>>& packets,
     for (const std::vector<uint8_t>& packet : packets) {
         packetBytes.push_back(packet.size());
     }
-    {
-        // 送る前に記録する。送った直後に届いた batch_ack を「記録が空」と取り違えない
-        std::lock_guard<std::mutex> lock(ackMutex_);
-        acks_.AddFrame(frameSeq, packetBytes);
-        flow_.maxUnackedFrames = std::max<size_t>(flow_.maxUnackedFrames, acks_.UnackedFrames());
-        flow_.maxUnackedBytes = std::max<size_t>(flow_.maxUnackedBytes, acks_.UnackedBytes());
-    }
+    // 送る前に記録する。送った直後に届いた batch_ack を「記録が空」と取り違えない
+    channel.AddUnackedFrame(frameSeq, packetBytes);
     for (const std::vector<uint8_t>& packet : packets) {
         if (!Send(packet)) {
             return false;
@@ -311,12 +305,19 @@ bool Server::SendTileBatches(const std::vector<std::vector<uint8_t>>& packets,
     return true;
 }
 
-size_t Server::UnackedFrames() {
+void ScreenChannel::AddUnackedFrame(uint16_t frameSeq, const std::vector<size_t>& packetBytes) {
+    std::lock_guard<std::mutex> lock(ackMutex_);
+    acks_.AddFrame(frameSeq, packetBytes);
+    flow_.maxUnackedFrames = std::max<size_t>(flow_.maxUnackedFrames, acks_.UnackedFrames());
+    flow_.maxUnackedBytes = std::max<size_t>(flow_.maxUnackedBytes, acks_.UnackedBytes());
+}
+
+size_t ScreenChannel::UnackedFrames() {
     std::lock_guard<std::mutex> lock(ackMutex_);
     return acks_.UnackedFrames();
 }
 
-void Server::TakeFlowStats(FlowStats* stats) {
+void ScreenChannel::TakeFlowStats(FlowStats* stats) {
     std::lock_guard<std::mutex> lock(ackMutex_);
     *stats = flow_;
     // 送らなかった区間でも、残っている未確認ぶんは最大に含める
@@ -324,37 +325,57 @@ void Server::TakeFlowStats(FlowStats* stats) {
     flow_.maxUnackedBytes = acks_.UnackedBytes();
 }
 
-bool Server::RecordBatchAck(uint16_t frameSeq) {
-    char reason[96] = "";
+bool ScreenChannel::RecordBatchAck(uint16_t frameSeq, char* reason, size_t reasonSize) {
+    bool failed = false;
     bool unblocked = false;
     {
         std::lock_guard<std::mutex> lock(ackMutex_);
         const size_t framesBefore = acks_.UnackedFrames();
         if (acks_.UnackedPackets() == 0) {
-            std::snprintf(reason, sizeof(reason),
+            std::snprintf(reason, reasonSize,
                           "batch_ack (frame_seq %u) without a pending tile_batch",
                           static_cast<unsigned>(frameSeq));
+            failed = true;
         } else if (!acks_.Ack(frameSeq)) {
-            std::snprintf(reason, sizeof(reason),
+            std::snprintf(reason, reasonSize,
                           "batch_ack frame_seq %u does not match the oldest tile_batch",
                           static_cast<unsigned>(frameSeq));
+            failed = true;
         } else {
             unblocked = framesBefore >= kMaxUnackedFrames &&
                         acks_.UnackedFrames() < kMaxUnackedFrames;
         }
     }
-    if (reason[0] != '\0') {
-        // TCP なので順序は崩れない。食い違うのは相手の実装が仕様どおりでないとき
-        FailConnection(reason);
+    if (failed) {
         return false;
     }
     ackedPackets_.fetch_add(1);
-    // 未確認が上限以上から上限未満に戻った瞬間だけ、送りを見送って眠っているメインスレッドを
+    // 未確認が上限以上から上限未満に戻った瞬間だけ、送りを見送って眠っている送信スレッドを
     // 起こす。それ以外の ack では送れるかどうかが変わらないので起こさない
-    if (unblocked && wakeNotify_) {
-        wakeNotify_();
+    if (unblocked) {
+        Wake();
     }
     return true;
+}
+
+void ScreenChannel::ResetForConnection() {
+    {
+        std::lock_guard<std::mutex> lock(resendMutex_);
+        resendTiles_.clear();
+        resendAll_ = false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(ackMutex_);
+        acks_.Clear();
+        flow_ = FlowStats();
+    }
+    ackedPackets_.store(0);
+    {
+        std::lock_guard<std::mutex> lock(videoMutex_);
+        clientCapsHevc_ = false;
+        clientCapsChanged_ = false;
+        keyframeRequested_ = false;
+    }
 }
 
 bool Server::SendPing(uint16_t frameSeq) {
@@ -387,7 +408,7 @@ void Server::RecordPong(uint64_t serverTimeUs) {
     rtt_.maxMs = std::max<double>(rtt_.maxMs, ms);
 }
 
-void Server::SetGrid(const TileGrid& grid) {
+void ScreenChannel::SetGrid(const TileGrid& grid) {
     {
         std::lock_guard<std::mutex> lock(gridMutex_);
         grid_ = grid;
@@ -400,7 +421,13 @@ void Server::SetGrid(const TileGrid& grid) {
     resendAll_ = false;
 }
 
-void Server::TakeResendRequests(std::vector<TileIndex>* tiles, bool* allTiles) {
+void ScreenChannel::SnapshotGrid(TileGrid* grid, uint64_t* generation) {
+    std::lock_guard<std::mutex> lock(gridMutex_);
+    *grid = grid_;
+    *generation = gridGeneration_.load();
+}
+
+void ScreenChannel::TakeResendRequests(std::vector<TileIndex>* tiles, bool* allTiles) {
     std::lock_guard<std::mutex> lock(resendMutex_);
     tiles->swap(resendTiles_);
     resendTiles_.clear();
@@ -408,7 +435,33 @@ void Server::TakeResendRequests(std::vector<TileIndex>* tiles, bool* allTiles) {
     resendAll_ = false;
 }
 
-bool Server::TakeClientCapsChange(bool* hevcCapable) {
+void ScreenChannel::RecordResendRequest(const std::vector<TileIndex>& tiles, const TileGrid& grid,
+                                        uint64_t gridGeneration) {
+    {
+        std::lock_guard<std::mutex> lock(resendMutex_);
+        if (gridGeneration != gridGeneration_.load()) {
+            // 解釈している間に SetGrid された。古い grid の座標なので積まない
+            // （サイズ変更後は全タイルを送り直すので、要求を捨てても取りこぼさない）
+            return;
+        }
+        if (tiles.empty()) {
+            // count=0 は全画面の再送要求
+            resendAll_ = true;
+            resendTiles_.clear();
+        } else if (!resendAll_) {
+            resendTiles_.insert(resendTiles_.end(), tiles.begin(), tiles.end());
+            // 悪意のある繰り返しで無限に伸びないよう、タイル総数ぶんで頭打ちにする
+            if (resendTiles_.size() > static_cast<size_t>(grid.TileCount())) {
+                resendAll_ = true;
+                resendTiles_.clear();
+            }
+        }
+    }
+    // キャプチャはフレームが届くまで送信スレッドが眠っている。次のフレームを待たずに応える
+    Wake();
+}
+
+bool ScreenChannel::TakeClientCapsChange(bool* hevcCapable) {
     std::lock_guard<std::mutex> lock(videoMutex_);
     if (!clientCapsChanged_) {
         return false;
@@ -418,7 +471,7 @@ bool Server::TakeClientCapsChange(bool* hevcCapable) {
     return true;
 }
 
-bool Server::TakeKeyframeRequested() {
+bool ScreenChannel::TakeKeyframeRequested() {
     std::lock_guard<std::mutex> lock(videoMutex_);
     if (!keyframeRequested_) {
         return false;
@@ -427,22 +480,24 @@ bool Server::TakeKeyframeRequested() {
     return true;
 }
 
-void Server::RecordClientCaps(uint32_t flags) {
+void ScreenChannel::RecordClientCaps(uint32_t flags) {
     {
         std::lock_guard<std::mutex> lock(videoMutex_);
         clientCapsHevc_ = (flags & kClientCapHevc) != 0;
         clientCapsChanged_ = true;
     }
-    if (wakeNotify_) {
-        wakeNotify_();
-    }
+    Wake();
 }
 
-void Server::RecordKeyframeReq() {
+void ScreenChannel::RecordKeyframeReq() {
     {
         std::lock_guard<std::mutex> lock(videoMutex_);
         keyframeRequested_ = true;
     }
+    Wake();
+}
+
+void ScreenChannel::Wake() {
     if (wakeNotify_) {
         wakeNotify_();
     }
@@ -472,9 +527,9 @@ void Server::FailConnection(const char* reason) {
         std::snprintf(line, sizeof(line), "disconnecting client: %s", reason);
         Log(line);
         shutdown(static_cast<SOCKET>(clientSocket_), SD_BOTH);
-        // フレーム待ちで眠っているメインスレッドに切断を気づかせる
-        if (wakeNotify_) {
-            wakeNotify_();
+        // フレーム待ちで眠っている画面ごとの送信スレッドに切断を気づかせる
+        for (auto& entry : channels_) {
+            entry.second->Wake();
         }
     }
 }
@@ -517,20 +572,6 @@ void Server::ReceiveLoop() {
             return;
         }
 
-        // 画面サイズは接続中にも変わりうる（キャプチャ対象の解像度変更）。パケットごとに読み直す。
-        // Quest が古い config のタイル座標で出した resend_req が、変更後に届いて新しい grid で
-        // 範囲外になった場合は、ParseResendReq が失敗して切断になる（再接続で config からやり直す）
-        TileGrid grid;
-        uint64_t gridGeneration = 0;
-        {
-            std::lock_guard<std::mutex> lock(gridMutex_);
-            grid = grid_;
-            gridGeneration = gridGeneration_.load();
-        }
-        // resend_req・pong・batch_ack 以外は受け付けないので、払い出すバッファはこの上限で足りる。
-        // payload_len が 32MiB 以下でも、ここを超えていれば不正として切る
-        const size_t maxPayload = 4 + static_cast<size_t>(grid.TileCount()) * 4;
-
         PacketHeader header;
         if (!ParseHeader(headerBytes, kHeaderSize, &header)) {
             // magic 不一致か payload_len > 32MiB
@@ -549,7 +590,10 @@ void Server::ReceiveLoop() {
             FailConnection("unexpected codec from client");
             return;
         }
-        if (header.screenId != 0) {
+        // 画面ごとのパケットの宛先。今は screen 0 しか無いので、それ以外は不正として切る
+        // （docs/phase9-design.md の S2/S3 で扱いを変える）
+        ScreenChannel* const channel = Channel(header.screenId);
+        if (channel == nullptr) {
             FailConnection("unexpected screen_id from client");
             return;
         }
@@ -573,6 +617,16 @@ void Server::ReceiveLoop() {
             FailConnection("malformed keyframe_req");
             return;
         }
+        // 画面サイズは接続中にも変わりうる（キャプチャ対象の解像度変更）。パケットごとに読み直す。
+        // Quest が古い config のタイル座標で出した resend_req が、変更後に届いて新しい grid で
+        // 範囲外になった場合は、ParseResendReq が失敗して切断になる（再接続で config からやり直す）
+        TileGrid grid;
+        uint64_t gridGeneration = 0;
+        channel->SnapshotGrid(&grid, &gridGeneration);
+        // resend_req・pong・batch_ack・client_caps・keyframe_req 以外は受け付けないので、
+        // 払い出すバッファはこの上限で足りる。payload_len が 32MiB 以下でも、ここを超えていれば
+        // 不正として切る
+        const size_t maxPayload = 4 + static_cast<size_t>(grid.TileCount()) * 4;
         if (header.payloadLen > maxPayload) {
             FailConnection("payload too large");
             return;
@@ -613,7 +667,9 @@ void Server::ReceiveLoop() {
                 FailConnection("malformed batch_ack");
                 return;
             }
-            if (!RecordBatchAck(ackedSeq)) {
+            if (!channel->RecordBatchAck(ackedSeq, reason, sizeof(reason))) {
+                // TCP なので順序は崩れない。食い違うのは相手の実装が仕様どおりでないとき
+                FailConnection(reason);
                 return;
             }
             continue;
@@ -624,7 +680,7 @@ void Server::ReceiveLoop() {
                 FailConnection("malformed client_caps");
                 return;
             }
-            RecordClientCaps(flags);
+            channel->RecordClientCaps(flags);
             continue;
         }
         if (header.type == kTypeKeyframeReq) {
@@ -632,7 +688,7 @@ void Server::ReceiveLoop() {
                 FailConnection("malformed keyframe_req");
                 return;
             }
-            RecordKeyframeReq();
+            channel->RecordKeyframeReq();
             continue;
         }
 
@@ -643,30 +699,7 @@ void Server::ReceiveLoop() {
             return;
         }
 
-        {
-            std::lock_guard<std::mutex> lock(resendMutex_);
-            if (gridGeneration != gridGeneration_.load()) {
-                // 解釈している間に SetGrid された。古い grid の座標なので積まない
-                // （サイズ変更後は全タイルを送り直すので、要求を捨てても取りこぼさない）
-                continue;
-            }
-            if (tiles.empty()) {
-                // count=0 は全画面の再送要求
-                resendAll_ = true;
-                resendTiles_.clear();
-            } else if (!resendAll_) {
-                resendTiles_.insert(resendTiles_.end(), tiles.begin(), tiles.end());
-                // 悪意のある繰り返しで無限に伸びないよう、タイル総数ぶんで頭打ちにする
-                if (resendTiles_.size() > static_cast<size_t>(grid.TileCount())) {
-                    resendAll_ = true;
-                    resendTiles_.clear();
-                }
-            }
-        }
-        // キャプチャはフレームが届くまでメインスレッドが眠っている。次のフレームを待たずに応える
-        if (wakeNotify_) {
-            wakeNotify_();
-        }
+        channel->RecordResendRequest(tiles, grid, gridGeneration);
     }
 }
 

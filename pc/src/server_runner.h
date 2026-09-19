@@ -19,6 +19,7 @@
 namespace qvdp {
 
 class DiscoveryResponder;
+class SessionScreen;
 
 // --width/--height（合成パターン・連番 PNG）の既定値と上限。ParseArgs のバリデーションと
 // PrintUsage の表示にも使うので公開しておく
@@ -71,8 +72,8 @@ struct ServerRunnerStats {
     bool idle = false;
 };
 
-// 1 クライアントぶんのセッションを回す内部関数の戻り値（server_runner.cpp 専用だが、
-// テストしやすいようヘッダにも出しておく）
+// 1 クライアントぶんの画面のセッション（SessionScreen、session_screen.h）の終わり方
+// （ServerRunner の内部用だが、テストしやすいようヘッダにも出しておく）
 enum class SessionEnd {
     kDisconnected,  // 次のクライアントを待つ
     kSourceFailed,  // 画面の出どころが復旧不能。サーバーを終える
@@ -113,8 +114,7 @@ public:
     ServerRunnerStats GetStats() const;
 
 private:
-    void ThreadMain(ServerConfig config);
-    SessionEnd RunSession(Server& server, FrameSource& source, const ServerConfig& config);
+    void ThreadMain();
     void Logf(const char* fmt, ...);
     void Errorf(const char* fmt, ...);
     void EmitLog(const std::string& line);
@@ -135,7 +135,8 @@ private:
 
     // ThreadMain の中で構築し、Stop()/Join() から参照する。Start() が同期的に listen まで
     // 済ませてから thread_ を起動するので、スレッド開始後は他スレッドから読んでも安全
-    std::unique_ptr<FrameSource> source_;
+    // 画面ごとの送信（画面の出どころを持つ）。今は screen 0 だけ
+    std::unique_ptr<SessionScreen> screen_;
     std::unique_ptr<Server> server_;
     // LAN 探索（docs/protocol.md「LAN 探索」）の待ち受け。bind アドレスがループバック以外のときだけ
     // Start() が作る。ThreadMain は抜けるときに停止を要求するだけで、join と破棄は Stop()/Join() が行う

@@ -61,6 +61,7 @@ target_compile_options(video_encoder PRIVATE ${VELLUM_WARNINGS})
 # リンクする。amfrt64.dll 自体は実行時ロードなので、ドライバが無い環境でも起動できる
 add_library(server_runner STATIC
     src/server_runner.cpp
+    src/session_screen.cpp
     src/server.cpp
     src/frame_source.cpp
     src/capture_source.cpp
