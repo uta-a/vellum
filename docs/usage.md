@@ -196,17 +196,27 @@ pc\build\Release\vellum-server.exe --capture 0 --bind 192.168.1.4
 adb shell setprop debug.vellum.host 192.168.1.4    # PC の LAN の IP
 ```
 
+ループバック以外で待ち受けると、同じアドレスの UDP 9631 で LAN 探索（docs/protocol.md「LAN 探索」）にも
+答える（ログに `discovery: answering on 192.168.1.4:9631` が出る）。PC と Quest が同じルーターの下なら、
+`setprop` をしなくても Quest が PC を見つけてつなぎ、その接続先を保存する。
+
 QVDP は平文で認証もない。`--bind 0.0.0.0` にすると同じネットワークの誰でも画面を受信できる。
 初回は Windows ファイアウォールの許可ダイアログが出るので、プライベートネットワークだけ許可する。
+ファイアウォールは TCP 9631 に加えて UDP 9631 の受信も許可が要る（許可ダイアログはプログラム単位なので
+通常はそのまま両方通る。規則を手で作る場合は UDP も足す）。
 
 GUI（`vellum.exe`）の場合:
 
 1. 「接続」で Wi-Fi を選び、待ち受けアドレス（この PC のプライベート範囲の IPv4 とアダプタ名）を選んで「開始」。
    選んだアドレスだけで待ち受け、ログに「LAN に公開中（平文・認証なし）」の警告が出る
-2. 初回だけ Quest を USB でつなぎ、「Quest に接続」を押す（`adb reverse` はせず、アプリの起動と
-   `debug.vellum.port` / `debug.vellum.host` の設定を行う）。Quest はこの接続先を
-   アプリの内部ストレージ（`connection.txt`）に保存する
-3. 以後は USB 不要。Quest でアプリを起動すれば、保存した接続先につなぎに行く
+2. PC と Quest が同じルーターの下なら、USB なしで Quest のアプリを起動するだけでよい。Quest が LAN 探索で
+   PC を見つけてつなぎ、接続先をアプリの内部ストレージ（`connection.txt`）に保存する。探索中は Quest の
+   状態表示に `SEARCHING LAN / 127.0.0.1:9631` のように出る
+3. ルーターが 2 段になっているなどでブロードキャストが PC に届かない環境では見つからない。その場合は
+   初回だけ Quest を USB でつなぎ、「Quest に接続」を押す（`adb reverse` はせず、アプリの起動と
+   `debug.vellum.port` / `debug.vellum.host` の設定を行う）。Quest はこの接続先を保存する
+4. 以後は USB 不要。Quest でアプリを起動すれば、保存した接続先につなぎに行く（PC の IP が変わっても、
+   探索で見つかれば新しいアドレスに切り替えて保存し直す）
 
 「切断」は `debug.vellum.host` を空に戻すだけで、保存した接続先は Quest に残る。USB に戻すときは
 USB を選んで「Quest に接続」を 1 回押す（`127.0.0.1` が保存される）。Windows ファイアウォールの
@@ -217,6 +227,7 @@ USB を選んで「Quest に接続」を 1 回押す（`127.0.0.1` が保存さ�
 | 症状 | 確認すること |
 | --- | --- |
 | Quest に何も映らない | `adb reverse --list` に `tcp:9631` があるか。`adb shell getprop debug.vellum.host` が空か `127.0.0.1` か |
+| Wi-Fi で見つからない（`SEARCHING LAN` のまま） | サーバーのログに `discovery: answering on ...` が出ているか。ファイアウォールで UDP 9631 の受信が許可されているか。PC と Quest が同じルーターの下か（2 段のときは 6 の手順 3） |
 | 真っ黒のまま | サーバーのログに `capture:` のエラーが出ていないか。`--list-monitors` の番号が合っているか |
 | `adb install` が失敗する | `adb devices` に別の機器（タブレットなど）が出ていないか |
 | ヘッドセットを外すと止まる | 正常。装着を外すとアプリが一時停止し、かぶり直すと再開する |

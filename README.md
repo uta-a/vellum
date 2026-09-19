@@ -128,7 +128,9 @@ adb shell setprop debug.vellum.host none
 ```
 
 `127.0.0.1` は USB 接続（`adb reverse`）の場合。Wi-Fi で繋ぐときは PC の LAN の IP を入れる
-（「PC 側サーバー」の接続例を参照）。
+（「PC 側サーバー」の接続例を参照）。`debug.vellum.host` が空なら、つながるまでの間は LAN 探索
+（UDP 9631 のブロードキャスト。docs/protocol.md「LAN 探索」）で PC を探し、見つかればそちらへつないで
+接続先を保存する。探索中も保存値（無ければ `127.0.0.1`）への接続は試し続ける。
 
 受信中は 1 秒ごとに `net:` で始まる統計行が logcat に出る。
 
@@ -172,9 +174,13 @@ Android 機器がつながっていて Quest を 1 台に絞れないときは�
 待ち受けアドレスを 1 つ選んで、そのアドレスだけで待ち受ける（0.0.0.0 は使わない）。初回は Quest を
 USB でつないだまま「Quest に接続」を押す（`debug.vellum.host` / `debug.vellum.port` を設定し、
 Quest 側が接続先を保存する）。以後は USB なしで、Quest のアプリを起動すれば保存した接続先につなぎに行く。
+PC と Quest が同じルーターの下なら、この初回の USB も要らない（Wi-Fi で待ち受けている間は LAN 探索に
+答えるので、Quest のアプリを起動するだけで見つかって保存される）。ルーターが 2 段などでブロードキャストが
+届かない環境では、初回だけ USB で「Quest に接続」を行う。
 USB に戻すときは USB を選んで「Quest に接続」を 1 回押す（保存が 127.0.0.1 に戻る）。
-Windows ファイアウォールの許可ダイアログではプライベートネットワークだけを許可する。QVDP は平文・
-認証なしなので、Wi-Fi は信頼できる LAN でだけ使う（開始時にログへ警告を出す）。
+Windows ファイアウォールの許可ダイアログではプライベートネットワークだけを許可する（TCP 9631 と
+LAN 探索の UDP 9631）。QVDP も LAN 探索も平文・認証なしなので、Wi-Fi は信頼できる LAN でだけ使う
+（開始時にログへ警告を出す）。
 
 | オプション | 既定 | 内容 |
 | --- | --- | --- |
@@ -210,7 +216,8 @@ adb shell setprop debug.vellum.host 127.0.0.1
 使い終わったら `adb reverse --remove-all` で転送を外す。残しておくと、次にサーバーを起動したとき
 Quest のアプリがそのまま繋がり、画面が流れ始める。
 
-Wi-Fi。LAN に向けて待ち受け、Quest には PC の LAN の IP を設定する。
+Wi-Fi。LAN に向けて待ち受け、Quest には PC の LAN の IP を設定する。ループバック以外で待ち受けると
+LAN 探索にも答えるので（`discovery: answering on <addr>:9631`）、同じルーターの下なら `setprop` は省ける。
 
 ```
 pc\build\Release\vellum-server.exe --capture --bind 0.0.0.0
