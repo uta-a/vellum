@@ -148,8 +148,8 @@ ctest --test-dir pc/build -C Release --output-on-failure
 | `--bind <addr>` | 127.0.0.1 | 待ち受ける IPv4 アドレス |
 | `--port <n>` | 9631 | 待ち受けるポート |
 | `--fps <n>` | 10（`--capture` 時は 120） | 合成パターン・PNG では画面を調べて送る回数（毎秒）。`--capture` では送る頻度の上限（画面が変わったときだけ送る） |
-| `--video <mode>` | off | `hevc` にすると全画面を HEVC で送る実験モード（フェーズ4 段階1）。AMD GPU（AMF 対応）が必要で、非可逆になる。エンコーダの初期化に失敗した場合は可逆差分（tile_batch）のみで動く |
-| `--video-bitrate <n>` | 50 | `--video hevc` のビットレート（Mbps） |
+| `--video <mode>` | hevc | `hevc` は全画面を HEVC 動画で送る。AMD GPU（AMF 対応）が必要で、エンコーダの初期化に失敗した場合は可逆差分（tile_batch）のみで動く。`off` は可逆差分のみ |
+| `--video-bitrate <n>` | 50 | 動画のビットレート（Mbps） |
 
 `--capture` の画面サイズはモニタの解像度で決まる（`--width` / `--height` は無視）。Quest が受け付ける
 1 辺 8192px 以下・合計 16M ピクセル以下を超える画面は送らない。解像度を変えると config を送り直し、

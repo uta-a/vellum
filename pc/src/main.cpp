@@ -82,8 +82,9 @@ struct Options {
     uint16_t port = kDefaultPort;
     // 既定は USB（adb reverse）で使う前提のループバック。LAN に出すときは --bind で明示する
     std::string bindAddress = "127.0.0.1";
-    // 全画面を HEVC で送る実験モード（フェーズ4 段階1）。既定は off（可逆差分のみ）
-    VideoMode video = VideoMode::kOff;
+    // 全画面を HEVC で送る。文字の読みやすさが可逆差分と変わらなかったため既定は hevc。
+    // off は可逆差分のみ
+    VideoMode video = VideoMode::kHevc;
     int videoBitrateMbps = kDefaultVideoBitrateMbps;
 };
 
@@ -107,10 +108,10 @@ void PrintUsage() {
         "                      with --capture, an upper limit (default: %.0f)\n"
         "  --port <n>          TCP port (default: %u)\n"
         "  --bind <addr>       IPv4 address to listen on (default: 127.0.0.1)\n"
-        "  --video <mode>      off | hevc (default: off). hevc is an experimental,\n"
-        "                      lossy full-screen HEVC encode (phase4 stage1); it needs\n"
-        "                      an AMD GPU with AMF support and falls back to lossless\n"
-        "                      tile_batch only if the encoder cannot be created\n"
+        "  --video <mode>      hevc | off (default: hevc). hevc sends the full screen as\n"
+        "                      HEVC video; it needs an AMD GPU with AMF support and falls\n"
+        "                      back to lossless tile_batch if the encoder cannot be created.\n"
+        "                      off sends lossless tile diffs only\n"
         "  --video-bitrate <n> HEVC target bitrate in Mbps (default: %d)\n"
         "  --help              show this message\n",
         kDefaultWidth, kDefaultHeight, kDefaultFps, kDefaultCaptureMaxFps,

@@ -63,20 +63,18 @@ adb shell setprop debug.vellum.host 127.0.0.1
 adb shell setprop debug.vellum.recenter 1
 ```
 
-## 2b. 動画モード（ゲームなど動きの多い画面）
+## 2b. 動画モードと可逆モード
 
-既定の可逆差分は文字がくっきり見えるが、ゲームの戦闘画面のように画面全体が動き続けると
-USB の帯域を使い切ってカクつく。そういうときはサーバーを `--video hevc` 付きで起動すると、
-全画面を HEVC 動画で送る（実験モード）。
+既定では全画面を HEVC 動画で送る（`--video hevc`）。ゲームの戦闘画面のように画面全体が動き続けても
+USB の帯域に収まり、文字の読みやすさも可逆と変わらない。
+
+可逆差分（タイルごとの無劣化転送）で送りたいときは `--video off` を付ける。
 
 ```powershell
-pc\build\Release\vellum-server.exe --capture 0 --video hevc
+pc\build\Release\vellum-server.exe --capture 0 --video off
 ```
 
-Quest 側の手順は「2. 起動」と同じ。
-
 - 接続した最初から動画で送る（Quest が動画に対応していなければ、1 秒待ってから可逆で送る）
-- 動画中は非可逆なので、細かい文字は可逆よりぼやける。文字を読む作業には `--video` なしの既定で使う
 - AMD の GPU（AMF 対応）が必要。エンコーダの初期化に失敗したときは理由を 1 行出して、可逆差分だけで動く
 - ビットレートは `--video-bitrate 80` のように Mbps で変えられる（既定 50）
 - 画面が止まっている間は、可逆と同じく何も送らない
@@ -111,7 +109,7 @@ adb shell "setprop debug.vellum.host ''"
 | シャープニングを切る | `adb shell setprop debug.vellum.flags 0`（既定 1） |
 | マウスカーソルを送らない | サーバーを `--no-cursor` 付きで起動 |
 | 送る頻度の上限を変える | サーバーを `--fps 240` などで起動（キャプチャ時の既定は 120） |
-| ゲームなど動きの多い画面を滑らかにする | サーバーを `--video hevc` 付きで起動（「2b. 動画モード」を参照） |
+| 可逆差分で送る | サーバーを `--video off` 付きで起動（「2b. 動画モードと可逆モード」を参照） |
 
 ## 5. 状態の確認
 
