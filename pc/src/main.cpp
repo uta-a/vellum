@@ -339,6 +339,29 @@ SessionEnd RunSession(qvdp::Server& server, qvdp::FrameSource& source, const Opt
     std::unique_ptr<qvdp::VideoEncoder> videoEncoder;
     qvdp::VideoSession videoSession;
     bool wasInVideoMode = false;
+    // ソースが GPU テクスチャを直接渡せる（CaptureSource）なら、そのデバイスで VideoEncoder を
+    // 初期化し、CPU への読み戻しをしない（フェーズ5）。合成パターン・連番 PNG は対応しないので
+    // 従来どおり CPU の BGRA を Encode() に渡す
+    const bool useGpuEncode =
+        options.video == Options::VideoMode::kHevc && source.GpuDevice() != nullptr;
+    // useGpuEncode のとき、videoEncoder が今使っているデバイスの世代（source.GpuDeviceGeneration()）。
+    // デバイスロスト復帰でソースのデバイスが作り直されたら、videoEncoder も作り直す
+    uint64_t videoDeviceGeneration = 0;
+    // videoEncoder を (作り直して) 初期化する。成功したら videoDeviceGeneration を今のソースの
+    // デバイス世代に合わせる。失敗したら videoEncoder を空にして false を返す
+    // （videoSession.SetSupported(false) は呼び出し側の責任）
+    auto initVideoEncoder = [&](std::string* initError) -> bool {
+        videoEncoder = std::make_unique<qvdp::VideoEncoder>();
+        const int encoderFps = std::max(1, static_cast<int>(std::lround(fps)));
+        ID3D11Device* const gpuDevice = useGpuEncode ? source.GpuDevice() : nullptr;
+        if (!videoEncoder->Init(grid.width, grid.height, encoderFps, options.videoBitrateMbps,
+                                initError, gpuDevice)) {
+            videoEncoder.reset();
+            return false;
+        }
+        videoDeviceGeneration = source.GpuDeviceGeneration();
+        return true;
+    };
 
     const Clock::time_point start = Clock::now();
     Clock::time_point nextFrame = start;
@@ -422,14 +445,15 @@ SessionEnd RunSession(qvdp::Server& server, qvdp::FrameSource& source, const Opt
             }
         }
 
-        const std::vector<uint8_t>& frame = source.Frame(frameIndex++);
-
         // HEVC 動画モードの交渉（docs/protocol.md）。client_caps / keyframe_req は毎周回取り出す
         // （count=0 の resend_req は動画モード中の扱いを後で決めるので、ここでは見ない）。
         // config の flags bit0 を立てていない（videoSession.Supported() が false）ときは
         // OnClientCaps/RequestKeyframe 側で無視される（互換性）
         // Supported() になる前（最初の config を送る前）に届いた client_caps は取り出さずに残し、
-        // エンコーダを作って flags bit0 を立てた後の周回で反映する
+        // エンコーダを作って flags bit0 を立てた後の周回で反映する。
+        // source.Frame() より先に行う: videoSession.InVideoMode() が変わるこの周回のうちに
+        // source.SetVideoMode() へ反映し、モード切替の直後のフレームで古い CPU/GPU の内容を
+        // 使わないようにするため
         bool hevcCapable = false;
         if (videoSession.Supported() && server.TakeClientCapsChange(&hevcCapable)) {
             videoSession.OnClientCaps(hevcCapable);
@@ -449,6 +473,9 @@ SessionEnd RunSession(qvdp::Server& server, qvdp::FrameSource& source, const Opt
             // 動画モードへ入る前の可逆キーフレーム、または動画モードを抜けた後のリファイン
             keyframe = true;
         }
+
+        source.SetVideoMode(videoSession.InVideoMode());
+        const std::vector<uint8_t>& frame = source.Frame(frameIndex++);
 
         const qvdp::SourceState state = source.State();
         if (state == qvdp::SourceState::kFailed) {
@@ -504,20 +531,16 @@ SessionEnd RunSession(qvdp::Server& server, qvdp::FrameSource& source, const Opt
             // 再呼び出しを想定していないので、新しいインスタンスに差し替える。失敗したら理由を
             // 1 行出し、このセッションでは以後可逆差分だけで動く（config の flags bit0 は立てない）
             if (options.video == Options::VideoMode::kHevc) {
-                videoEncoder = std::make_unique<qvdp::VideoEncoder>();
                 std::string videoError;
-                const int encoderFps = std::max(1, static_cast<int>(std::lround(fps)));
-                if (videoEncoder->Init(grid.width, grid.height, encoderFps,
-                                       options.videoBitrateMbps, &videoError)) {
+                if (initVideoEncoder(&videoError)) {
                     videoSession.SetSupported(true);
-                    std::printf("video: HEVC encoder ready (%dx%d, usage=%s, bitrate=%dMbps)\n",
+                    std::printf("video: HEVC encoder ready (%dx%d, usage=%s, bitrate=%dMbps%s)\n",
                                 grid.width, grid.height, videoEncoder->UsageName().c_str(),
-                                options.videoBitrateMbps);
+                                options.videoBitrateMbps, useGpuEncode ? ", gpu" : "");
                 } else {
                     std::printf(
                         "video: HEVC encoder init failed (%s); using lossless tile_batch only\n",
                         videoError.c_str());
-                    videoEncoder.reset();
                     videoSession.SetSupported(false);
                 }
                 std::fflush(stdout);
@@ -543,6 +566,27 @@ SessionEnd RunSession(qvdp::Server& server, qvdp::FrameSource& source, const Opt
                 keyframe = true;
             }
             resized = true;
+        }
+
+        // GPU 直結（useGpuEncode）で、デバイスロスト・モニタ再オープンでソースの D3D11 デバイスが
+        // 作り直された（世代が進んだ）が、解像度は変わらなかった場合。videoEncoder は古いデバイスを
+        // 指したままになるので、resized と同じ理由で作り直す（IDR を要求する）
+        if (!resized && useGpuEncode && videoEncoder != nullptr &&
+            source.GpuDeviceGeneration() != videoDeviceGeneration) {
+            std::printf("video: capture GPU device changed; rebuilding the HEVC encoder\n");
+            std::string rebuildError;
+            if (initVideoEncoder(&rebuildError)) {
+                std::printf("video: HEVC encoder rebuilt for the new device (usage=%s)\n",
+                            videoEncoder->UsageName().c_str());
+                videoSession.RequestKeyframe();
+            } else {
+                std::printf(
+                    "video: HEVC encoder rebuild failed after a device change (%s); falling back "
+                    "to lossless tile_batch\n",
+                    rebuildError.c_str());
+                videoSession.SetSupported(false);
+            }
+            std::fflush(stdout);
         }
 
         // --video hevc は最初から動画にする。接続直後は可逆キーフレームを送らずに client_caps を待ち、
@@ -630,87 +674,93 @@ SessionEnd RunSession(qvdp::Server& server, qvdp::FrameSource& source, const Opt
             if (flowBlocked) {
                 ++statSkippedFrames;
             } else {
-                const bool forceIdr = videoSession.TakeNeedsIdr();
-                std::vector<uint8_t> encoded;
-                bool isIdr = false;
-                std::string videoError;
-                const Clock::time_point encodeStart = Clock::now();
-                const bool ok =
-                    videoEncoder->Encode(frame.data(), static_cast<size_t>(grid.width) * 4,
-                                         forceIdr, &encoded, &isIdr, &videoError);
-                statEncode.Add(Clock::now() - encodeStart);
-                if (!ok) {
-                    if (videoError != lastVideoEncodeError) {
-                        std::printf("video: encode failed (%s); requesting a keyframe\n",
-                                    videoError.c_str());
-                        std::fflush(stdout);
-                        lastVideoEncodeError = videoError;
-                    }
-                    videoSession.RequestKeyframe();
-                    // 連続失敗が続くと動画モードのまま何も送られず Quest の画面が止まるので、
-                    // しきい値に達したらエンコーダを 1 回作り直し、それも failed だったら可逆に戻す
-                    switch (videoSession.OnEncodeFailure()) {
-                        case qvdp::EncodeFailureAction::kNone:
-                            break;
-                        case qvdp::EncodeFailureAction::kRebuildEncoder: {
-                            std::printf(
-                                "video: repeated encode failures; rebuilding the HEVC encoder\n");
+                // GPU 直結のときは CaptureSource が持つ GPU テクスチャをそのまま渡す（CPU 読み戻し
+                // なし）。まだ 1 枚も届いていなければ（接続直後の 1 周回だけ起こりうる）何もしない
+                ID3D11Texture2D* const gpuTexture = useGpuEncode ? source.GpuTexture() : nullptr;
+                if (useGpuEncode && gpuTexture == nullptr) {
+                    // 何も送らない。次の周回で GPU テクスチャが揃っているはず
+                } else {
+                    const bool forceIdr = videoSession.TakeNeedsIdr();
+                    std::vector<uint8_t> encoded;
+                    bool isIdr = false;
+                    std::string videoError;
+                    const Clock::time_point encodeStart = Clock::now();
+                    const bool ok =
+                        useGpuEncode
+                            ? videoEncoder->EncodeTexture(gpuTexture, forceIdr, &encoded, &isIdr,
+                                                          &videoError)
+                            : videoEncoder->Encode(frame.data(),
+                                                   static_cast<size_t>(grid.width) * 4, forceIdr,
+                                                   &encoded, &isIdr, &videoError);
+                    statEncode.Add(Clock::now() - encodeStart);
+                    if (!ok) {
+                        if (videoError != lastVideoEncodeError) {
+                            std::printf("video: encode failed (%s); requesting a keyframe\n",
+                                        videoError.c_str());
                             std::fflush(stdout);
-                            videoEncoder = std::make_unique<qvdp::VideoEncoder>();
-                            std::string rebuildError;
-                            const int encoderFps = std::max(1, static_cast<int>(std::lround(fps)));
-                            if (videoEncoder->Init(grid.width, grid.height, encoderFps,
-                                                   options.videoBitrateMbps, &rebuildError)) {
-                                std::printf("video: HEVC encoder rebuilt (usage=%s)\n",
-                                            videoEncoder->UsageName().c_str());
-                                std::fflush(stdout);
-                            } else {
+                            lastVideoEncodeError = videoError;
+                        }
+                        videoSession.RequestKeyframe();
+                        // 連続失敗が続くと動画モードのまま何も送られず Quest の画面が止まるので、
+                        // しきい値に達したらエンコーダを 1 回作り直し、それも failed だったら可逆に戻す
+                        switch (videoSession.OnEncodeFailure()) {
+                            case qvdp::EncodeFailureAction::kNone:
+                                break;
+                            case qvdp::EncodeFailureAction::kRebuildEncoder: {
                                 std::printf(
-                                    "video: HEVC encoder rebuild failed (%s); falling back to "
-                                    "lossless tile_batch\n",
-                                    rebuildError.c_str());
+                                    "video: repeated encode failures; rebuilding the HEVC encoder\n");
+                                std::fflush(stdout);
+                                std::string rebuildError;
+                                if (initVideoEncoder(&rebuildError)) {
+                                    std::printf("video: HEVC encoder rebuilt (usage=%s)\n",
+                                                videoEncoder->UsageName().c_str());
+                                } else {
+                                    std::printf(
+                                        "video: HEVC encoder rebuild failed (%s); falling back to "
+                                        "lossless tile_batch\n",
+                                        rebuildError.c_str());
+                                    videoSession.SetSupported(false);
+                                }
+                                std::fflush(stdout);
+                                break;
+                            }
+                            case qvdp::EncodeFailureAction::kGiveUp:
+                                std::printf(
+                                    "video: encode still failing after rebuilding the encoder; "
+                                    "falling back to lossless tile_batch\n");
                                 std::fflush(stdout);
                                 videoEncoder.reset();
                                 videoSession.SetSupported(false);
-                            }
-                            break;
+                                break;
                         }
-                        case qvdp::EncodeFailureAction::kGiveUp:
-                            std::printf(
-                                "video: encode still failing after rebuilding the encoder; "
-                                "falling back to lossless tile_batch\n");
-                            std::fflush(stdout);
-                            videoEncoder.reset();
-                            videoSession.SetSupported(false);
-                            break;
-                    }
-                } else {
-                    lastVideoEncodeError.clear();
-                    videoSession.OnEncodeSuccess();
-                    std::vector<uint8_t> packet = qvdp::BuildHevcFrame(
-                        frameSeq, isIdr, static_cast<uint16_t>(grid.width),
-                        static_cast<uint16_t>(grid.height), encoded.data(), encoded.size());
-                    const size_t packetBytes = packet.size();
-                    std::vector<std::vector<uint8_t>> packets;
-                    packets.push_back(std::move(packet));
-                    const Clock::time_point sendStart = Clock::now();
-                    // 未確認の記録に積んでから送る（tile_batch と同じ経路。batch_ack が
-                    // 追いつくまで次のフレームは送らない）
-                    if (!server.SendTileBatches(packets, frameSeq)) {
-                        return SessionEnd::kDisconnected;
-                    }
-                    const Clock::time_point sent = Clock::now();
-                    statSend.Add(sent - sendStart);
-                    statPacketBytes += packetBytes;
-                    if (originTimed) {
-                        statTotal.Add(sent - originArrived);
-                        statEndToEnd.Add(sent - originCaptured);
-                    }
-                    lastChange = now;
-                    ++statFrames;
-                    ++statVideoFrames;
-                    if (isIdr) {
-                        ++statIdrCount;
+                    } else {
+                        lastVideoEncodeError.clear();
+                        videoSession.OnEncodeSuccess();
+                        std::vector<uint8_t> packet = qvdp::BuildHevcFrame(
+                            frameSeq, isIdr, static_cast<uint16_t>(grid.width),
+                            static_cast<uint16_t>(grid.height), encoded.data(), encoded.size());
+                        const size_t packetBytes = packet.size();
+                        std::vector<std::vector<uint8_t>> packets;
+                        packets.push_back(std::move(packet));
+                        const Clock::time_point sendStart = Clock::now();
+                        // 未確認の記録に積んでから送る（tile_batch と同じ経路。batch_ack が
+                        // 追いつくまで次のフレームは送らない）
+                        if (!server.SendTileBatches(packets, frameSeq)) {
+                            return SessionEnd::kDisconnected;
+                        }
+                        const Clock::time_point sent = Clock::now();
+                        statSend.Add(sent - sendStart);
+                        statPacketBytes += packetBytes;
+                        if (originTimed) {
+                            statTotal.Add(sent - originArrived);
+                            statEndToEnd.Add(sent - originCaptured);
+                        }
+                        lastChange = now;
+                        ++statFrames;
+                        ++statVideoFrames;
+                        if (isIdr) {
+                            ++statIdrCount;
+                        }
                     }
                 }
                 // tile_batch の diffed と同じ役目（上限の間隔は実際に処理した周回だけ数える）

@@ -2,8 +2,20 @@
 // GPU/ドライバがない）では 77 を返して終了する。CTest 側は SKIP_RETURN_CODE 77 で SKIP 扱いにする
 // （pc/tests/CMakeLists.txt）
 #undef NDEBUG
+
+// windows.h の min/max マクロが std::min/std::max とぶつかるので止める
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+#include <d3d11.h>
+
+#include <winrt/base.h>
+
 #include <cassert>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -50,6 +62,108 @@ void FillGradientFrame(std::vector<uint8_t>* frame, int frameIndex) {
             row += 4;
         }
     }
+}
+
+// フェーズ5（GPU 内で完結するエンコード）の疎通確認。CaptureSource が動画モードで行うのと同じ経路
+// （自前の D3D11 デバイス上に BGRA テクスチャを置き、その同じデバイスで初期化した VideoEncoder に
+// CPU を経由せず渡す）を、自前のテクスチャで再現する。amfrt64.dll が無い環境はここに来る前に
+// main() が既に 77 で抜けている
+void RunGpuTextureTest() {
+    constexpr int kGpuFrameCount = 30;
+
+    winrt::com_ptr<ID3D11Device> device;
+    winrt::com_ptr<ID3D11DeviceContext> context;
+    const HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0,
+                                         D3D11_SDK_VERSION, device.put(), nullptr, context.put());
+    if (FAILED(hr)) {
+        std::fprintf(stderr,
+                    "test_video_encoder: D3D11CreateDevice failed for the GPU texture test: "
+                    "0x%08x\n",
+                    static_cast<uint32_t>(hr));
+        std::exit(1);
+    }
+
+    VideoEncoder gpuEncoder;
+    std::string gpuError;
+    if (!gpuEncoder.Init(kWidth, kHeight, kFps, kBitrateMbps, &gpuError, device.get())) {
+        // 同じ環境で CPU 版の Init は main() で既に成功しているので、ここでの失敗は
+        // GPU テクスチャ経路固有の問題。SKIP ではなく失敗にする
+        std::fprintf(stderr, "test_video_encoder: GPU texture Init failed: %s\n", gpuError.c_str());
+        std::exit(1);
+    }
+
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = static_cast<UINT>(kWidth);
+    desc.Height = static_cast<UINT>(kHeight);
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    winrt::com_ptr<ID3D11Texture2D> gpuTexture;
+    if (FAILED(device->CreateTexture2D(&desc, nullptr, gpuTexture.put()))) {
+        std::fprintf(stderr, "test_video_encoder: CreateTexture2D(gpuTexture) failed\n");
+        std::exit(1);
+    }
+
+    // CaptureSource と同じく、CPU からは staging テクスチャに書いてから GPU 上で
+    // CopyResource するだけにする（CPU からエンコーダ用テクスチャへ直接書き込む経路は使わない）
+    D3D11_TEXTURE2D_DESC stagingDesc = desc;
+    stagingDesc.Usage = D3D11_USAGE_STAGING;
+    stagingDesc.BindFlags = 0;
+    stagingDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    winrt::com_ptr<ID3D11Texture2D> staging;
+    if (FAILED(device->CreateTexture2D(&stagingDesc, nullptr, staging.put()))) {
+        std::fprintf(stderr, "test_video_encoder: CreateTexture2D(staging) failed\n");
+        std::exit(1);
+    }
+
+    std::vector<uint8_t> frame(static_cast<size_t>(kWidth) * kHeight * 4);
+    double totalMs = 0.0;
+    for (int i = 0; i < kGpuFrameCount; ++i) {
+        FillGradientFrame(&frame, i);
+
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(context->Map(staging.get(), 0, D3D11_MAP_WRITE, 0, &mapped))) {
+            std::fprintf(stderr, "test_video_encoder: Map(staging) failed at frame %d\n", i);
+            std::exit(1);
+        }
+        const size_t rowBytes = static_cast<size_t>(kWidth) * 4;
+        const uint8_t* src = frame.data();
+        uint8_t* dst = static_cast<uint8_t*>(mapped.pData);
+        for (int y = 0; y < kHeight; ++y) {
+            std::memcpy(dst, src, rowBytes);
+            src += rowBytes;
+            dst += mapped.RowPitch;
+        }
+        context->Unmap(staging.get(), 0);
+        context->CopyResource(gpuTexture.get(), staging.get());
+
+        std::vector<uint8_t> out;
+        bool isIdr = false;
+        std::string error;
+        const bool forceIdr = (i == 0);
+        const bool ok = gpuEncoder.EncodeTexture(gpuTexture.get(), forceIdr, &out, &isIdr, &error);
+        if (!ok) {
+            std::fprintf(stderr, "test_video_encoder: EncodeTexture failed at frame %d: %s\n", i,
+                        error.c_str());
+            std::exit(1);
+        }
+        assert(!out.empty());
+
+        std::vector<NalUnit> units;
+        assert(SplitAnnexBNalUnits(out.data(), out.size(), &units));
+        assert(ContainsHevcIdr(units) == isIdr);
+        if (i == 0) {
+            assert(isIdr);
+        }
+        totalMs += gpuEncoder.LastEncodeMs();
+    }
+
+    std::printf("test_video_encoder: gpu texture path ok (frames=%d avg_encode=%.3fms)\n",
+               kGpuFrameCount, totalMs / kGpuFrameCount);
+    std::fflush(stdout);
 }
 
 }  // namespace
@@ -141,6 +255,9 @@ int main() {
     assert(pCount == static_cast<size_t>(kFrameCount) - 2);
     // (4) 平均エンコード時間は 5ms 以下（RX 7800 XT での実測を想定）
     assert(averageMs <= kMaxAverageEncodeMs);
+
+    // フェーズ5: GPU テクスチャを直接渡す経路（CaptureSource が動画モードで使うのと同じ経路）
+    RunGpuTextureTest();
 
     std::printf("test_video_encoder: ok\n");
     return 0;

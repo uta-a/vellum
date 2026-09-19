@@ -88,9 +88,12 @@ AMF_RESULT SubmitAndWaitForOutput(amf::AMFComponent* component, amf::AMFSurface*
 struct VideoEncoder::Impl {
     ~Impl();
 
-    bool Init(int widthIn, int heightIn, int fpsIn, int bitrateMbps, std::string* error);
+    bool Init(int widthIn, int heightIn, int fpsIn, int bitrateMbps, std::string* error,
+             ID3D11Device* sharedDevice);
     bool Encode(const uint8_t* bgra, size_t stride, bool forceIdr, std::vector<uint8_t>* out,
                bool* isIdr, std::string* error);
+    bool EncodeTexture(ID3D11Texture2D* texture, bool forceIdr, std::vector<uint8_t>* out,
+                       bool* isIdr, std::string* error);
 
     bool LoadRuntime(std::string* error);
     bool CreateDevice(std::string* error);
@@ -100,6 +103,11 @@ struct VideoEncoder::Impl {
     bool TryInitEncoder(AMF_SURFACE_FORMAT format, std::string* error);
     void ConfigureEncoderStaticProperties();
     bool UploadBgra(const uint8_t* bgra, size_t stride, std::string* error);
+    // input を（必要なら VideoConverter で変換してから）エンコーダへ送り、出力を 1 個取り出して
+    // out に詰める。Encode()/EncodeTexture() の共通の後半部分
+    bool EncodeSurface(amf::AMFSurface* input, bool forceIdr, std::vector<uint8_t>* out,
+                       bool* isIdr, std::string* error,
+                       std::chrono::steady_clock::time_point encodeStart);
 
     HMODULE amfModule = nullptr;
     amf::AMFFactory* factory = nullptr;  // DLL 内のシングルトン。Release は要らない
@@ -111,6 +119,9 @@ struct VideoEncoder::Impl {
     winrt::com_ptr<ID3D11Device> device;
     winrt::com_ptr<ID3D11DeviceContext> deviceContext;
     winrt::com_ptr<ID3D11Texture2D> inputTexture;
+    // Init() に渡された、CaptureSource 等と共有する DX11 デバイス（EncodeTexture 用）。
+    // 所有権はこちらにはない（参照カウントだけ device に足す）。nullptr なら自前のデバイスを作る
+    ID3D11Device* externalDevice = nullptr;
 
     int width = 0;
     int height = 0;
@@ -208,15 +219,28 @@ bool VideoEncoder::Impl::LoadRuntime(std::string* error) {
 }
 
 bool VideoEncoder::Impl::CreateDevice(std::string* error) {
-    const HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0,
-                                         D3D11_SDK_VERSION, device.put(), nullptr,
-                                         deviceContext.put());
-    if (FAILED(hr)) {
-        char message[64];
-        std::snprintf(message, sizeof(message), "D3D11CreateDevice failed: 0x%08x",
-                      static_cast<uint32_t>(hr));
-        *error = message;
-        return false;
+    if (externalDevice != nullptr) {
+        // 呼び出し側（CaptureSource）のデバイスをそのまま使う。参照カウントだけ足す
+        // （所有権は呼び出し側のまま）。immediate context も共有する
+        device.copy_from(externalDevice);
+        externalDevice->GetImmediateContext(deviceContext.put());
+        // AMF が同じ immediate context をドライバ内部のスレッドから使っても壊れないよう、
+        // 共有デバイスではマルチスレッド保護を明示的に有効にする（AMF のサンプルと同じ）
+        winrt::com_ptr<ID3D10Multithread> multithread = device.try_as<ID3D10Multithread>();
+        if (multithread) {
+            multithread->SetMultithreadProtected(TRUE);
+        }
+    } else {
+        const HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr,
+                                             0, D3D11_SDK_VERSION, device.put(), nullptr,
+                                             deviceContext.put());
+        if (FAILED(hr)) {
+            char message[64];
+            std::snprintf(message, sizeof(message), "D3D11CreateDevice failed: 0x%08x",
+                          static_cast<uint32_t>(hr));
+            *error = message;
+            return false;
+        }
     }
     const AMF_RESULT initDx11Result = context->InitDX11(device.get());
     if (initDx11Result != AMF_OK) {
@@ -372,11 +396,12 @@ bool VideoEncoder::Impl::TryInitEncoder(AMF_SURFACE_FORMAT format, std::string* 
 }
 
 bool VideoEncoder::Impl::Init(int widthIn, int heightIn, int fpsIn, int bitrateMbps,
-                              std::string* error) {
+                              std::string* error, ID3D11Device* sharedDevice) {
     width = widthIn;
     height = heightIn;
     fps = fpsIn > 0 ? fpsIn : 1;
     bitrateBits = static_cast<int64_t>(bitrateMbps) * 1'000'000;
+    externalDevice = sharedDevice;
 
     if (!LoadRuntime(error)) {
         return false;
@@ -437,21 +462,54 @@ bool VideoEncoder::Impl::UploadBgra(const uint8_t* bgra, size_t stride, std::str
 
 bool VideoEncoder::Impl::Encode(const uint8_t* bgra, size_t stride, bool forceIdr,
                                 std::vector<uint8_t>* out, bool* isIdr, std::string* error) {
-    out->clear();
-    *isIdr = false;
-
     if (!UploadBgra(bgra, stride, error)) {
+        out->clear();
+        *isIdr = false;
         return false;
     }
+    const auto encodeStart = std::chrono::steady_clock::now();
+    return EncodeSurface(inputSurface, forceIdr, out, isIdr, error, encodeStart);
+}
 
+bool VideoEncoder::Impl::EncodeTexture(ID3D11Texture2D* texture, bool forceIdr,
+                                       std::vector<uint8_t>* out, bool* isIdr, std::string* error) {
+    out->clear();
+    *isIdr = false;
+    if (externalDevice == nullptr) {
+        *error = "EncodeTexture requires Init() with a shared D3D11 device";
+        return false;
+    }
+    if (texture == nullptr) {
+        *error = "EncodeTexture: texture is null";
+        return false;
+    }
     const auto encodeStart = std::chrono::steady_clock::now();
 
-    amf::AMFSurface* encodeInput = inputSurface;
+    // 呼び出し側（CaptureSource）が持つテクスチャをそのまま包む。CPU 読み戻しは行わない
+    amf::AMFSurfacePtr wrapped;
+    const AMF_RESULT wrapResult = context->CreateSurfaceFromDX11Native(texture, &wrapped, nullptr);
+    if (wrapResult != AMF_OK) {
+        char message[80];
+        std::snprintf(message, sizeof(message),
+                      "CreateSurfaceFromDX11Native(capture texture) failed (AMF_RESULT=%d)",
+                      static_cast<int>(wrapResult));
+        *error = message;
+        return false;
+    }
+    return EncodeSurface(wrapped, forceIdr, out, isIdr, error, encodeStart);
+}
+
+bool VideoEncoder::Impl::EncodeSurface(amf::AMFSurface* input, bool forceIdr,
+                                       std::vector<uint8_t>* out, bool* isIdr, std::string* error,
+                                       std::chrono::steady_clock::time_point encodeStart) {
+    // 失敗したときに呼び出し前の内容が残らないよう、Encode()/EncodeTexture() のどちらからでも消す
+    out->clear();
+    *isIdr = false;
+    amf::AMFSurface* encodeInput = input;
     amf::AMFSurfacePtr convertedSurface;  // usedConverter のときだけ使う（RAII で Release される）
     if (usedConverter) {
         amf::AMFData* convertedData = nullptr;
-        const AMF_RESULT convertResult =
-            SubmitAndWaitForOutput(converter, inputSurface, &convertedData);
+        const AMF_RESULT convertResult = SubmitAndWaitForOutput(converter, input, &convertedData);
         if (convertResult != AMF_OK) {
             char message[64];
             std::snprintf(message, sizeof(message), "VideoConverter failed (AMF_RESULT=%d)",
@@ -514,13 +572,19 @@ VideoEncoder::~VideoEncoder() {
     delete impl_;
 }
 
-bool VideoEncoder::Init(int width, int height, int fps, int bitrateMbps, std::string* error) {
-    return impl_->Init(width, height, fps, bitrateMbps, error);
+bool VideoEncoder::Init(int width, int height, int fps, int bitrateMbps, std::string* error,
+                        ID3D11Device* sharedDevice) {
+    return impl_->Init(width, height, fps, bitrateMbps, error, sharedDevice);
 }
 
 bool VideoEncoder::Encode(const uint8_t* bgra, size_t stride, bool forceIdr,
                          std::vector<uint8_t>* out, bool* isIdr, std::string* error) {
     return impl_->Encode(bgra, stride, forceIdr, out, isIdr, error);
+}
+
+bool VideoEncoder::EncodeTexture(ID3D11Texture2D* texture, bool forceIdr, std::vector<uint8_t>* out,
+                                 bool* isIdr, std::string* error) {
+    return impl_->EncodeTexture(texture, forceIdr, out, isIdr, error);
 }
 
 double VideoEncoder::LastEncodeMs() const {

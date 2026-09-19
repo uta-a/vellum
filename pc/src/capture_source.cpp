@@ -271,6 +271,19 @@ public:
     std::string StateReason() const override;
     bool TakeCaptureStats(CaptureStats* stats) override;
 
+    // 動画モード（フェーズ5）。CPU への読み戻しをせず、GPU 上のテクスチャのまま返す
+    void SetVideoMode(bool enabled) override;
+    ID3D11Device* GpuDevice() const override { return d3dDevice_.get(); }
+    uint64_t GpuDeviceGeneration() const override { return deviceGeneration_; }
+    ID3D11Texture2D* GpuTexture() const override {
+        // デバイスロストを検出してから RecoverDevice() で作り直すまでの間は、removed になった
+        // デバイスのテクスチャをエンコーダに渡さない（呼び出し側は nullptr ならこのフレームを送らない）
+        if (!videoMode_ || deviceLost_.load()) {
+            return nullptr;
+        }
+        return videoTexture_.get();
+    }
+
 private:
     bool CreateDevice(std::string* error);
     bool CreateItem(const MonitorEntry& monitor, std::string* error);
@@ -299,6 +312,12 @@ private:
     // 部分読み戻しの後、画面全体をまだ読み直していない（控えから読み直す必要がある）
     bool RefreshPending() const { return partialSinceFull_ && lastFrameValid_; }
     void EnsureStaging(int width, int height);
+    // videoTexture_ を width x height（DEFAULT usage、BGRA8）で用意し直す。作り直した直後は
+    // videoTexture_ が空なので、呼び出し側は必ずこの後にコピーを発行すること
+    void EnsureVideoTexture(int width, int height);
+    // frame の内容を CPU に読み戻さず、GPU 上で videoTexture_ にコピーする（動画モード用）。
+    // 使えないフレームなら false（videoTexture_ は前のまま）
+    bool CopyToVideoTexture(const wgc::Direct3D11CaptureFrame& frame);
     // 送れるサイズか。送れなければ理由を入れて false
     bool FitsLimits(int width, int height, std::string* reason) const;
     void LogOnce(LogSite site, const winrt::hresult_error& e, const char* what);
@@ -318,6 +337,15 @@ private:
     // --dirty-regions のときだけ作る
     winrt::com_ptr<ID3D11Texture2D> lastFrame_;
     bool lastFrameValid_ = false;
+    // 動画モード（SetVideoMode(true)）の間、キャプチャした画面を CPU に読み戻さず置いておく
+    // GPU 上のテクスチャ（DEFAULT usage、BGRA8）。VideoEncoder::EncodeTexture にそのまま渡す
+    bool videoMode_ = false;
+    winrt::com_ptr<ID3D11Texture2D> videoTexture_;
+    int videoTextureWidth_ = 0;
+    int videoTextureHeight_ = 0;
+    // GpuDevice() が返すデバイスを作り直す（CreateDevice を呼ぶ）たびに進む番号。呼び出し側が
+    // VideoEncoder の作り直しが要るかを見分けるのに使う
+    uint64_t deviceGeneration_ = 0;
 
     wgd::Direct3D11::IDirect3DDevice device_{nullptr};
     wgc::GraphicsCaptureItem item_{nullptr};
@@ -482,6 +510,11 @@ bool CaptureSource::CreateDevice(std::string* error) {
     stagingHeight_ = 0;
     lastFrame_ = nullptr;
     lastFrameValid_ = false;
+    videoTexture_ = nullptr;
+    videoTextureWidth_ = 0;
+    videoTextureHeight_ = 0;
+    // 新しいデバイスになった。呼び出し側（RunSession）はこれで VideoEncoder を作り直す
+    ++deviceGeneration_;
 
     try {
         const winrt::com_ptr<IDXGIDevice> dxgiDevice = d3dDevice_.as<IDXGIDevice>();
@@ -699,6 +732,9 @@ void CaptureSource::RecoverDevice() {
     staging_ = nullptr;
     lastFrame_ = nullptr;
     lastFrameValid_ = false;
+    videoTexture_ = nullptr;
+    videoTextureWidth_ = 0;
+    videoTextureHeight_ = 0;
     context_ = nullptr;
     d3dDevice_ = nullptr;
 
@@ -937,7 +973,9 @@ const std::vector<uint8_t>& CaptureSource::Frame(int frameIndex) {
     if (frame == nullptr) {
         // WGC は画面が変わったときしかフレームをくれない。前回の内容をそのまま返す。
         // ただし変化領域だけを読んだまま画面が止まったら、控えから画面全体を読み直す
-        if (RefreshPending() && Clock::now() - lastFullReadback_ >= kFullReadbackInterval) {
+        // （動画モード中は変化領域・控えを使わないので何もしない）
+        if (!videoMode_ && RefreshPending() &&
+            Clock::now() - lastFullReadback_ >= kFullReadbackInterval) {
             try {
                 updated_ = RefreshFromLastFrame();
             } catch (const winrt::hresult_error& e) {
@@ -956,7 +994,8 @@ const std::vector<uint8_t>& CaptureSource::Frame(int frameIndex) {
     }
 
     try {
-        updated_ = ReadBack(frame, dirtyKnown, dirty);
+        // 動画モード中は CPU に読み戻さず、GPU 上でエンコーダ用テクスチャにコピーするだけ
+        updated_ = videoMode_ ? CopyToVideoTexture(frame) : ReadBack(frame, dirtyKnown, dirty);
         timing_ = timing;
         timingValid_ = true;
         frame.Close();
@@ -970,7 +1009,7 @@ const std::vector<uint8_t>& CaptureSource::Frame(int frameIndex) {
             LogOnce(kSiteReadback, e, "readback failed");
         }
     }
-    if (!updated_) {
+    if (!updated_ && !videoMode_) {
         // 受け取ったフレームを読み戻せなかった。その変化領域は失われたので、次は画面全体を読む
         needFullReadback_ = true;
     }
@@ -1238,6 +1277,71 @@ void CaptureSource::EnsureStaging(int width, int height) {
     needFullReadback_ = true;
 }
 
+void CaptureSource::EnsureVideoTexture(int width, int height) {
+    if (videoTexture_ != nullptr && videoTextureWidth_ == width && videoTextureHeight_ == height) {
+        return;
+    }
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = static_cast<UINT>(width);
+    desc.Height = static_cast<UINT>(height);
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    videoTexture_ = nullptr;
+    winrt::check_hresult(d3dDevice_->CreateTexture2D(&desc, nullptr, videoTexture_.put()));
+    videoTextureWidth_ = width;
+    videoTextureHeight_ = height;
+}
+
+bool CaptureSource::CopyToVideoTexture(const wgc::Direct3D11CaptureFrame& frame) {
+    const winrt::Windows::Graphics::SizeInt32 size = frame.ContentSize();
+    std::string reason;
+    if (!FitsLimits(size.Width, size.Height, &reason)) {
+        // 送れないサイズ。コピーせず、前のテクスチャを持ったまま送信を止める（範囲に戻れば再開する）
+        sizeReason_ = reason;
+        return false;
+    }
+    sizeReason_.clear();
+
+    winrt::com_ptr<ID3D11Texture2D> texture;
+    const auto access = frame.Surface().as<DxgiInterfaceAccess>();
+    winrt::check_hresult(access->GetInterface(winrt::guid_of<ID3D11Texture2D>(), texture.put_void()));
+
+    D3D11_TEXTURE2D_DESC desc{};
+    texture->GetDesc(&desc);
+    if (desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM) {
+        return false;
+    }
+    if (desc.Width < static_cast<UINT>(size.Width) || desc.Height < static_cast<UINT>(size.Height)) {
+        // 解像度が上がった直後の 1 枚は古い（小さい）テクスチャに切り詰められている
+        return false;
+    }
+
+    EnsureVideoTexture(size.Width, size.Height);
+
+    // 動画モードは差分を取らないので、常に画面全体を GPU 上でコピーする
+    // （CPU 読み戻しの ReadBack と違い、変化領域は使わない）
+    if (desc.Width == static_cast<UINT>(size.Width) && desc.Height == static_cast<UINT>(size.Height)) {
+        context_->CopyResource(videoTexture_.get(), texture.get());
+    } else {
+        // 解像度が下がった直後は、大きいテクスチャの左上に新しい画面が載っている
+        D3D11_BOX box{};
+        box.right = static_cast<UINT>(size.Width);
+        box.bottom = static_cast<UINT>(size.Height);
+        box.back = 1;
+        context_->CopySubresourceRegion(videoTexture_.get(), 0, 0, 0, 0, texture.get(), 0, &box);
+    }
+
+    width_ = size.Width;
+    height_ = size.Height;
+    dirtyKnown_ = false;
+    dirtyRects_.clear();
+    return true;
+}
+
 bool CaptureSource::LastFrameTiming(FrameTiming* timing) const {
     if (!updated_ || !timingValid_) {
         return false;
@@ -1257,6 +1361,18 @@ bool CaptureSource::TakeCaptureStats(CaptureStats* stats) {
     statReadbackMaxMs_ = 0.0;
     statFullReadbacks_ = 0;
     return true;
+}
+
+void CaptureSource::SetVideoMode(bool enabled) {
+    if (videoMode_ == enabled) {
+        return;
+    }
+    videoMode_ = enabled;
+    if (!enabled) {
+        // CPU の読み戻しに戻る。buffer_ は動画モード中は更新していないので、次の Frame() では
+        // 古い内容のまま返さず、画面全体を読み直す
+        needFullReadback_ = true;
+    }
 }
 
 }  // namespace
