@@ -4,7 +4,6 @@
 
 #include <cmath>
 
-#include "layer_viewer.h"
 #include "log.h"
 #include "third_party/mini_font5x7.h"
 
@@ -197,32 +196,30 @@ bool HudOverlay::PrepareFrame() {
     return imageGeneration_[index] == contentGeneration_;
 }
 
-const XrCompositionLayerBaseHeader* HudOverlay::BuildLayer(XrSpace space, const XrPosef& center, float radius,
-                                                           float belowRad) {
+float HudOverlay::HeightAt(float distance) {
+    return 2.0f * distance * std::tan(kWidthRad * 0.5f) / kAspect;
+}
+
+float HudOverlay::GapAt(float distance) {
+    return distance * std::tan(kGapRad);
+}
+
+const XrCompositionLayerBaseHeader* HudOverlay::BuildLayer(XrSpace space, const XrPosef& pose, float distance) {
     XrSwapchainSubImage subImage{};
     subImage.swapchain = swapchain_;
     subImage.imageRect.offset = {0, 0};
     subImage.imageRect.extent = {kWidth, kHeight};
     subImage.imageArrayIndex = 0;
 
-    const float widthMeters = 2.0f * radius * std::tan(kWidthRad * 0.5f);
+    const float widthMeters = 2.0f * distance * std::tan(kWidthRad * 0.5f);
     const float heightMeters = widthMeters / kAspect;
-    // メインの画面があれば、その下端から隙間と帯の半分だけさらに下へ振る
-    const float tilt =
-        belowRad > 0.0f ? belowRad + kGapRad + std::atan(heightMeters * 0.5f / radius) : 0.0f;
-    // center の横軸（X）で下へ回した向き。帯はその向きの正面に、視線に正対させて置く
-    const XrQuaternionf down = {std::sin(-tilt * 0.5f), 0.0f, 0.0f, std::cos(-tilt * 0.5f)};
-    const XrQuaternionf orientation = MultiplyQuaternion(center.orientation, down);
-    const XrVector3f forward = RotateVector(orientation, {0.0f, 0.0f, -radius});
 
     quad_ = {XR_TYPE_COMPOSITION_LAYER_QUAD};
     quad_.layerFlags = 0;
     quad_.space = space;
     quad_.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
     quad_.subImage = subImage;
-    quad_.pose.orientation = orientation;
-    quad_.pose.position = {center.position.x + forward.x, center.position.y + forward.y,
-                           center.position.z + forward.z};
+    quad_.pose = pose;
     quad_.size = {widthMeters, heightMeters};
     return reinterpret_cast<const XrCompositionLayerBaseHeader*>(&quad_);
 }

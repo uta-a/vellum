@@ -38,12 +38,16 @@ target_include_directories(vellum_video_sync PUBLIC ${VELLUM_CPP_DIR})
 add_library(vellum_status_hud STATIC ${VELLUM_CPP_DIR}/status_hud.cpp)
 target_include_directories(vellum_status_hud PUBLIC ${VELLUM_CPP_DIR})
 
+# screen_layout（画面の配置・レイでの操作・保存形式）も GL / OpenXR / Android に依存しない
+add_library(vellum_screen_layout STATIC ${VELLUM_CPP_DIR}/screen_layout.cpp)
+target_include_directories(vellum_screen_layout PUBLIC ${VELLUM_CPP_DIR})
+
 enable_testing()
 
 # テストフレームワークは使わない。assert が落ちなければ成功（Release でも assert を有効にする）
-foreach(name test_net_protocol test_display_timing test_video_sync test_status_hud)
+foreach(name test_net_protocol test_display_timing test_video_sync test_status_hud test_screen_layout)
     add_executable(${name} ${name}.cpp)
     target_link_libraries(${name} PRIVATE vellum_net_protocol vellum_display_timing vellum_video_sync
-                          vellum_status_hud)
+                          vellum_status_hud vellum_screen_layout)
     add_test(NAME ${name} COMMAND ${name})
 endforeach()

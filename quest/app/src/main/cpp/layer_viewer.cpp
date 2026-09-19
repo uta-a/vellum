@@ -988,8 +988,7 @@ void LayerViewer::ReportNetLatency(NetClient* net, bool submitted, int64_t endMi
     }
 }
 
-const XrCompositionLayerBaseHeader* LayerViewer::BuildLayer(XrSpace space, const XrPosef& center,
-                                                            const LayerOptions& options) {
+const XrCompositionLayerBaseHeader* LayerViewer::BuildLayer(XrSpace space, const LayerOptions& options) {
     XrSwapchainSubImage subImage{};
     subImage.swapchain = swapchain_;
     subImage.imageRect.offset = {0, 0};
@@ -1023,22 +1022,16 @@ const XrCompositionLayerBaseHeader* LayerViewer::BuildLayer(XrSpace space, const
         cylinder_.space = space;
         cylinder_.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
         cylinder_.subImage = subImage;
-        cylinder_.pose = center;
+        cylinder_.pose = options.pose;
         cylinder_.radius = options.radius;
         cylinder_.centralAngle = options.centralAngleRad;
         // 高さ = radius * centralAngle / aspectRatio
         cylinder_.aspectRatio = aspectRatio;
-        // 高さ radius*θ/a の半分を radius の距離から見た角度
-        lastHalfHeightRad_ = std::atan(options.centralAngleRad / (2.0f * aspectRatio));
         return reinterpret_cast<const XrCompositionLayerBaseHeader*>(&cylinder_);
     }
 
-    // quad は pose が板の中心なので、center の向き（yaw・pitch）の前方へ radius だけ出す
-    const XrVector3f forward = RotateVector(center.orientation, {0.0f, 0.0f, -options.radius});
-    // シリンダーと同じ水平視野角を占める幅にする（中心付近の ppd は quad の方がわずかに高くなる）
-    // 180° に近づくと幅が発散するので 170° で頭打ちにする
-    const float quadAngle = std::min(options.centralAngleRad, 170.0f * kPi / 180.0f);
-    const float width = 2.0f * options.radius * std::tan(quadAngle * 0.5f);
+    // quad は pose が板の中心
+    const float width = options.quadWidth;
 
     quad_ = {XR_TYPE_COMPOSITION_LAYER_QUAD};
     quad_.next = next;
@@ -1046,10 +1039,7 @@ const XrCompositionLayerBaseHeader* LayerViewer::BuildLayer(XrSpace space, const
     quad_.space = space;
     quad_.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
     quad_.subImage = subImage;
-    quad_.pose.orientation = center.orientation;
-    quad_.pose.position = {center.position.x + forward.x, center.position.y + forward.y,
-                           center.position.z + forward.z};
+    quad_.pose = options.pose;
     quad_.size = {width, width / aspectRatio};
-    lastHalfHeightRad_ = std::atan(width / aspectRatio / (2.0f * options.radius));
     return reinterpret_cast<const XrCompositionLayerBaseHeader*>(&quad_);
 }

@@ -69,6 +69,22 @@ bool CreateBooleanAction(XrInstance instance, XrActionSet actionSet, const char*
     return XrCheck(instance, xrCreateAction(actionSet, &info, action), "xrCreateAction");
 }
 
+// 左右の手（subaction path）ごとに値を持つアクション
+bool CreateHandAction(XrInstance instance, XrActionSet actionSet, const char* name, const char* localizedName,
+                      XrActionType type, const XrPath handPaths[2], XrAction* action) {
+    XrActionCreateInfo info{XR_TYPE_ACTION_CREATE_INFO};
+    strncpy(info.actionName, name, XR_MAX_ACTION_NAME_SIZE - 1);
+    strncpy(info.localizedActionName, localizedName, XR_MAX_LOCALIZED_ACTION_NAME_SIZE - 1);
+    info.actionType = type;
+    info.countSubactionPaths = 2;
+    info.subactionPaths = handPaths;
+    return XrCheck(instance, xrCreateAction(actionSet, &info, action), "xrCreateAction");
+}
+
+bool ToPath(XrInstance instance, const char* text, XrPath* path) {
+    return XrCheck(instance, xrStringToPath(instance, text, path), "xrStringToPath");
+}
+
 }  // namespace
 
 bool Params::operator==(const Params& other) const {
@@ -123,13 +139,23 @@ bool ControllerInput::Init(XrInstance instance, XrSession session) {
     instance_ = instance;
     session_ = session;
 
+    if (!ToPath(instance_, "/user/hand/left", &handPaths_[0]) ||
+        !ToPath(instance_, "/user/hand/right", &handPaths_[1])) {
+        return false;
+    }
+
     XrActionSetCreateInfo setInfo{XR_TYPE_ACTION_SET_CREATE_INFO};
     strncpy(setInfo.actionSetName, "viewer", XR_MAX_ACTION_SET_NAME_SIZE - 1);
     strncpy(setInfo.localizedActionSetName, "Viewer", XR_MAX_LOCALIZED_ACTION_SET_NAME_SIZE - 1);
     if (!XrCheck(instance_, xrCreateActionSet(instance_, &setInfo, &actionSet_), "xrCreateActionSet") ||
         !CreateBooleanAction(instance_, actionSet_, "next_image", "Next image", &nextImage_) ||
         !CreateBooleanAction(instance_, actionSet_, "prev_image", "Previous image", &prevImage_) ||
-        !CreateBooleanAction(instance_, actionSet_, "recenter", "Recenter", &recenter_)) {
+        !CreateBooleanAction(instance_, actionSet_, "recenter", "Recenter", &recenter_) ||
+        !CreateHandAction(instance_, actionSet_, "aim", "Aim", XR_ACTION_TYPE_POSE_INPUT, handPaths_, &aimPose_) ||
+        !CreateHandAction(instance_, actionSet_, "trigger", "Trigger", XR_ACTION_TYPE_FLOAT_INPUT, handPaths_,
+                          &trigger_) ||
+        !CreateHandAction(instance_, actionSet_, "thumbstick_y", "Thumbstick Y", XR_ACTION_TYPE_FLOAT_INPUT,
+                          handPaths_, &thumbstickY_)) {
         return false;
     }
 
@@ -137,6 +163,9 @@ bool ControllerInput::Init(XrInstance instance, XrSession session) {
     XrPath aClick = XR_NULL_PATH;
     XrPath bClick = XR_NULL_PATH;
     XrPath xClick = XR_NULL_PATH;
+    XrPath aimPaths[2] = {XR_NULL_PATH, XR_NULL_PATH};
+    XrPath triggerPaths[2] = {XR_NULL_PATH, XR_NULL_PATH};
+    XrPath stickPaths[2] = {XR_NULL_PATH, XR_NULL_PATH};
     if (!XrCheck(instance_, xrStringToPath(instance_, "/interaction_profiles/oculus/touch_controller", &profile),
                  "xrStringToPath") ||
         !XrCheck(instance_, xrStringToPath(instance_, "/user/hand/right/input/a/click", &aClick),
@@ -144,7 +173,13 @@ bool ControllerInput::Init(XrInstance instance, XrSession session) {
         !XrCheck(instance_, xrStringToPath(instance_, "/user/hand/right/input/b/click", &bClick),
                  "xrStringToPath") ||
         !XrCheck(instance_, xrStringToPath(instance_, "/user/hand/left/input/x/click", &xClick),
-                 "xrStringToPath")) {
+                 "xrStringToPath") ||
+        !ToPath(instance_, "/user/hand/left/input/aim/pose", &aimPaths[0]) ||
+        !ToPath(instance_, "/user/hand/right/input/aim/pose", &aimPaths[1]) ||
+        !ToPath(instance_, "/user/hand/left/input/trigger/value", &triggerPaths[0]) ||
+        !ToPath(instance_, "/user/hand/right/input/trigger/value", &triggerPaths[1]) ||
+        !ToPath(instance_, "/user/hand/left/input/thumbstick/y", &stickPaths[0]) ||
+        !ToPath(instance_, "/user/hand/right/input/thumbstick/y", &stickPaths[1])) {
         return false;
     }
 
@@ -152,6 +187,12 @@ bool ControllerInput::Init(XrInstance instance, XrSession session) {
         {nextImage_, aClick},
         {prevImage_, bClick},
         {recenter_, xClick},
+        {aimPose_, aimPaths[0]},
+        {aimPose_, aimPaths[1]},
+        {trigger_, triggerPaths[0]},
+        {trigger_, triggerPaths[1]},
+        {thumbstickY_, stickPaths[0]},
+        {thumbstickY_, stickPaths[1]},
     };
     XrInteractionProfileSuggestedBinding suggested{XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
     suggested.interactionProfile = profile;
@@ -165,10 +206,30 @@ bool ControllerInput::Init(XrInstance instance, XrSession session) {
     XrSessionActionSetsAttachInfo attachInfo{XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO};
     attachInfo.countActionSets = 1;
     attachInfo.actionSets = &actionSet_;
-    return XrCheck(instance_, xrAttachSessionActionSets(session_, &attachInfo), "xrAttachSessionActionSets");
+    if (!XrCheck(instance_, xrAttachSessionActionSets(session_, &attachInfo), "xrAttachSessionActionSets")) {
+        return false;
+    }
+
+    // aim pose の action space。作れなくてもボタン操作は使えるので、その手のレイ操作だけ無効にする
+    for (int i = 0; i < 2; ++i) {
+        XrActionSpaceCreateInfo spaceInfo{XR_TYPE_ACTION_SPACE_CREATE_INFO};
+        spaceInfo.action = aimPose_;
+        spaceInfo.subactionPath = handPaths_[i];
+        spaceInfo.poseInActionSpace.orientation.w = 1.0f;
+        if (!XrCheck(instance_, xrCreateActionSpace(session_, &spaceInfo, &aimSpaces_[i]), "xrCreateActionSpace")) {
+            aimSpaces_[i] = XR_NULL_HANDLE;
+        }
+    }
+    return true;
 }
 
 void ControllerInput::Shutdown() {
+    for (XrSpace& space : aimSpaces_) {
+        if (space != XR_NULL_HANDLE) {
+            xrDestroySpace(space);
+            space = XR_NULL_HANDLE;
+        }
+    }
     // action は action set と一緒に破棄される
     if (actionSet_ != XR_NULL_HANDLE) {
         xrDestroyActionSet(actionSet_);
@@ -176,13 +237,18 @@ void ControllerInput::Shutdown() {
         nextImage_ = XR_NULL_HANDLE;
         prevImage_ = XR_NULL_HANDLE;
         recenter_ = XR_NULL_HANDLE;
+        aimPose_ = XR_NULL_HANDLE;
+        trigger_ = XR_NULL_HANDLE;
+        thumbstickY_ = XR_NULL_HANDLE;
     }
+    synced_ = false;
 }
 
 int ControllerInput::PollImageStep(XrSessionState sessionState, bool* recenterPressed) {
     if (recenterPressed != nullptr) {
         *recenterPressed = false;
     }
+    synced_ = false;
     if (actionSet_ == XR_NULL_HANDLE || sessionState != XR_SESSION_STATE_FOCUSED) {
         return 0;
     }
@@ -194,6 +260,7 @@ int ControllerInput::PollImageStep(XrSessionState sessionState, bool* recenterPr
     if (!XrCheck(instance_, xrSyncActions(session_, &syncInfo), "xrSyncActions")) {
         return 0;
     }
+    synced_ = true;
     if (recenterPressed != nullptr) {
         *recenterPressed = WasPressed(recenter_);
     }
@@ -209,4 +276,39 @@ bool ControllerInput::WasPressed(XrAction action) const {
     }
     // 押し続けで連続送りしないよう、押した瞬間だけを拾う
     return state.isActive && state.currentState && state.changedSinceLastSync;
+}
+
+float ControllerInput::ReadFloat(XrAction action, XrPath subactionPath) const {
+    XrActionStateGetInfo getInfo{XR_TYPE_ACTION_STATE_GET_INFO};
+    getInfo.action = action;
+    getInfo.subactionPath = subactionPath;
+    XrActionStateFloat state{XR_TYPE_ACTION_STATE_FLOAT};
+    if (XR_FAILED(xrGetActionStateFloat(session_, &getInfo, &state)) || !state.isActive) {
+        return 0.0f;
+    }
+    return state.currentState;
+}
+
+void ControllerInput::ReadHands(XrSpace space, XrTime time, HandInput hands[2]) const {
+    for (int i = 0; i < 2; ++i) {
+        hands[i] = HandInput{};
+        if (!synced_ || aimSpaces_[i] == XR_NULL_HANDLE) {
+            continue;
+        }
+        XrSpaceLocation location{XR_TYPE_SPACE_LOCATION};
+        if (XR_FAILED(xrLocateSpace(aimSpaces_[i], space, time, &location))) {
+            continue;
+        }
+        const XrSpaceLocationFlags required =
+            XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_POSITION_VALID_BIT;
+        if ((location.locationFlags & required) != required) {
+            continue;
+        }
+        const XrPosef& pose = location.pose;
+        hands[i].active = true;
+        hands[i].aim.orientation = {pose.orientation.x, pose.orientation.y, pose.orientation.z, pose.orientation.w};
+        hands[i].aim.position = {pose.position.x, pose.position.y, pose.position.z};
+        hands[i].trigger = ReadFloat(trigger_, handPaths_[i]);
+        hands[i].stickY = ReadFloat(thumbstickY_, handPaths_[i]);
+    }
 }

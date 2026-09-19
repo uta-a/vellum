@@ -2,6 +2,7 @@
 
 #include <string>
 
+#include "screen_layout.h"
 #include "xr_context.h"
 
 // debug.vellum.host が未設定のときの接続先（USB の adb reverse で PC につながる）
@@ -30,7 +31,8 @@ struct Params {
 // debug.vellum.* を読む。未設定・解釈できない値は既定値を使う
 Params ReadParams();
 
-// 右コントローラーの A/B ボタンで画像を送り、左コントローラーの X ボタンで再センタリングする
+// 右コントローラーの A/B ボタンで画像を送り、左コントローラーの X ボタンで再センタリングする。
+// 左右の aim pose・トリガー・親指スティックの前後は、画面をつかむ・操作バーの操作に使う
 // （/interaction_profiles/oculus/touch_controller）
 class ControllerInput {
 public:
@@ -43,8 +45,14 @@ public:
     // 再センタリングを起こす用）を返す
     int PollImageStep(XrSessionState sessionState, bool* recenterPressed = nullptr);
 
+    // 直前の PollImageStep で入力を同期できていれば、左右（0: 左, 1: 右）の aim pose を
+    // space 上で time に位置づけ、トリガーとスティックの値と合わせて返す。
+    // 同期できていない・pose が無効な手は active = false
+    void ReadHands(XrSpace space, XrTime time, HandInput hands[2]) const;
+
 private:
     bool WasPressed(XrAction action) const;
+    float ReadFloat(XrAction action, XrPath subactionPath) const;
 
     XrInstance instance_ = XR_NULL_HANDLE;
     XrSession session_ = XR_NULL_HANDLE;
@@ -52,4 +60,10 @@ private:
     XrAction nextImage_ = XR_NULL_HANDLE;
     XrAction prevImage_ = XR_NULL_HANDLE;
     XrAction recenter_ = XR_NULL_HANDLE;
+    XrAction aimPose_ = XR_NULL_HANDLE;
+    XrAction trigger_ = XR_NULL_HANDLE;
+    XrAction thumbstickY_ = XR_NULL_HANDLE;
+    XrPath handPaths_[2] = {XR_NULL_PATH, XR_NULL_PATH};
+    XrSpace aimSpaces_[2] = {XR_NULL_HANDLE, XR_NULL_HANDLE};
+    bool synced_ = false;
 };

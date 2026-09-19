@@ -1,6 +1,11 @@
 #include <android_native_app_glue.h>
+#include <sys/stat.h>
 
+#include <algorithm>
+#include <cerrno>
 #include <chrono>
+#include <cstdio>
+#include <cstring>
 #include <string>
 
 #include "hud_overlay.h"
@@ -8,25 +13,149 @@
 #include "log.h"
 #include "net_client.h"
 #include "params.h"
+#include "screen_layout.h"
+#include "screen_ui.h"
 #include "status_hud.h"
 #include "video_decoder.h"
 #include "xr_context.h"
 
 namespace {
 
-constexpr float kDegToRad = 3.14159265358979f / 180.0f;
 constexpr auto kParamsPollInterval = std::chrono::milliseconds(500);
 // セッション停止中（READY 待ちや pause 中）に OpenXR イベントを取りこぼさないためのポーリング間隔
 constexpr int kIdlePollTimeoutMs = 100;
+// 画面の配置が変わってから保存するまでの時間（ドラッグ中に毎フレーム書かないように）
+constexpr auto kLayoutSaveDelay = std::chrono::seconds(1);
+// layout.txt として読む最大サイズ。これより大きいファイルは壊れているとみなす
+constexpr size_t kMaxLayoutFileBytes = 4096;
+// 画像の縦横比が分かるまで（最初のフレームより前）のヒットテストに使う値
+constexpr float kDefaultAspect = 16.0f / 9.0f;
 
-// 表示の開始・停止は OpenXR のセッション状態で制御するので、Android 側のライフサイクルはログだけ残す
-void OnAppCmd(android_app* /*app*/, int32_t cmd) {
+// 画面の配置（ScreenLayout）と、その保存（internalDataPath/layout.txt）
+struct LayoutStore {
+    std::string path;  // 空なら保存しない
+    ScreenLayout layout;
+    bool placed = false;  // layout.pose が有効か（保存から読めた・頭の正面に置いた）
+    bool dirty = false;
+    std::chrono::steady_clock::time_point changedAt;
+
+    void MarkChanged() {
+        dirty = true;
+        changedAt = std::chrono::steady_clock::now();
+    }
+
+    void SaveIfDue() {
+        if (dirty && std::chrono::steady_clock::now() - changedAt >= kLayoutSaveDelay) {
+            Save();
+        }
+    }
+
+    // 一時ファイルに書いてから rename する（書き込み途中で落ちても前の内容が残る）
+    void Save() {
+        dirty = false;
+        if (path.empty() || !placed) {
+            return;
+        }
+        const std::string text = SerializeLayout(layout);
+        const std::string temp = path + ".tmp";
+        FILE* file = std::fopen(temp.c_str(), "wb");
+        if (file == nullptr) {
+            LOGW("layout: cannot open %s: %s", temp.c_str(), std::strerror(errno));
+            return;
+        }
+        const bool written = std::fwrite(text.data(), 1, text.size(), file) == text.size();
+        const bool closed = std::fclose(file) == 0;
+        if (!written || !closed || std::rename(temp.c_str(), path.c_str()) != 0) {
+            LOGW("layout: failed to save %s: %s", path.c_str(), std::strerror(errno));
+            std::remove(temp.c_str());
+            return;
+        }
+        LOGI("layout saved: position=(%.3f, %.3f, %.3f) distance=%.2f angle=%.1f curve=%.2f sharpen=%d",
+             layout.pose.position.x, layout.pose.position.y, layout.pose.position.z, layout.distance,
+             layout.angleDeg, layout.curve, layout.sharpen ? 1 : 0);
+    }
+
+    // 保存があれば読む。壊れた値・範囲外は defaults の値にする。pose が読めなければ placed は false のまま
+    void Load(const ScreenLayout& defaults) {
+        layout = defaults;
+        placed = false;
+        if (path.empty()) {
+            return;
+        }
+        FILE* file = std::fopen(path.c_str(), "rb");
+        if (file == nullptr) {
+            LOGI("layout: %s not found; using the defaults", path.c_str());
+            return;
+        }
+        std::string text;
+        char buffer[512];
+        size_t read = 0;
+        while (text.size() <= kMaxLayoutFileBytes && (read = std::fread(buffer, 1, sizeof(buffer), file)) > 0) {
+            text.append(buffer, read);
+        }
+        std::fclose(file);
+        if (text.size() > kMaxLayoutFileBytes) {
+            LOGW("layout: %s is too large; using the defaults", path.c_str());
+            return;
+        }
+        placed = ParseLayout(text, defaults, &layout);
+        LOGI("layout loaded: pose=%s distance=%.2f angle=%.1f curve=%.2f sharpen=%d",
+             placed ? "saved" : "recenter", layout.distance, layout.angleDeg, layout.curve, layout.sharpen ? 1 : 0);
+    }
+};
+
+// 保存が無い・壊れているときの既定値。setprop（未設定なら angle 70 / radius 20 / flags bit0）から作る
+ScreenLayout LayoutFromParams(const Params& params) {
+    ScreenLayout layout;
+    layout.angleDeg = std::clamp(params.angleDeg, kMinAngleDeg, kMaxAngleDeg);
+    layout.distance = std::clamp(params.radius, kMinDistance, kMaxDistance);
+    layout.curve = 1.0f;
+    layout.sharpen = (params.flags & 0x1) != 0;
+    return layout;
+}
+
+// 起動後に setprop の angle / radius / quad / flags bit0 が変わったときだけ layout に反映する。変えたら true
+bool ApplyParamChanges(const Params& before, const Params& after, bool moveAlongHead, const Vec3f& head,
+                       ScreenLayout* layout) {
+    bool changed = false;
+    if (after.angleDeg != before.angleDeg) {
+        layout->angleDeg = std::clamp(after.angleDeg, kMinAngleDeg, kMaxAngleDeg);
+        changed = true;
+    }
+    if (after.radius != before.radius) {
+        if (moveAlongHead) {
+            SetLayoutDistance(layout, head, after.radius);
+        } else {
+            layout->distance = std::clamp(after.radius, kMinDistance, kMaxDistance);
+        }
+        changed = true;
+    }
+    if (after.quad != before.quad) {
+        layout->curve = after.quad != 0 ? 0.0f : 1.0f;
+        changed = true;
+    }
+    if ((after.flags & 0x1) != (before.flags & 0x1)) {
+        layout->sharpen = (after.flags & 0x1) != 0;
+        changed = true;
+    }
+    return changed;
+}
+
+// 表示の開始・停止は OpenXR のセッション状態で制御するので、Android 側のライフサイクルはログだけ残す。
+// 一時停止時だけ、未保存の画面の配置を保存する（userData は android_main の LayoutStore）
+void OnAppCmd(android_app* app, int32_t cmd) {
     switch (cmd) {
         case APP_CMD_RESUME:
             LOGI("APP_CMD_RESUME");
             break;
         case APP_CMD_PAUSE:
             LOGI("APP_CMD_PAUSE");
+            if (app->userData != nullptr) {
+                auto* store = static_cast<LayoutStore*>(app->userData);
+                if (store->dirty) {
+                    store->Save();
+                }
+            }
             break;
         case APP_CMD_DESTROY:
             LOGI("APP_CMD_DESTROY");
@@ -130,15 +259,15 @@ HudInput MakeHudInput(const Params& params, NetClient& net, const LayerViewer& v
 }
 
 // 比較記録用に、現在の全状態を 1 行で出す
-void LogState(const char* reason, const Params& params, size_t imageIndex, const LayerViewer& viewer,
-              const XrContext& xr, const NetClient& net) {
-    const bool cylinder = xr.hasCylinder && params.quad == 0;
-    LOGI("state(%s): image=%zu/%zu \"%s\" %dx%d angle=%.1f radius=%.2f srgb=%d flags=0x%x"
+void LogState(const char* reason, const Params& params, const ScreenLayout& layout, size_t imageIndex,
+              const LayerViewer& viewer, const XrContext& xr, const NetClient& net) {
+    const bool cylinder = xr.hasCylinder && layout.curve > kFlatCurve;
+    LOGI("state(%s): image=%zu/%zu \"%s\" %dx%d angle=%.1f radius=%.2f curve=%.2f srgb=%d flags=0x%x"
          "[sharpen=%d supersample=%d settings_ext=%d] layer=%s recenter=%s "
          "refresh=%d(%.1fHz) net=%s(%s:%d) tiles=%llu resend=%llu connect_attempts=%llu",
          reason, imageIndex, viewer.ImageCount(), viewer.ImageName(imageIndex).c_str(),
-         viewer.ImageWidth(imageIndex), viewer.ImageHeight(imageIndex), params.angleDeg, params.radius,
-         params.srgb, params.flags, (params.flags & 0x1) ? 1 : 0, (params.flags & 0x2) ? 1 : 0,
+         viewer.ImageWidth(imageIndex), viewer.ImageHeight(imageIndex), layout.angleDeg, layout.distance,
+         layout.curve, params.srgb, params.flags, layout.sharpen ? 1 : 0, (params.flags & 0x2) ? 1 : 0,
          xr.hasLayerSettings ? 1 : 0, cylinder ? "cylinder" : "quad", params.recenter.c_str(),
          params.refresh, xr.displayRefreshRate, net.StatusText(),
          params.host.empty() ? "-" : params.host.c_str(), params.port,
@@ -158,6 +287,9 @@ void android_main(android_app* app) {
         return;
     }
 
+    // 一時停止時の保存（OnAppCmd）で使う。OnAppCmd はこのスレッドの ALooper_pollOnce から呼ばれる
+    LayoutStore layoutStore;
+    app->userData = &layoutStore;
     app->onAppCmd = OnAppCmd;
 
     XrContext xr;
@@ -167,6 +299,9 @@ void android_main(android_app* app) {
     VideoDecoderState videoDecoderState;
     HudOverlay hud;
     HudTracker hudTracker;
+    ControlBarOverlay controlBar;
+    CursorOverlay cursor;
+    ScreenInteraction interaction;
 
     bool initialized = xr.Init(app);
     if (initialized) {
@@ -190,17 +325,31 @@ void android_main(android_app* app) {
         }
         // 用意できなくても致命的にはしない（HUD なしで動く。hud_overlay.cpp 参照）
         hud.Init(xr.session);
+        // 操作バー・カーソルも用意できなければ出さないだけ（つかむ操作は使える）
+        controlBar.Init(xr.session);
+        cursor.Init(xr.session);
     } else {
         LOGE("OpenXR initialization failed");
     }
 
     Params params = ReadParams();
     size_t imageIndex = initialized ? WrapIndex(params.image, viewer.ImageCount()) : 0;
+    // 画面の配置。保存があればそれを使い、無ければ setprop の値から作って最初の頭部 pose の正面に置く
+    if (app->activity->internalDataPath != nullptr) {
+        const std::string dir = app->activity->internalDataPath;
+        if (mkdir(dir.c_str(), 0700) != 0 && errno != EEXIST) {
+            LOGW("layout: cannot create %s: %s", dir.c_str(), std::strerror(errno));
+        }
+        layoutStore.path = dir + "/layout.txt";
+    } else {
+        LOGW("internalDataPath is unavailable; the screen layout is not saved");
+    }
+    layoutStore.Load(LayoutFromParams(params));
     if (initialized) {
         net.SetEndpoint(params.host, params.port);
         xr.RequestRefreshRate(params.refresh);
         viewer.SetProbe(params.probe);
-        LogState("start", params, imageIndex, viewer, xr, net);
+        LogState("start", params, layoutStore.layout, imageIndex, viewer, xr, net);
         hud.SetState(hudTracker.Update(MakeHudInput(params, net, viewer), NowMicros()));
     }
     auto nextParamsPoll = std::chrono::steady_clock::now() + kParamsPollInterval;
@@ -208,10 +357,13 @@ void android_main(android_app* app) {
     // アプリ復帰（FOCUSED 復帰）で count=0 の resend_req を送るための直前の状態
     XrSessionState previousSessionState = xr.sessionState;
 
-    // シリンダーの中心 pose（LOCAL space）。最初に頭部 pose が取れたときと再センタリング要求時に更新する
-    XrPosef center{};
-    bool hasCenter = false;
-    bool recenterRequested = true;
+    // 保存から pose が読めなければ、最初に頭部 pose が取れたときに正面へ置く
+    bool recenterRequested = !layoutStore.placed;
+    // 最後に取れた頭の位置（setprop の radius を視聴者→画面の方向に沿って反映するのに使う）
+    Vec3f lastHead;
+    bool hasLastHead = false;
+    float aspect = kDefaultAspect;
+    XrTime lastDisplayTime = 0;
 
     bool finishRequested = false;
     if (!initialized) {
@@ -273,6 +425,10 @@ void android_main(android_app* app) {
                 if (latest.recenter != params.recenter) {
                     recenterRequested = true;
                 }
+                if (ApplyParamChanges(params, latest, layoutStore.placed && hasLastHead, lastHead,
+                                      &layoutStore.layout)) {
+                    layoutStore.MarkChanged();
+                }
                 params = latest;
                 net.SetEndpoint(params.host, params.port);
                 xr.RequestRefreshRate(params.refresh);
@@ -301,7 +457,7 @@ void android_main(android_app* app) {
             recenterRequested = true;
         }
         if (stateChanged) {
-            LogState("changed", params, imageIndex, viewer, xr, net);
+            LogState("changed", params, layoutStore.layout, imageIndex, viewer, xr, net);
         }
 
         XrFrameWaitInfo waitInfo{XR_TYPE_FRAME_WAIT_INFO};
@@ -317,52 +473,111 @@ void android_main(android_app* app) {
         if (xr.ConsumeLocalSpaceChanged()) {
             recenterRequested = true;
         }
-        if (recenterRequested) {
-            XrPosef head;
-            if (xr.LocateHead(frameState.predictedDisplayTime, &head)) {
-                float yawDeg = 0.0f;
-                float pitchDeg = 0.0f;
-                center = MakeYawPitchPose(head, &yawDeg, &pitchDeg);
-                hasCenter = true;
-                recenterRequested = false;
-                LOGI("recenter: position=(%.3f, %.3f, %.3f) yaw=%.1fdeg pitch=%.1fdeg", center.position.x,
-                     center.position.y, center.position.z, yawDeg, pitchDeg);
-            }
+        XrPosef head;
+        const bool hasHead = xr.LocateHead(frameState.predictedDisplayTime, &head);
+        if (hasHead) {
+            lastHead = FromXrPose(head).position;
+            hasLastHead = true;
         }
+        if (recenterRequested && hasHead) {
+            // 頭の yaw・pitch 方向の distance 先に画面中心を置き、画面を視聴者に向ける（distance・angle・curve は保つ）
+            float yawDeg = 0.0f;
+            float pitchDeg = 0.0f;
+            MakeYawPitchPose(head, &yawDeg, &pitchDeg);
+            RecenterLayout(&layoutStore.layout, FromXrPose(head));
+            layoutStore.placed = true;
+            layoutStore.MarkChanged();
+            recenterRequested = false;
+            LOGI("recenter: position=(%.3f, %.3f, %.3f) yaw=%.1fdeg pitch=%.1fdeg", head.position.x,
+                 head.position.y, head.position.z, yawDeg, pitchDeg);
+        }
+        const float dtSeconds =
+            lastDisplayTime != 0
+                ? std::clamp(static_cast<float>(frameState.predictedDisplayTime - lastDisplayTime) * 1e-9f, 0.0f,
+                             0.1f)
+                : 0.0f;
+        lastDisplayTime = frameState.predictedDisplayTime;
 
         const XrCompositionLayerBaseHeader* layer = nullptr;
         const bool ready =
-            frameState.shouldRender && hasCenter &&
+            frameState.shouldRender && layoutStore.placed &&
             (netMode ? viewer.PrepareNetFrame(&net, videoDecoderState.ready ? &videoDecoderState.decoder
                                                                             : nullptr,
                                               params.srgb != 0)
                      : viewer.PrepareFrame(imageIndex, params.srgb != 0));
+        if (ready && viewer.AspectRatio() > 0.0f) {
+            aspect = viewer.AspectRatio();
+        }
+
+        // レイでの操作（つかむ・操作バー）。画面を出さないフレームでは手を無効として渡し、
+        // つかみ・ドラッグを終わらせる（見えていない画面は操作しない）
+        if (layoutStore.placed && hasHead) {
+            HandInput hands[2];
+            if (ready) {
+                controller.ReadHands(xr.localSpace, frameState.predictedDisplayTime, hands);
+            }
+            if (interaction.Update(&layoutStore.layout, aspect, xr.hasCylinder, FromXrPose(head).position, hands,
+                                   dtSeconds, NowMicros())) {
+                layoutStore.MarkChanged();
+            }
+        }
+        layoutStore.SaveIfDue();
+
         if (ready) {
+            const LayerShape shape = ComputeLayerShape(layoutStore.layout, aspect, xr.hasCylinder);
             LayerOptions options;
-            options.useCylinder = xr.hasCylinder && params.quad == 0;
-            options.centralAngleRad = params.angleDeg * kDegToRad;
-            options.radius = params.radius;
+            options.useCylinder = shape.cylinder;
+            options.pose = ToXrPose(shape.pose);
+            options.centralAngleRad = shape.centralAngle;
+            options.radius = shape.radius;
+            options.quadWidth = shape.width;
             options.useLayerSettings = xr.hasLayerSettings;
-            options.qualityFlags = params.flags;
-            layer = viewer.BuildLayer(xr.localSpace, center, options);
+            // bit0（シャープニング）は ScreenLayout、bit1（スーパーサンプリング）は従来どおり setprop
+            options.qualityFlags = (layoutStore.layout.sharpen ? 0x1 : 0) | (params.flags & 0x2);
+            layer = viewer.BuildLayer(xr.localSpace, options);
+        }
+
+        // 操作バー（レイが画面か操作バーに当たっている間と、外れてから 3 秒）
+        const XrCompositionLayerBaseHeader* barLayer = nullptr;
+        if (layer != nullptr && interaction.BarVisible()) {
+            controlBar.SetContent(layoutStore.layout, interaction.ActiveControl(), interaction.HoveredControl());
+            if (controlBar.PrepareFrame()) {
+                barLayer = controlBar.BuildLayer(xr.localSpace, interaction.Bar());
+            }
         }
 
         // 接続状態の表示（HUD）。3 秒で非表示になった後や静止画モードでは PrepareFrame 自体を呼ばない
-        // （Visible() が false）ので、毎フレーム描き直したりアップロードし直したりはしない
+        // （Visible() が false）ので、毎フレーム描き直したりアップロードし直したりはしない。
+        // 画面の下端のすぐ下に置く（画面を出していなければ画面の位置に置く）
         const XrCompositionLayerBaseHeader* hudLayer = nullptr;
-        if (frameState.shouldRender && hasCenter && hud.PrepareFrame()) {
-            hudLayer = hud.BuildLayer(xr.localSpace, center, params.radius,
-                                     layer != nullptr ? viewer.LastHalfHeightRad() : 0.0f);
+        if (frameState.shouldRender && layoutStore.placed && hud.PrepareFrame()) {
+            const float distance = layoutStore.layout.distance;
+            const Posef hudPose =
+                layer != nullptr ? AttachedQuadPose(layoutStore.layout, aspect, HudOverlay::HeightAt(distance),
+                                                    HudOverlay::GapAt(distance), false)
+                                 : layoutStore.layout.pose;
+            hudLayer = hud.BuildLayer(xr.localSpace, ToXrPose(hudPose), distance);
+        }
+
+        // レイの当たり位置のカーソル（最後に重ねる）
+        const XrCompositionLayerBaseHeader* cursorLayers[2] = {nullptr, nullptr};
+        if (layer != nullptr && (interaction.Cursor(0).visible || interaction.Cursor(1).visible) &&
+            cursor.PrepareFrame()) {
+            for (int hand = 0; hand < 2; ++hand) {
+                if (interaction.Cursor(hand).visible) {
+                    cursorLayers[hand] = cursor.BuildLayer(hand, xr.localSpace, interaction.Cursor(hand));
+                }
+            }
         }
 
         // アイバッファ（projection layer）は出さない
-        const XrCompositionLayerBaseHeader* layers[2];
+        const XrCompositionLayerBaseHeader* layers[5];
         uint32_t layerCount = 0;
-        if (layer != nullptr) {
-            layers[layerCount++] = layer;
-        }
-        if (hudLayer != nullptr) {
-            layers[layerCount++] = hudLayer;
+        for (const XrCompositionLayerBaseHeader* candidate :
+             {layer, barLayer, hudLayer, cursorLayers[0], cursorLayers[1]}) {
+            if (candidate != nullptr) {
+                layers[layerCount++] = candidate;
+            }
         }
         XrFrameEndInfo endInfo{XR_TYPE_FRAME_END_INFO};
         endInfo.displayTime = frameState.predictedDisplayTime;
@@ -386,7 +601,13 @@ void android_main(android_app* app) {
     if (videoDecoderState.ready) {
         videoDecoderState.decoder.Shutdown();
     }
+    if (layoutStore.dirty) {
+        layoutStore.Save();
+    }
+    app->userData = nullptr;
     controller.Shutdown();
+    cursor.Shutdown();
+    controlBar.Shutdown();
     hud.Shutdown();
     viewer.Shutdown();
     xr.Shutdown();

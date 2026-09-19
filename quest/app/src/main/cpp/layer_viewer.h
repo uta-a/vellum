@@ -9,11 +9,13 @@
 
 class VideoDecoder;
 
-// レイヤーの形状・品質設定
+// レイヤーの形状・品質設定（形状は screen_layout.h の ComputeLayerShape の結果をそのまま渡す）
 struct LayerOptions {
     bool useCylinder = true;       // false なら quad
-    float centralAngleRad = 0.0f;  // シリンダーの中心角。quad では同じ水平視野角になる幅に換算する
-    float radius = 2.0f;           // シリンダー半径 / quad までの距離（m）
+    XrPosef pose{};                // シリンダー: 軸上の点（-Z に radius で画面中心）/ quad: 画面中心
+    float centralAngleRad = 0.0f;  // シリンダーの中心角
+    float radius = 2.0f;           // シリンダー半径（m）
+    float quadWidth = 1.0f;        // quad の幅（m）。高さは画像の縦横比から決める
     bool useLayerSettings = false; // XrCompositionLayerSettingsFB を next に付けるか
     int qualityFlags = 0;          // bit0 SHARPENING, bit1 NORMAL_SUPER_SAMPLING
 };
@@ -72,11 +74,12 @@ public:
                           int64_t displayMicros);
 
     // PrepareFrame が true を返したフレームで呼ぶ。戻り値は次の PrepareFrame/BuildLayer まで有効
-    const XrCompositionLayerBaseHeader* BuildLayer(XrSpace space, const XrPosef& center,
-                                                   const LayerOptions& options);
+    const XrCompositionLayerBaseHeader* BuildLayer(XrSpace space, const LayerOptions& options);
 
-    // 直前の BuildLayer で出した画面の、中心から上下端までの角度（ラジアン）
-    float LastHalfHeightRad() const { return lastHalfHeightRad_; }
+    // 直前の PrepareFrame/PrepareNetFrame で用意したレイヤーの縦横比（幅 / 高さ）。まだ無ければ 0
+    float AspectRatio() const {
+        return layerHeight_ > 0 ? static_cast<float>(layerWidth_) / static_cast<float>(layerHeight_) : 0.0f;
+    }
 
 private:
     struct Image {
@@ -133,7 +136,6 @@ private:
     // 今フレームで提出するレイヤーの寸法（静止画なら画像、ネットワークなら config のサイズ）
     int layerWidth_ = 0;
     int layerHeight_ = 0;
-    float lastHalfHeightRad_ = 0.0f;
 
     // ネットワークモード。
     // swapchain は複数のイメージを巡回するため、あるイメージが最後に提出された後に届いたタイルを

@@ -28,10 +28,14 @@ public:
     // 提出可能なら true
     bool PrepareFrame();
 
-    // PrepareFrame が true を返したフレームで呼ぶ。center の向きから下へ振った方向に radius の距離で置く。
-    // belowRad はメインの画面の中心から下端までの角度（画面が無ければ 0 で正面に置く）。大きさは視野角で決める
-    const XrCompositionLayerBaseHeader* BuildLayer(XrSpace space, const XrPosef& center, float radius,
-                                                   float belowRad);
+    // 距離 distance から見て一定の視野角になる帯の高さ（m）と、メインの画面の下端との隙間（m）。
+    // main.cpp が screen_layout.h の AttachedQuadPose で置き場所を決めるのに使う
+    static float HeightAt(float distance);
+    static float GapAt(float distance);
+
+    // PrepareFrame が true を返したフレームで呼ぶ。pose を中心に、距離 distance から見て一定の視野角になる
+    // 大きさで置く
+    const XrCompositionLayerBaseHeader* BuildLayer(XrSpace space, const XrPosef& pose, float distance);
 
 private:
     static constexpr int kWidth = 512;
