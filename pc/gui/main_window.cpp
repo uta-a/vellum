@@ -51,6 +51,7 @@ enum ControlId : int {
     kIdUsbRadio,
     kIdWifiRadio,
     kIdWifiAddressCombo,
+    kIdRefreshButton,
 };
 
 enum TrayCommandId : int {
@@ -305,6 +306,7 @@ std::vector<vellum::gui::LanAddress> EnumerateLanAddresses() {
 struct AppState {
     HWND window = nullptr;
     HWND monitorCombo = nullptr;
+    HWND refreshButton = nullptr;
     HWND videoRadio = nullptr;
     HWND losslessRadio = nullptr;
     HWND bitrateEdit = nullptr;
@@ -550,6 +552,34 @@ void DisconnectWorker(AppState* app, vellum::gui::Settings settings) {
 
 // --- サーバーの開始・停止 ---
 
+// モニタを列挙し直してコンボボックスに入れる。preferred（デバイス名）が今もあればそれを、
+// 無ければプライマリ（index 0）を選ぶ
+void FillMonitorCombo(AppState* app, const std::string& preferred) {
+    std::string error;
+    app->monitors.clear();
+    if (!qvdp::ListMonitors(&app->monitors, &error)) {
+        QueueLog(app, "monitors: " + error + "\n");
+    }
+    SendMessageW(app->monitorCombo, CB_RESETCONTENT, 0, 0);
+    int selected = -1;
+    for (size_t i = 0; i < app->monitors.size(); ++i) {
+        const qvdp::MonitorInfo& monitor = app->monitors[i];
+        wchar_t text[128];
+        swprintf_s(text, L"%hs  %dx%d%hs", monitor.deviceName.c_str(), monitor.width, monitor.height,
+                   monitor.primary ? " (primary)" : "");
+        SendMessageW(app->monitorCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(text));
+        if (selected < 0 && monitor.deviceName == preferred) {
+            selected = static_cast<int>(i);
+        }
+    }
+    if (selected < 0 && !app->monitors.empty()) {
+        selected = 0;
+    }
+    if (selected >= 0) {
+        SendMessageW(app->monitorCombo, CB_SETCURSEL, static_cast<WPARAM>(selected), 0);
+    }
+}
+
 int SelectedMonitorIndex(AppState* app) {
     const LRESULT sel = SendMessageW(app->monitorCombo, CB_GETCURSEL, 0, 0);
     if (sel == CB_ERR || sel < 0 || static_cast<size_t>(sel) >= app->monitors.size()) {
@@ -605,6 +635,7 @@ void FillLanAddressCombo(AppState* app, const std::string& preferred) {
 // 実行中は変えられない。待ち受けアドレスは Wi-Fi を選んでいるときだけ
 void SetServerSettingsEnabled(AppState* app, bool enabled) {
     EnableWindow(app->monitorCombo, enabled);
+    EnableWindow(app->refreshButton, enabled);
     EnableWindow(app->videoRadio, enabled);
     EnableWindow(app->losslessRadio, enabled);
     EnableWindow(app->bitrateEdit, enabled);
@@ -792,8 +823,12 @@ void CreateControls(AppState* app, HWND window) {
 
     createStatic(L"モニタ:", 12, 14, 80, 18);
     app->monitorCombo = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST,
-                                        100, 10, 320, 200, window,
+                                        100, 10, 250, 200, window,
                                         reinterpret_cast<HMENU>(kIdMonitorCombo), instance, nullptr);
+    // モニタ（仮想モニタの有効/無効など）と LAN アドレスの一覧を取り直す
+    app->refreshButton = CreateWindowExW(0, L"BUTTON", L"更新", WS_CHILD | WS_VISIBLE, 356, 9, 64, 24,
+                                         window, reinterpret_cast<HMENU>(kIdRefreshButton), instance,
+                                         nullptr);
 
     app->videoRadio =
         CreateWindowExW(0, L"BUTTON", L"動画（HEVC、既定）",
@@ -859,7 +894,7 @@ void CreateControls(AppState* app, HWND window) {
                                    instance, nullptr);
 
     const HFONT font = reinterpret_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
-    HWND children[] = {app->monitorCombo, app->videoRadio, app->losslessRadio, app->bitrateEdit,
+    HWND children[] = {app->monitorCombo, app->refreshButton, app->videoRadio, app->losslessRadio, app->bitrateEdit,
                        app->startButton,  app->stopButton,  app->adbPathEdit,  app->connectButton,
                        app->disconnectButton, app->statusStatic, app->logList,
                        app->usbRadio, app->wifiRadio, app->wifiAddressCombo};
@@ -869,15 +904,7 @@ void CreateControls(AppState* app, HWND window) {
 }
 
 void ApplySettingsToControls(AppState* app) {
-    for (size_t i = 0; i < app->monitors.size(); ++i) {
-        if (app->monitors[i].deviceName == app->settings.monitorDeviceName) {
-            SendMessageW(app->monitorCombo, CB_SETCURSEL, i, 0);
-            break;
-        }
-    }
-    if (SendMessageW(app->monitorCombo, CB_GETCURSEL, 0, 0) == CB_ERR && !app->monitors.empty()) {
-        SendMessageW(app->monitorCombo, CB_SETCURSEL, 0, 0);  // 既定はプライマリ（index 0）
-    }
+    FillMonitorCombo(app, app->settings.monitorDeviceName);
     SendMessageW(app->settings.videoMode ? app->videoRadio : app->losslessRadio, BM_SETCHECK,
                 BST_CHECKED, 0);
     SetWindowTextW(app->bitrateEdit, std::to_wstring(app->settings.videoBitrateMbps).c_str());
@@ -899,16 +926,7 @@ LRESULT CALLBACK WndProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam
             SetWindowLongPtr(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(app));
             app->window = window;
 
-            std::string error;
-            qvdp::ListMonitors(&app->monitors, &error);
-
             CreateControls(app, window);
-            for (const qvdp::MonitorInfo& monitor : app->monitors) {
-                wchar_t text[128];
-                swprintf_s(text, L"%hs  %dx%d%hs", monitor.deviceName.c_str(), monitor.width,
-                          monitor.height, monitor.primary ? " (primary)" : "");
-                SendMessageW(app->monitorCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(text));
-            }
             app->settings = LoadSettings();
             ApplySettingsToControls(app);
 
@@ -938,6 +956,16 @@ LRESULT CALLBACK WndProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam
             }
             const int id = LOWORD(wParam);
             switch (id) {
+                case kIdRefreshButton: {
+                    // 選んでいたモニタと待ち受けアドレスは、今もあれば選んだままにする
+                    ReadSettingsFromControls(app);
+                    FillMonitorCombo(app, app->settings.monitorDeviceName);
+                    FillLanAddressCombo(app, app->settings.wifiBindAddress);
+                    QueueLog(app, "monitors: " + std::to_string(app->monitors.size()) +
+                                      " found; LAN addresses: " +
+                                      std::to_string(app->lanAddresses.size()) + " found\n");
+                    return 0;
+                }
                 case kIdStartButton:
                     OnStartClicked(app);
                     return 0;
