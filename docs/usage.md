@@ -19,7 +19,8 @@ adb shell getprop ro.product.model   # "Quest 3S" と出ること
 選んで「開始」、Quest への接続は「Quest に接続」ボタン（内部で `adb reverse` / `am start` /
 `setprop debug.vellum.host` を実行する。複数の Android 機器がつながっているときはモデル名に
 "Quest" を含む機器を自動で選ぶ）。設定は `%APPDATA%\vellum\settings.ini` に保存され、最小化・×で
-閉じるとタスクトレイに常駐する。以降の手順は CLI（`vellum-server.exe`）を直接使う場合のもの。
+閉じるとタスクトレイに常駐する。Wi-Fi で使う場合は「6. Wi-Fi で使う場合」を参照。
+以降の手順は CLI（`vellum-server.exe`）を直接使う場合のもの。
 
 ## 1. ビルド（コードを変えたときだけ）
 
@@ -187,16 +188,29 @@ PC 側は、サーバーのターミナルに 1 秒ごとに `[stat]` 行（送�
 
 ## 6. Wi-Fi で使う場合
 
-Quest と PC が同じネットワークにいて、Quest から PC に届くこと（今の環境は Quest が
-192.168.10.x、PC が 192.168.1.x で別セグメントのため、そのままでは届かない）。
+Quest から PC に TCP で届くこと。今の環境は Quest が 192.168.10.x（親ルーターの下のもう 1 台のルーター）、
+PC が 192.168.1.x だが、Quest → PC の向きは通ることを確認している（ping は Windows が応答しないので通らない）。
 
 ```powershell
-pc\build\Release\vellum-server.exe --capture 0 --bind 0.0.0.0
-adb shell setprop debug.vellum.host 192.168.1.5    # PC の LAN の IP
+pc\build\Release\vellum-server.exe --capture 0 --bind 192.168.1.4
+adb shell setprop debug.vellum.host 192.168.1.4    # PC の LAN の IP
 ```
 
 QVDP は平文で認証もない。`--bind 0.0.0.0` にすると同じネットワークの誰でも画面を受信できる。
 初回は Windows ファイアウォールの許可ダイアログが出るので、プライベートネットワークだけ許可する。
+
+GUI（`vellum.exe`）の場合:
+
+1. 「接続」で Wi-Fi を選び、待ち受けアドレス（この PC のプライベート範囲の IPv4 とアダプタ名）を選んで「開始」。
+   選んだアドレスだけで待ち受け、ログに「LAN に公開中（平文・認証なし）」の警告が出る
+2. 初回だけ Quest を USB でつなぎ、「Quest に接続」を押す（`adb reverse` はせず、アプリの起動と
+   `debug.vellum.port` / `debug.vellum.host` の設定を行う）。Quest はこの接続先を
+   アプリの内部ストレージ（`connection.txt`）に保存する
+3. 以後は USB 不要。Quest でアプリを起動すれば、保存した接続先につなぎに行く
+
+「切断」は `debug.vellum.host` を空に戻すだけで、保存した接続先は Quest に残る。USB に戻すときは
+USB を選んで「Quest に接続」を 1 回押す（`127.0.0.1` が保存される）。Windows ファイアウォールの
+許可ダイアログではプライベートネットワークだけを許可する。平文・認証なしなので、信頼できる LAN でだけ使う。
 
 ## 7. うまくいかないとき
 

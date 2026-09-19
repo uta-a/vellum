@@ -90,6 +90,17 @@ Settings ParseSettingsIni(const std::string& iniText) {
             }
         } else if (key == "adb_path") {
             settings.adbPath = value;
+        } else if (key == "connection_mode") {
+            if (value == "usb") {
+                settings.connectionMode = ConnectionMode::kUsb;
+            } else if (value == "wifi") {
+                settings.connectionMode = ConnectionMode::kWifi;
+            }
+        } else if (key == "wifi_bind_address") {
+            // bind と adb の引数（setprop）に使うので、プライベート範囲の IPv4 以外は捨てる
+            if (IsPrivateIPv4Address(value)) {
+                settings.wifiBindAddress = value;
+            }
         }
         // 未知のキーは無視する（将来の設定項目追加でも古い vellum.exe が落ちないように）
     }
@@ -103,6 +114,9 @@ std::string SerializeSettingsIni(const Settings& settings) {
     text += std::string("video_mode=") + (settings.videoMode ? "1" : "0") + "\n";
     text += "video_bitrate_mbps=" + std::to_string(settings.videoBitrateMbps) + "\n";
     text += "adb_path=" + settings.adbPath + "\n";
+    text += std::string("connection_mode=") +
+            (settings.connectionMode == ConnectionMode::kWifi ? "wifi" : "usb") + "\n";
+    text += "wifi_bind_address=" + settings.wifiBindAddress + "\n";
     return text;
 }
 
@@ -143,6 +157,81 @@ QuestSelectionResult SelectQuestDevice(const std::vector<std::string>& serials,
         }
     }
     return result;
+}
+
+bool ParseIPv4Address(const std::string& text, uint8_t out[4]) {
+    uint8_t octets[4] = {};
+    size_t pos = 0;
+    for (int i = 0; i < 4; ++i) {
+        if (i > 0) {
+            if (pos >= text.size() || text[pos] != '.') {
+                return false;
+            }
+            ++pos;
+        }
+        const size_t begin = pos;
+        int value = 0;
+        while (pos < text.size() && pos - begin < 3 && text[pos] >= '0' && text[pos] <= '9') {
+            value = value * 10 + (text[pos] - '0');
+            ++pos;
+        }
+        const size_t digits = pos - begin;
+        const bool moreDigits = pos < text.size() && text[pos] >= '0' && text[pos] <= '9';
+        // 桁なし・4 桁以上・255 超・先頭 0（"01" は 8 進と紛らわしい）は受け付けない
+        if (digits == 0 || moreDigits || value > 255 || (digits > 1 && text[begin] == '0')) {
+            return false;
+        }
+        octets[i] = static_cast<uint8_t>(value);
+    }
+    if (pos != text.size()) {
+        return false;
+    }
+    if (out != nullptr) {
+        std::copy(octets, octets + 4, out);
+    }
+    return true;
+}
+
+bool IsPrivateIPv4Address(const std::string& text) {
+    uint8_t o[4] = {};
+    if (!ParseIPv4Address(text, o)) {
+        return false;
+    }
+    return o[0] == 10 || (o[0] == 172 && o[1] >= 16 && o[1] <= 31) || (o[0] == 192 && o[1] == 168);
+}
+
+std::vector<LanAddress> FilterPrivateLanAddresses(const std::vector<LanAddress>& addresses) {
+    std::vector<LanAddress> result;
+    for (const LanAddress& candidate : addresses) {
+        if (IsPrivateIPv4Address(candidate.address) && FindLanAddress(result, candidate.address) < 0) {
+            result.push_back(candidate);
+        }
+    }
+    return result;
+}
+
+std::string FormatLanAddressLabel(const LanAddress& address) {
+    if (address.adapterName.empty()) {
+        return address.address;
+    }
+    return address.address + "（" + address.adapterName + "）";
+}
+
+int FindLanAddress(const std::vector<LanAddress>& addresses, const std::string& address) {
+    for (size_t i = 0; i < addresses.size(); ++i) {
+        if (addresses[i].address == address) {
+            return static_cast<int>(i);
+        }
+    }
+    return -1;
+}
+
+int SelectLanAddressIndex(const std::vector<LanAddress>& addresses, const std::string& savedAddress) {
+    if (addresses.empty()) {
+        return -1;
+    }
+    const int found = savedAddress.empty() ? -1 : FindLanAddress(addresses, savedAddress);
+    return found >= 0 ? found : 0;
 }
 
 bool IsExecutableFile(const std::string& path) {
@@ -198,6 +287,10 @@ std::vector<std::string> BuildAdbSetHostArgs(const std::string& serial,
         return WithSerial(serial, {"shell", remoteCommand});
     }
     return WithSerial(serial, {"shell", "setprop", kHostProperty, hostValue});
+}
+
+std::vector<std::string> BuildAdbSetPortArgs(const std::string& serial, uint16_t port) {
+    return WithSerial(serial, {"shell", "setprop", kPortProperty, std::to_string(port)});
 }
 
 std::vector<std::string> BuildAdbDevicesArgs() { return {"devices"}; }

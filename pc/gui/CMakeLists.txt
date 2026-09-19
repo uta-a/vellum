@@ -9,7 +9,7 @@ target_compile_options(gui_core PRIVATE ${VELLUM_WARNINGS})
 add_executable(vellum WIN32
     main_window.cpp
     app.rc)
-target_link_libraries(vellum PRIVATE server_runner gui_core comctl32 shell32)
+target_link_libraries(vellum PRIVATE server_runner gui_core comctl32 shell32 iphlpapi)
 target_compile_options(vellum PRIVATE ${VELLUM_WARNINGS})
 # Unicode ビルド（WinMain/CreateWindowW 等）
 target_compile_definitions(vellum PRIVATE UNICODE _UNICODE)

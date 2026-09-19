@@ -1,5 +1,5 @@
 // vellum（GUI）の OS 非依存ロジック（設定ファイルの読み書き、adb 出力の解析、Quest 選択、
-// adb の固定引数の組み立て）を確認する
+// adb の固定引数の組み立て、Wi-Fi の待ち受けアドレスの判定）を確認する
 #undef NDEBUG
 #include <cassert>
 #include <cstdio>
@@ -152,6 +152,109 @@ void TestBuildAdbArgs() {
            std::vector<std::string>{"-s", "SERIAL1", "shell", "getprop", "ro.product.model"}));
 }
 
+void TestSettingsConnectionRoundTrip() {
+    // 既定は USB、アドレスは未選択
+    const Settings defaults = ParseSettingsIni("");
+    assert(defaults.connectionMode == ConnectionMode::kUsb);
+    assert(defaults.wifiBindAddress.empty());
+
+    Settings settings;
+    settings.connectionMode = ConnectionMode::kWifi;
+    settings.wifiBindAddress = "192.168.1.4";
+    const Settings parsed = ParseSettingsIni(SerializeSettingsIni(settings));
+    assert(parsed.connectionMode == ConnectionMode::kWifi);
+    assert(parsed.wifiBindAddress == "192.168.1.4");
+
+    settings.connectionMode = ConnectionMode::kUsb;
+    assert(ParseSettingsIni(SerializeSettingsIni(settings)).connectionMode == ConnectionMode::kUsb);
+}
+
+void TestSettingsConnectionRejectsBadValues() {
+    // 知らない方式は既定（USB）のまま。プライベート範囲の IPv4 以外のアドレスは捨てる
+    // （bind と adb shell setprop の引数に使うため、0.0.0.0 やグローバル・不正な文字列は通さない）
+    const char* const badAddresses[] = {"0.0.0.0", "127.0.0.1", "8.8.8.8", "192.168.1.4; reboot",
+                                        "192.168.1", "192.168.01.4", "my-pc", ""};
+    for (const char* address : badAddresses) {
+        const Settings parsed = ParseSettingsIni(std::string("connection_mode=bluetooth\n") +
+                                                 "wifi_bind_address=" + address + "\n");
+        assert(parsed.connectionMode == ConnectionMode::kUsb);
+        assert(parsed.wifiBindAddress.empty());
+    }
+}
+
+void TestParseIPv4Address() {
+    uint8_t o[4] = {};
+    assert(ParseIPv4Address("192.168.1.4", o));
+    assert(o[0] == 192 && o[1] == 168 && o[2] == 1 && o[3] == 4);
+    assert(ParseIPv4Address("0.0.0.0", nullptr));
+    assert(ParseIPv4Address("255.255.255.255", nullptr));
+
+    const char* const bad[] = {"",          "1.2.3",       "1.2.3.4.5", "256.1.1.1", "1.2.3.4 ",
+                               " 1.2.3.4",  "01.2.3.4",    "1..3.4",    "1.2.3.",    "0x1.2.3.4",
+                               "1.2.3.1000", "-1.2.3.4",   "a.b.c.d",   "1.2.3.4\n"};
+    for (const char* text : bad) {
+        assert(!ParseIPv4Address(text, nullptr));
+    }
+}
+
+void TestIsPrivateIPv4Address() {
+    assert(IsPrivateIPv4Address("10.0.0.1"));
+    assert(IsPrivateIPv4Address("10.255.255.255"));
+    assert(IsPrivateIPv4Address("172.16.0.1"));
+    assert(IsPrivateIPv4Address("172.31.255.255"));
+    assert(IsPrivateIPv4Address("192.168.0.1"));
+    assert(IsPrivateIPv4Address("192.168.10.121"));
+
+    assert(!IsPrivateIPv4Address("172.15.255.255"));
+    assert(!IsPrivateIPv4Address("172.32.0.1"));
+    assert(!IsPrivateIPv4Address("192.169.0.1"));
+    assert(!IsPrivateIPv4Address("11.0.0.1"));
+    assert(!IsPrivateIPv4Address("127.0.0.1"));
+    assert(!IsPrivateIPv4Address("0.0.0.0"));
+    assert(!IsPrivateIPv4Address("169.254.1.1"));  // リンクローカルは対象外
+    assert(!IsPrivateIPv4Address("100.64.0.1"));   // CGNAT（Tailscale 等）も対象外
+    assert(!IsPrivateIPv4Address("8.8.8.8"));
+    assert(!IsPrivateIPv4Address("010.0.0.1"));
+    assert(!IsPrivateIPv4Address(""));
+}
+
+void TestLanAddressList() {
+    const std::vector<LanAddress> raw = {
+        {"169.254.3.3", "APIPA"},
+        {"192.168.1.4", "Ethernet"},
+        {"8.8.8.8", "Global"},
+        {"10.0.0.2", "VPN"},
+        {"192.168.1.4", "Duplicate"},
+    };
+    const std::vector<LanAddress> filtered = FilterPrivateLanAddresses(raw);
+    assert(filtered.size() == 2);
+    assert(filtered[0].address == "192.168.1.4" && filtered[0].adapterName == "Ethernet");
+    assert(filtered[1].address == "10.0.0.2");
+
+    assert(FormatLanAddressLabel(filtered[0]) == "192.168.1.4（Ethernet）");
+    assert(FormatLanAddressLabel({"10.0.0.2", ""}) == "10.0.0.2");
+
+    assert(FindLanAddress(filtered, "10.0.0.2") == 1);
+    assert(FindLanAddress(filtered, "10.0.0.3") == -1);
+
+    // 保存したアドレスがあればそれ、無ければ先頭、一覧が空なら -1
+    assert(SelectLanAddressIndex(filtered, "10.0.0.2") == 1);
+    assert(SelectLanAddressIndex(filtered, "192.168.9.9") == 0);
+    assert(SelectLanAddressIndex(filtered, "") == 0);
+    assert(SelectLanAddressIndex({}, "10.0.0.2") == -1);
+}
+
+void TestBuildAdbSetPortArgs() {
+    assert((BuildAdbSetPortArgs("SERIAL1", 9631) ==
+            std::vector<std::string>{"-s", "SERIAL1", "shell", "setprop", "debug.vellum.port", "9631"}));
+    assert((BuildAdbSetPortArgs("", 9632) ==
+            std::vector<std::string>{"shell", "setprop", "debug.vellum.port", "9632"}));
+    // Wi-Fi の「Quest に接続」は選んだアドレスを個別引数で渡す
+    assert((BuildAdbSetHostArgs("SERIAL1", "192.168.1.4") ==
+            std::vector<std::string>{"-s", "SERIAL1", "shell", "setprop", "debug.vellum.host",
+                                     "192.168.1.4"}));
+}
+
 }  // namespace
 
 int main() {
@@ -166,6 +269,12 @@ int main() {
     TestSelectQuestDeviceEmpty();
     TestIsExecutableFile();
     TestBuildAdbArgs();
+    TestSettingsConnectionRoundTrip();
+    TestSettingsConnectionRejectsBadValues();
+    TestParseIPv4Address();
+    TestIsPrivateIPv4Address();
+    TestLanAddressList();
+    TestBuildAdbSetPortArgs();
     std::printf("test_gui_core: ok\n");
     return 0;
 }

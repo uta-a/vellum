@@ -9,8 +9,11 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+// iphlpapi.h（GetAdaptersAddresses）が使う SOCKADDR 等のため、windows.h より先に winsock2.h を読む
+#include <winsock2.h>
 #include <windows.h>
 #include <commctrl.h>
+#include <iphlpapi.h>
 #include <shellapi.h>
 
 #include <cstdlib>
@@ -45,6 +48,9 @@ enum ControlId : int {
     kIdAdbPathEdit,
     kIdStatusStatic,
     kIdLogList,
+    kIdUsbRadio,
+    kIdWifiRadio,
+    kIdWifiAddressCombo,
 };
 
 enum TrayCommandId : int {
@@ -250,6 +256,50 @@ std::wstring ResolveAdbPath(const vellum::gui::Settings& settings) {
     return std::wstring();
 }
 
+// --- Wi-Fi の待ち受けアドレス（GetAdaptersAddresses） ---
+
+// 稼働中（OperStatus が Up）でループバック以外のアダプタに付いた IPv4 のうち、プライベート範囲の
+// ものだけを返す。取得に失敗したら空
+std::vector<vellum::gui::LanAddress> EnumerateLanAddresses() {
+    const ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    ULONG size = 16 * 1024;
+    // IP_ADAPTER_ADDRESSES の境界に合わせるため ULONGLONG で確保する
+    std::vector<ULONGLONG> buffer;
+    ULONG result = ERROR_BUFFER_OVERFLOW;
+    for (int attempt = 0; attempt < 3 && result == ERROR_BUFFER_OVERFLOW; ++attempt) {
+        buffer.assign((size + sizeof(ULONGLONG) - 1) / sizeof(ULONGLONG), 0);
+        size = static_cast<ULONG>(buffer.size() * sizeof(ULONGLONG));
+        result = GetAdaptersAddresses(AF_INET, flags, nullptr,
+                                      reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data()), &size);
+    }
+    if (result != NO_ERROR) {
+        return {};
+    }
+    std::vector<vellum::gui::LanAddress> all;
+    for (const IP_ADAPTER_ADDRESSES* adapter =
+             reinterpret_cast<const IP_ADAPTER_ADDRESSES*>(buffer.data());
+         adapter != nullptr; adapter = adapter->Next) {
+        if (adapter->OperStatus != IfOperStatusUp || adapter->IfType == IF_TYPE_SOFTWARE_LOOPBACK) {
+            continue;
+        }
+        const std::string name =
+            adapter->FriendlyName != nullptr ? WideToUtf8(adapter->FriendlyName) : std::string();
+        for (const IP_ADAPTER_UNICAST_ADDRESS* unicast = adapter->FirstUnicastAddress;
+             unicast != nullptr; unicast = unicast->Next) {
+            const SOCKADDR* sa = unicast->Address.lpSockaddr;
+            if (sa == nullptr || sa->sa_family != AF_INET) {
+                continue;
+            }
+            const auto* bytes = reinterpret_cast<const unsigned char*>(
+                &reinterpret_cast<const sockaddr_in*>(sa)->sin_addr);
+            const std::string text = std::to_string(bytes[0]) + "." + std::to_string(bytes[1]) + "." +
+                                     std::to_string(bytes[2]) + "." + std::to_string(bytes[3]);
+            all.push_back({text, name});
+        }
+    }
+    return vellum::gui::FilterPrivateLanAddresses(all);
+}
+
 // --- アプリ本体の状態 ---
 
 struct AppState {
@@ -265,10 +315,17 @@ struct AppState {
     HWND adbPathEdit = nullptr;
     HWND statusStatic = nullptr;
     HWND logList = nullptr;
+    HWND usbRadio = nullptr;
+    HWND wifiRadio = nullptr;
+    HWND wifiAddressCombo = nullptr;
 
     std::vector<qvdp::MonitorInfo> monitors;
+    std::vector<vellum::gui::LanAddress> lanAddresses;  // wifiAddressCombo の項目（同じ添字）
     vellum::gui::Settings settings;
     qvdp::ServerRunner runner;
+    // 開始したときの接続方式と待ち受けアドレス（状態表示用。UI スレッドだけが触る）
+    vellum::gui::ConnectionMode runningMode = vellum::gui::ConnectionMode::kUsb;
+    std::string runningBindAddress;
 
     std::mutex logMutex;
     std::deque<std::string> pendingLog;  // まだ listbox に反映していない行
@@ -276,6 +333,8 @@ struct AppState {
     std::mutex questMutex;
     bool questConnected = false;
     std::string questSerial;  // 最後に接続に使ったシリアル（切断で使う）
+    // 最後に接続したときの方式（切断の手順をこれで決める。今のラジオボタンの状態ではない）
+    vellum::gui::ConnectionMode questMode = vellum::gui::ConnectionMode::kUsb;
 
     // adb を叩くワーカースレッド。detach せず AppState に保持し、WM_DESTROY で join する
     // （detach したまま AppState が先に破棄されると use-after-free になるため）。
@@ -295,18 +354,23 @@ void QueueLog(AppState* app, const std::string& line) {
     app->pendingLog.push_back(line);
 }
 
-void SetQuestStatus(AppState* app, bool connected, const std::string& serial) {
+void SetQuestStatus(AppState* app, bool connected, const std::string& serial,
+                    vellum::gui::ConnectionMode mode = vellum::gui::ConnectionMode::kUsb) {
     std::lock_guard<std::mutex> lock(app->questMutex);
     app->questConnected = connected;
     if (connected) {
         app->questSerial = serial;
+        app->questMode = mode;
     }
 }
 
-bool GetQuestStatus(AppState* app, std::string* serial) {
+bool GetQuestStatus(AppState* app, std::string* serial, vellum::gui::ConnectionMode* mode) {
     std::lock_guard<std::mutex> lock(app->questMutex);
     if (serial) {
         *serial = app->questSerial;
+    }
+    if (mode) {
+        *mode = app->questMode;
     }
     return app->questConnected;
 }
@@ -346,21 +410,45 @@ void ShutdownWorkers(AppState* app) {
 }
 
 // adb reverse --remove と setprop '' を送る（切断・アプリ終了・サーバー停止のいずれからも呼ぶ）。
+// Wi-Fi で接続していたときは setprop '' だけ（reverse は張っていない。Quest 側の connection.txt に
+// 保存された接続先は残り、以後はそこへつなぎに行く）。
 // 呼び出し側のスレッドをブロックする（既定 5 秒でタイムアウト）
 void RunDisconnectAdb(const vellum::gui::Settings& settings, const std::string& serial,
-                      AppState* app) {
+                      vellum::gui::ConnectionMode mode, AppState* app) {
     const std::wstring adbPath = ResolveAdbPath(settings);
     if (adbPath.empty()) {
         QueueLog(app, "adb: not found; could not clean up the Quest connection\n");
         return;
     }
     RunProcess(adbPath, vellum::gui::BuildAdbSetHostArgs(serial, ""), 5000);
-    RunProcess(adbPath, vellum::gui::BuildAdbReverseRemoveArgs(serial), 5000);
-    QueueLog(app, "adb: disconnected (reverse removed, host cleared)\n");
+    if (mode == vellum::gui::ConnectionMode::kWifi) {
+        QueueLog(app, "adb: disconnected (host cleared; the Quest keeps its saved Wi-Fi endpoint)\n");
+    } else {
+        RunProcess(adbPath, vellum::gui::BuildAdbReverseRemoveArgs(serial), 5000);
+        QueueLog(app, "adb: disconnected (reverse removed, host cleared)\n");
+    }
     SetQuestStatus(app, false, "");
 }
 
 void ConnectWorker(AppState* app, vellum::gui::Settings settings) {
+    const bool wifi = settings.connectionMode == vellum::gui::ConnectionMode::kWifi;
+    if (wifi) {
+        // bind と setprop の引数に使うので、プライベート範囲の IPv4 であることを確かめてから渡す
+        if (!vellum::gui::IsPrivateIPv4Address(settings.wifiBindAddress)) {
+            QueueLog(app, "adb: select a LAN address for Wi-Fi first\n");
+            return;
+        }
+        // 開始時と同じく、今もこの PC にあるアドレスかを確かめる。DHCP で変わった古いアドレスを
+        // Quest に渡すと、そのアドレスを持つ別の端末へつなぎに行ってしまう
+        if (vellum::gui::FindLanAddress(EnumerateLanAddresses(), settings.wifiBindAddress) < 0) {
+            QueueLog(app, "adb: " + settings.wifiBindAddress +
+                              " is no longer on this PC; select the LAN address again\n");
+            return;
+        }
+        QueueLog(app,
+                 "adb: Wi-Fi setup needs the Quest on USB (adb) this time only; after that the "
+                 "Quest reconnects to the saved address without USB\n");
+    }
     QueueLog(app, "adb: looking for a Quest device...\n");
     const std::wstring adbPath = ResolveAdbPath(settings);
     if (adbPath.empty()) {
@@ -397,6 +485,37 @@ void ConnectWorker(AppState* app, vellum::gui::Settings settings) {
     }
     const std::string serial = selection.serial;
     QueueLog(app, "adb: using device " + serial + "\n");
+    if (wifi) {
+        // 前に USB で張った tcp:9631 の reverse が残っていれば外す（切断は最後に接続した方式でしか
+        // 片付けないので、ここで外さないと残り続ける）。無ければ失敗するだけなので結果は見ない。
+        // 他の reverse 転送は触らない
+        RunProcess(adbPath, vellum::gui::BuildAdbReverseRemoveArgs(serial), 5000);
+        // port を先に設定してから host を変え、
+        // Quest が新しい host と古い port の組で一瞬つなぎに行く（保存する）時間を作らない
+        const ProcessResult startActivity =
+            RunProcess(adbPath, vellum::gui::BuildAdbStartActivityArgs(serial), 5000);
+        if (!startActivity.started || startActivity.exitCode != 0) {
+            QueueLog(app, "adb shell: failed to start the Quest app; not marking as connected\n");
+            return;
+        }
+        const ProcessResult setPort = RunProcess(
+            adbPath, vellum::gui::BuildAdbSetPortArgs(serial, vellum::gui::kQuestPort), 5000);
+        if (!setPort.started || setPort.exitCode != 0) {
+            QueueLog(app, "adb shell: failed to set debug.vellum.port; not marking as connected\n");
+            return;
+        }
+        const ProcessResult setHost = RunProcess(
+            adbPath, vellum::gui::BuildAdbSetHostArgs(serial, settings.wifiBindAddress), 5000);
+        if (!setHost.started || setHost.exitCode != 0) {
+            QueueLog(app, "adb shell: failed to set debug.vellum.host; not marking as connected\n");
+            return;
+        }
+        QueueLog(app, "adb: connected (Wi-Fi, host=" + settings.wifiBindAddress + ", port=" +
+                          std::to_string(vellum::gui::kQuestPort) +
+                          "; the Quest saves this endpoint, USB can be unplugged)\n");
+        SetQuestStatus(app, true, serial, vellum::gui::ConnectionMode::kWifi);
+        return;
+    }
     const ProcessResult reverseAdd =
         RunProcess(adbPath, vellum::gui::BuildAdbReverseAddArgs(serial), 5000);
     if (!reverseAdd.started || reverseAdd.exitCode != 0) {
@@ -416,16 +535,17 @@ void ConnectWorker(AppState* app, vellum::gui::Settings settings) {
         return;
     }
     QueueLog(app, "adb: connected (reverse tcp:9631, host=127.0.0.1)\n");
-    SetQuestStatus(app, true, serial);
+    SetQuestStatus(app, true, serial, vellum::gui::ConnectionMode::kUsb);
 }
 
 void DisconnectWorker(AppState* app, vellum::gui::Settings settings) {
     std::string serial;
-    if (!GetQuestStatus(app, &serial)) {
+    vellum::gui::ConnectionMode mode = vellum::gui::ConnectionMode::kUsb;
+    if (!GetQuestStatus(app, &serial, &mode)) {
         QueueLog(app, "adb: not connected\n");
         return;
     }
-    RunDisconnectAdb(settings, serial, app);
+    RunDisconnectAdb(settings, serial, mode, app);
 }
 
 // --- サーバーの開始・停止 ---
@@ -453,6 +573,45 @@ void ReadSettingsFromControls(AppState* app) {
     wchar_t adbPathText[MAX_PATH] = {};
     GetWindowTextW(app->adbPathEdit, adbPathText, static_cast<int>(std::size(adbPathText)));
     app->settings.adbPath = WideToUtf8(adbPathText);
+
+    app->settings.connectionMode = SendMessageW(app->wifiRadio, BM_GETCHECK, 0, 0) == BST_CHECKED
+                                       ? vellum::gui::ConnectionMode::kWifi
+                                       : vellum::gui::ConnectionMode::kUsb;
+    // 一覧が空（アダプタが一時的に落ちている等）のときは、保存していたアドレスを消さずに残す
+    const LRESULT addressSel = SendMessageW(app->wifiAddressCombo, CB_GETCURSEL, 0, 0);
+    if (addressSel != CB_ERR && addressSel >= 0 &&
+        static_cast<size_t>(addressSel) < app->lanAddresses.size()) {
+        app->settings.wifiBindAddress = app->lanAddresses[static_cast<size_t>(addressSel)].address;
+    }
+}
+
+// この PC の LAN アドレスを列挙し直してコンボボックスに入れる。preferred があればそれを、
+// 無ければ先頭を選ぶ
+void FillLanAddressCombo(AppState* app, const std::string& preferred) {
+    app->lanAddresses = EnumerateLanAddresses();
+    SendMessageW(app->wifiAddressCombo, CB_RESETCONTENT, 0, 0);
+    for (const vellum::gui::LanAddress& address : app->lanAddresses) {
+        SendMessageW(app->wifiAddressCombo, CB_ADDSTRING, 0,
+                     reinterpret_cast<LPARAM>(
+                         Utf8ToWide(vellum::gui::FormatLanAddressLabel(address)).c_str()));
+    }
+    const int index = vellum::gui::SelectLanAddressIndex(app->lanAddresses, preferred);
+    if (index >= 0) {
+        SendMessageW(app->wifiAddressCombo, CB_SETCURSEL, static_cast<WPARAM>(index), 0);
+    }
+}
+
+// サーバーの設定（モニタ・動画/可逆・ビットレート・接続方式・待ち受けアドレス）の入力可否。
+// 実行中は変えられない。待ち受けアドレスは Wi-Fi を選んでいるときだけ
+void SetServerSettingsEnabled(AppState* app, bool enabled) {
+    EnableWindow(app->monitorCombo, enabled);
+    EnableWindow(app->videoRadio, enabled);
+    EnableWindow(app->losslessRadio, enabled);
+    EnableWindow(app->bitrateEdit, enabled);
+    EnableWindow(app->usbRadio, enabled);
+    EnableWindow(app->wifiRadio, enabled);
+    const bool wifi = SendMessageW(app->wifiRadio, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    EnableWindow(app->wifiAddressCombo, enabled && wifi);
 }
 
 void OnStartClicked(AppState* app) {
@@ -465,8 +624,26 @@ void OnStartClicked(AppState* app) {
         return;
     }
 
+    // USB は常にループバック。Wi-Fi は選んだ LAN の IPv4 1 つだけ（0.0.0.0 は使わない）
+    std::string bindAddress = "127.0.0.1";
+    const bool wifi = app->settings.connectionMode == vellum::gui::ConnectionMode::kWifi;
+    if (wifi) {
+        const std::string selected = app->settings.wifiBindAddress;
+        // 選んだアドレスが今もこの PC にあるか確かめる（アダプタが切れた・DHCP で変わった等）。
+        // 一覧も最新にしておく（無ければ先頭が選ばれるので、確かめてからもう一度「開始」を押す）
+        FillLanAddressCombo(app, selected);
+        if (!vellum::gui::IsPrivateIPv4Address(selected) ||
+            vellum::gui::FindLanAddress(app->lanAddresses, selected) < 0) {
+            QueueLog(app, "start: the selected LAN address (" +
+                              (selected.empty() ? std::string("none") : selected) +
+                              ") is not on this PC now; check the list and start again\n");
+            return;
+        }
+        bindAddress = selected;
+    }
+
     qvdp::ServerConfig config;
-    config.bindAddress = "127.0.0.1";  // GUI は常にループバック固定（LAN には出さない）
+    config.bindAddress = bindAddress;
     config.port = vellum::gui::kQuestPort;
     config.captureMonitor = index;
     config.video = app->settings.videoMode ? qvdp::VideoMode::kHevc : qvdp::VideoMode::kOff;
@@ -477,29 +654,31 @@ void OnStartClicked(AppState* app) {
         QueueLog(app, "start failed: " + error + "\n");
         return;
     }
+    if (wifi) {
+        QueueLog(app, "warning: LAN に公開中（平文・認証なし） " + bindAddress + ":" +
+                          std::to_string(vellum::gui::kQuestPort) + "\n");
+    }
+    app->runningMode = app->settings.connectionMode;
+    app->runningBindAddress = bindAddress;
     EnableWindow(app->startButton, FALSE);
     EnableWindow(app->stopButton, TRUE);
-    EnableWindow(app->monitorCombo, FALSE);
-    EnableWindow(app->videoRadio, FALSE);
-    EnableWindow(app->losslessRadio, FALSE);
-    EnableWindow(app->bitrateEdit, FALSE);
+    SetServerSettingsEnabled(app, false);
 }
 
 void OnStopClicked(AppState* app) {
     app->runner.Stop();
     EnableWindow(app->startButton, TRUE);
     EnableWindow(app->stopButton, FALSE);
-    EnableWindow(app->monitorCombo, TRUE);
-    EnableWindow(app->videoRadio, TRUE);
-    EnableWindow(app->losslessRadio, TRUE);
-    EnableWindow(app->bitrateEdit, TRUE);
+    SetServerSettingsEnabled(app, true);
 
     // サーバー停止時も Quest 側の reverse と host を後片付けする
     std::string serial;
-    if (GetQuestStatus(app, &serial)) {
+    vellum::gui::ConnectionMode mode = vellum::gui::ConnectionMode::kUsb;
+    if (GetQuestStatus(app, &serial, &mode)) {
         vellum::gui::Settings settings = app->settings;
-        StartWorker(app, &AppState::disconnectWorkerThread,
-                   [app, settings, serial] { RunDisconnectAdb(settings, serial, app); });
+        StartWorker(app, &AppState::disconnectWorkerThread, [app, settings, serial, mode] {
+            RunDisconnectAdb(settings, serial, mode, app);
+        });
     }
 }
 
@@ -546,7 +725,14 @@ void OnTimerTick(AppState* app) {
     if (!stats.running) {
         swprintf_s(status, L"stopped");
     } else if (!stats.connected) {
-        swprintf_s(status, L"listening (waiting for Quest)");
+        if (app->runningMode == vellum::gui::ConnectionMode::kWifi) {
+            // Quest に接続先を覚えさせるのは adb の setprop なので、初回だけ USB が要る
+            swprintf_s(status, L"listening on %hs:%u (Wi-Fi; 初回は USB で「Quest に接続」)",
+                       app->runningBindAddress.c_str(),
+                       static_cast<unsigned>(vellum::gui::kQuestPort));
+        } else {
+            swprintf_s(status, L"listening (waiting for Quest)");
+        }
     } else {
         wchar_t rttText[32];
         if (stats.rttMs >= 0) {
@@ -567,10 +753,7 @@ void OnTimerTick(AppState* app) {
         // 画面の出どころが失われて内部スレッドが止まった。ボタンの状態を合わせる
         EnableWindow(app->startButton, TRUE);
         EnableWindow(app->stopButton, FALSE);
-        EnableWindow(app->monitorCombo, TRUE);
-        EnableWindow(app->videoRadio, TRUE);
-        EnableWindow(app->losslessRadio, TRUE);
-        EnableWindow(app->bitrateEdit, TRUE);
+        SetServerSettingsEnabled(app, true);
     }
 
     std::deque<std::string> lines;
@@ -613,7 +796,8 @@ void CreateControls(AppState* app, HWND window) {
                                         reinterpret_cast<HMENU>(kIdMonitorCombo), instance, nullptr);
 
     app->videoRadio =
-        CreateWindowExW(0, L"BUTTON", L"動画（HEVC、既定）", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON,
+        CreateWindowExW(0, L"BUTTON", L"動画（HEVC、既定）",
+                        WS_CHILD | WS_VISIBLE | WS_GROUP | BS_AUTORADIOBUTTON,
                         12, 44, 200, 20, window, reinterpret_cast<HMENU>(kIdVideoRadio), instance,
                         nullptr);
     app->losslessRadio =
@@ -626,41 +810,59 @@ void CreateControls(AppState* app, HWND window) {
                                        WS_CHILD | WS_VISIBLE | ES_NUMBER, 160, 70, 60, 22, window,
                                        reinterpret_cast<HMENU>(kIdBitrateEdit), instance, nullptr);
 
-    app->startButton = CreateWindowExW(0, L"BUTTON", L"開始", WS_CHILD | WS_VISIBLE, 12, 100, 100,
+    // 接続方式。WS_GROUP で動画/可逆のラジオとは別のグループにし、直後の待ち受けアドレスの
+    // ラベルにも WS_GROUP を付けてグループを閉じる
+    createStatic(L"接続:", 12, 102, 80, 18);
+    app->usbRadio = CreateWindowExW(0, L"BUTTON", L"USB（既定）",
+                                    WS_CHILD | WS_VISIBLE | WS_GROUP | BS_AUTORADIOBUTTON, 100, 100,
+                                    110, 20, window, reinterpret_cast<HMENU>(kIdUsbRadio), instance,
+                                    nullptr);
+    app->wifiRadio = CreateWindowExW(0, L"BUTTON", L"Wi-Fi", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON,
+                                     220, 100, 100, 20, window,
+                                     reinterpret_cast<HMENU>(kIdWifiRadio), instance, nullptr);
+    CreateWindowExW(0, L"STATIC", L"待ち受けアドレス:", WS_CHILD | WS_VISIBLE | WS_GROUP, 12, 130, 120,
+                    18, window, nullptr, instance, nullptr);
+    app->wifiAddressCombo =
+        CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | WS_DISABLED | CBS_DROPDOWNLIST,
+                        140, 126, 280, 200, window, reinterpret_cast<HMENU>(kIdWifiAddressCombo),
+                        instance, nullptr);
+
+    app->startButton = CreateWindowExW(0, L"BUTTON", L"開始", WS_CHILD | WS_VISIBLE, 12, 160, 100,
                                        28, window, reinterpret_cast<HMENU>(kIdStartButton),
                                        instance, nullptr);
     app->stopButton = CreateWindowExW(0, L"BUTTON", L"停止", WS_CHILD | WS_VISIBLE | WS_DISABLED,
-                                      120, 100, 100, 28, window,
+                                      120, 160, 100, 28, window,
                                       reinterpret_cast<HMENU>(kIdStopButton), instance, nullptr);
 
-    createStatic(L"adb のパス（空なら自動検出）:", 12, 140, 200, 18);
+    createStatic(L"adb のパス（空なら自動検出）:", 12, 200, 200, 18);
     app->adbPathEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
-                                       WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 12, 160, 408, 22,
+                                       WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 12, 220, 408, 22,
                                        window, reinterpret_cast<HMENU>(kIdAdbPathEdit), instance,
                                        nullptr);
 
     app->connectButton = CreateWindowExW(0, L"BUTTON", L"Quest に接続", WS_CHILD | WS_VISIBLE, 12,
-                                         190, 130, 28, window,
+                                         250, 130, 28, window,
                                          reinterpret_cast<HMENU>(kIdConnectButton), instance,
                                          nullptr);
     app->disconnectButton =
-        CreateWindowExW(0, L"BUTTON", L"切断", WS_CHILD | WS_VISIBLE, 150, 190, 100, 28, window,
+        CreateWindowExW(0, L"BUTTON", L"切断", WS_CHILD | WS_VISIBLE, 150, 250, 100, 28, window,
                         reinterpret_cast<HMENU>(kIdDisconnectButton), instance, nullptr);
 
-    app->statusStatic = CreateWindowExW(0, L"STATIC", L"stopped", WS_CHILD | WS_VISIBLE, 12, 228,
+    app->statusStatic = CreateWindowExW(0, L"STATIC", L"stopped", WS_CHILD | WS_VISIBLE, 12, 288,
                                         408, 20, window, reinterpret_cast<HMENU>(kIdStatusStatic),
                                         instance, nullptr);
 
-    createStatic(L"ログ:", 12, 252, 80, 18);
+    createStatic(L"ログ:", 12, 312, 80, 18);
     app->logList = CreateWindowExW(WS_EX_CLIENTEDGE, L"LISTBOX", L"",
                                    WS_CHILD | WS_VISIBLE | WS_VSCROLL | LBS_NOSEL | LBS_NOTIFY, 12,
-                                   272, 408, 220, window, reinterpret_cast<HMENU>(kIdLogList),
+                                   332, 408, 220, window, reinterpret_cast<HMENU>(kIdLogList),
                                    instance, nullptr);
 
     const HFONT font = reinterpret_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
     HWND children[] = {app->monitorCombo, app->videoRadio, app->losslessRadio, app->bitrateEdit,
                        app->startButton,  app->stopButton,  app->adbPathEdit,  app->connectButton,
-                       app->disconnectButton, app->statusStatic, app->logList};
+                       app->disconnectButton, app->statusStatic, app->logList,
+                       app->usbRadio, app->wifiRadio, app->wifiAddressCombo};
     for (HWND child : children) {
         SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
     }
@@ -680,6 +882,11 @@ void ApplySettingsToControls(AppState* app) {
                 BST_CHECKED, 0);
     SetWindowTextW(app->bitrateEdit, std::to_wstring(app->settings.videoBitrateMbps).c_str());
     SetWindowTextW(app->adbPathEdit, Utf8ToWide(app->settings.adbPath).c_str());
+    const bool wifi = app->settings.connectionMode == vellum::gui::ConnectionMode::kWifi;
+    SendMessageW(wifi ? app->wifiRadio : app->usbRadio, BM_SETCHECK, BST_CHECKED, 0);
+    // 保存したアドレスが今は無ければ先頭を選ぶ
+    FillLanAddressCombo(app, app->settings.wifiBindAddress);
+    SetServerSettingsEnabled(app, true);
 }
 
 LRESULT CALLBACK WndProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
@@ -745,6 +952,21 @@ LRESULT CALLBACK WndProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam
                                [app, settings] { ConnectWorker(app, settings); });
                     return 0;
                 }
+                case kIdUsbRadio:
+                case kIdWifiRadio:
+                    if (HIWORD(wParam) == BN_CLICKED) {
+                        if (id == kIdWifiRadio) {
+                            // アダプタの状態が変わっているかもしれないので、選び直すたびに列挙し直す
+                            ReadSettingsFromControls(app);
+                            FillLanAddressCombo(app, app->settings.wifiBindAddress);
+                            if (app->lanAddresses.empty()) {
+                                QueueLog(app, "wifi: no private IPv4 address (10/8, 172.16/12, "
+                                              "192.168/16) found on this PC\n");
+                            }
+                        }
+                        SetServerSettingsEnabled(app, !app->runner.IsRunning());
+                    }
+                    return 0;
                 case kIdDisconnectButton: {
                     vellum::gui::Settings settings = app->settings;
                     StartWorker(app, &AppState::disconnectWorkerThread,
@@ -813,8 +1035,9 @@ LRESULT CALLBACK WndProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam
                 // （detach したままだと、この後の AppState 破棄で use-after-free になるため）
                 ShutdownWorkers(app);
                 std::string serial;
-                if (GetQuestStatus(app, &serial)) {
-                    RunDisconnectAdb(app->settings, serial, app);
+                vellum::gui::ConnectionMode mode = vellum::gui::ConnectionMode::kUsb;
+                if (GetQuestStatus(app, &serial, &mode)) {
+                    RunDisconnectAdb(app->settings, serial, mode, app);
                 }
                 if (app->trayIconAdded) {
                     Shell_NotifyIconW(NIM_DELETE, &app->trayIcon);
@@ -868,7 +1091,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int showCommand) {
     auto app = std::make_unique<AppState>();
     HWND window = CreateWindowExW(0, kClassName, L"vellum", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU |
                                                                 WS_MINIMIZEBOX,
-                                  CW_USEDEFAULT, CW_USEDEFAULT, 450, 540, nullptr, nullptr,
+                                  CW_USEDEFAULT, CW_USEDEFAULT, 450, 600, nullptr, nullptr,
                                   instance, app.get());
     if (window == nullptr) {
         return 1;
