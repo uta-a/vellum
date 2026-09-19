@@ -100,6 +100,9 @@ public:
     // 状態ログ用。いずれもレンダースレッドから呼べる
     const char* StatusText() const;
     bool Connected() const { return status_.load(std::memory_order_relaxed) == kConnected; }
+    // 接続済みなら true と、その接続の相手（接続したときに SetEndpoint で渡されていた host / port）を返す。
+    // LAN 探索で見つけた接続先につながったかどうか（保存するか）の判定に使う
+    bool ConnectedEndpoint(std::string* host, int* port) const;
     uint64_t ReceivedTiles() const { return receivedTiles_.load(std::memory_order_relaxed); }
     uint64_t ResendRequests() const { return resendRequests_.load(std::memory_order_relaxed); }
     // 接続を試みた回数（最初の 1 回を含む）。相手が落ちていると 1 秒ごとに増える
@@ -281,4 +284,9 @@ private:
     // 状態表示（HUD）用。receivedTiles_ 等と同じく受信スレッドが書き、レンダースレッドが読む
     mutable std::mutex lastErrorMutex_;
     std::string lastError_;
+
+    // ConnectedEndpoint 用。受信スレッドが接続・切断のたびに書き、レンダースレッドが読む
+    mutable std::mutex connectedMutex_;
+    std::string connectedHost_;
+    int connectedPort_ = 0;
 };

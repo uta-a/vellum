@@ -39,6 +39,17 @@ HudState DescribeHudState(const HudInput& input) {
         state.colorB = 90;
         return state;
     }
+    if (!input.connected && input.searchingLan) {
+        state.kind = HudKind::kConnecting;
+        char buffer[64];
+        std::snprintf(buffer, sizeof(buffer), "SEARCHING LAN / %s:%d",
+                      TruncateHudText(ToHudAscii(input.host), 32).c_str(), input.port);
+        state.text = buffer;
+        state.colorR = 220;
+        state.colorG = 190;
+        state.colorB = 40;
+        return state;
+    }
     if (!input.connected && !input.lastError.empty()) {
         state.kind = HudKind::kError;
         char buffer[64];

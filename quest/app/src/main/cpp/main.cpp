@@ -9,6 +9,7 @@
 #include <string>
 
 #include "hud_overlay.h"
+#include "lan_discovery.h"
 #include "layer_viewer.h"
 #include "log.h"
 #include "net_client.h"
@@ -104,8 +105,9 @@ struct LayoutStore {
     }
 };
 
-// 接続先（debug.vellum.host / port の明示値）の保存（internalDataPath/connection.txt）。
-// 一度 Wi-Fi の接続先を setprop すれば、以後は setprop が空でも（再起動後も）そこへつなぎに行く
+// 接続先（debug.vellum.host / port の明示値と、LAN 探索で見つけてつながった接続先）の保存
+// （internalDataPath/connection.txt）。
+// 一度 Wi-Fi の接続先を setprop すれば（または探索でつながれば）、以後は setprop が空でも（再起動後も）そこへつなぎに行く
 struct ConnectionStore {
     std::string path;  // 空なら保存しない
     ConnectionEndpoint saved;
@@ -153,8 +155,15 @@ struct ConnectionStore {
         if (!ShouldSaveConnection(resolved, Saved())) {
             return;
         }
-        saved.host = params.host;
-        saved.port = params.port;
+        SaveEndpoint(ConnectionEndpoint{params.host, params.port});
+    }
+
+    // endpoint を保存する（保存と同じなら何もしない）。LAN 探索で見つけた接続先につながったときにも使う
+    void SaveEndpoint(const ConnectionEndpoint& endpoint) {
+        if (hasSaved && saved == endpoint) {
+            return;
+        }
+        saved = endpoint;
         hasSaved = true;
         if (path.empty()) {
             return;
@@ -317,12 +326,34 @@ void UpdateVideoDecoder(JNIEnv* env, NetClient* net, const Params& params, bool 
     LOGI("video decoder ready: %dx%d", state->width, state->height);
 }
 
-// 接続状態の表示（HUD）用。net / viewer の既存の情報から入力を組み立てる（docs/tasks.md フェーズ7）
-HudInput MakeHudInput(const Params& params, NetClient& net, const LayerViewer& viewer) {
+// LAN 探索（docs/protocol.md「LAN 探索」）の反映。params のポーリングごとに呼び、今つなぐ先を NetClient に渡す。
+// 探索するのは明示値が無く、まだつながっていない間だけ。見つけた接続先につながったら connection.txt に保存する
+LanDiscoveryDecision UpdateLanDiscovery(const Params& params, NetClient& net, LanDiscovery& discovery,
+                                        LanEndpointSelector& selector, ConnectionStore& store) {
+    LanDiscoveryInput input;
+    input.hostExplicit = params.hostExplicit;
+    input.base = ConnectionEndpoint{params.host, params.port};
+    input.connected = net.ConnectedEndpoint(&input.connectedTo.host, &input.connectedTo.port);
+    input.hasReply = discovery.TakeReply(&input.reply);
+    input.nowMs = NowMicros() / 1000;
+    LanDiscoveryDecision decision = selector.Update(input);
+    decision.search = decision.search && net.Available();
+    if (decision.save) {
+        store.SaveEndpoint(decision.target);
+    }
+    discovery.SetActive(decision.search);
+    net.SetEndpoint(decision.target.host, decision.target.port);
+    return decision;
+}
+
+// 接続状態の表示（HUD）用。net / viewer の既存の情報と、LAN 探索で決めた接続先から入力を組み立てる
+// （docs/tasks.md フェーズ7）
+HudInput MakeHudInput(const LanDiscoveryDecision& lan, NetClient& net, const LayerViewer& viewer) {
     HudInput input;
-    input.hostConfigured = !params.host.empty();
-    input.host = params.host;
-    input.port = params.port;
+    input.hostConfigured = !lan.target.host.empty();
+    input.host = lan.target.host;
+    input.port = lan.target.port;
+    input.searchingLan = lan.search;
     input.connected = net.Connected();
     qvdp::ScreenConfig config;
     const bool hasConfig = net.Connected() && net.GetConfig(&config);
@@ -422,15 +453,22 @@ void android_main(android_app* app) {
 
     Params params = ReadParams(connectionStore.Saved());
     connectionStore.Update(params);
+    // LAN 探索。接続先は params（明示値 > 保存値 > 既定）を基に LanEndpointSelector が決める
+    LanDiscovery lanDiscovery;
+    LanEndpointSelector lanSelector;
+    LanDiscoveryDecision lanDecision;
+    if (initialized) {
+        lanDiscovery.Init();
+    }
     size_t imageIndex = initialized ? WrapIndex(params.image, viewer.ImageCount()) : 0;
     // 画面の配置。保存があればそれを使い、無ければ setprop の値から作って最初の頭部 pose の正面に置く
     layoutStore.Load(LayoutFromParams(params));
     if (initialized) {
-        net.SetEndpoint(params.host, params.port);
+        lanDecision = UpdateLanDiscovery(params, net, lanDiscovery, lanSelector, connectionStore);
         xr.RequestRefreshRate(params.refresh);
         viewer.SetProbe(params.probe);
         LogState("start", params, layoutStore.layout, imageIndex, viewer, xr, net);
-        hud.SetState(hudTracker.Update(MakeHudInput(params, net, viewer), NowMicros()));
+        hud.SetState(hudTracker.Update(MakeHudInput(lanDecision, net, viewer), NowMicros()));
     }
     auto nextParamsPoll = std::chrono::steady_clock::now() + kParamsPollInterval;
 
@@ -487,6 +525,8 @@ void android_main(android_app* app) {
         }
         previousSessionState = xr.sessionState;
         if (!xr.sessionRunning) {
+            // 停止・一時停止中は探索の問い合わせを出さない（再開後の最初のポーリングで決め直す）
+            lanDiscovery.SetActive(false);
             continue;
         }
 
@@ -511,13 +551,14 @@ void android_main(android_app* app) {
                     layoutStore.MarkChanged();
                 }
                 params = latest;
-                net.SetEndpoint(params.host, params.port);
                 xr.RequestRefreshRate(params.refresh);
                 viewer.SetProbe(params.probe);
                 stateChanged = true;
             }
+            // 接続先（LAN 探索を含む）。接続状態で探索の開始・停止が変わるので、params が変わっていなくても毎回呼ぶ
+            lanDecision = UpdateLanDiscovery(params, net, lanDiscovery, lanSelector, connectionStore);
             // 接続状態の表示（HUD）。3 秒での非表示判定があるので、params が変わっていなくても毎回呼ぶ
-            hud.SetState(hudTracker.Update(MakeHudInput(params, net, viewer), NowMicros()));
+            hud.SetState(hudTracker.Update(MakeHudInput(lanDecision, net, viewer), NowMicros()));
         }
         const bool netMode = !params.host.empty() && net.Available();
         // config（サーバーの hevc 対応・解像度）と debug.vellum.video に合わせてデコーダを用意する。
@@ -678,6 +719,7 @@ void android_main(android_app* app) {
     }
 
     // 受信スレッドは viewer と videoDecoderState.decoder を参照するので、先に止めてから GL 資源を解放する
+    lanDiscovery.Shutdown();
     net.Shutdown();
     if (videoDecoderState.ready) {
         videoDecoderState.decoder.Shutdown();

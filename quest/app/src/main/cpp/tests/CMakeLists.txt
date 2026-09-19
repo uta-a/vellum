@@ -46,13 +46,18 @@ target_include_directories(vellum_screen_layout PUBLIC ${VELLUM_CPP_DIR})
 add_library(vellum_connection_store STATIC ${VELLUM_CPP_DIR}/connection_store.cpp)
 target_include_directories(vellum_connection_store PUBLIC ${VELLUM_CPP_DIR})
 
+# discovery_protocol（LAN 探索の形式）もソケットにも Android にも依存しない
+add_library(vellum_discovery_protocol STATIC ${VELLUM_CPP_DIR}/discovery_protocol.cpp)
+target_include_directories(vellum_discovery_protocol PUBLIC ${VELLUM_CPP_DIR})
+
 enable_testing()
 
 # テストフレームワークは使わない。assert が落ちなければ成功（Release でも assert を有効にする）
 foreach(name test_net_protocol test_display_timing test_video_sync test_status_hud test_screen_layout
-        test_connection_store)
+        test_connection_store test_discovery_protocol)
     add_executable(${name} ${name}.cpp)
     target_link_libraries(${name} PRIVATE vellum_net_protocol vellum_display_timing vellum_video_sync
-                          vellum_status_hud vellum_screen_layout vellum_connection_store)
+                          vellum_status_hud vellum_screen_layout vellum_connection_store
+                          vellum_discovery_protocol)
     add_test(NAME ${name} COMMAND ${name})
 endforeach()

@@ -104,6 +104,141 @@ void TestParseRejectsBrokenFiles() {
     }
 }
 
+LanDiscoveryInput Unconnected(const ConnectionEndpoint& base, int64_t nowMs) {
+    LanDiscoveryInput input;
+    input.base = base;
+    input.nowMs = nowMs;
+    return input;
+}
+
+LanDiscoveryInput WithReply(LanDiscoveryInput input, const ConnectionEndpoint& reply) {
+    input.hasReply = true;
+    input.reply = reply;
+    return input;
+}
+
+LanDiscoveryInput ConnectedTo(LanDiscoveryInput input, const ConnectionEndpoint& to) {
+    input.connected = true;
+    input.connectedTo = to;
+    return input;
+}
+
+void TestLanNoSearchForExplicitOrStillImage() {
+    LanEndpointSelector selector;
+    LanDiscoveryInput input = Unconnected({"10.0.0.5", 9631}, 0);
+    input.hostExplicit = true;
+    // 明示値のときは探索せず、返事が来ても明示値のまま
+    LanDiscoveryDecision d = selector.Update(WithReply(input, {"192.168.1.4", 9631}));
+    assert(!d.search && !d.save && d.target == input.base);
+
+    // 静止画モード（host が空）も探索しない
+    d = selector.Update(WithReply(Unconnected({"", 9631}, 0), {"192.168.1.4", 9631}));
+    assert(!d.search && d.target.host.empty());
+}
+
+void TestLanSearchSwitchAndSave() {
+    LanEndpointSelector selector;
+    const ConnectionEndpoint usb{kDefaultHost, kDefaultPort};
+    const ConnectionEndpoint found{"192.168.1.4", 9700};
+
+    // つながっていない間は探索し、保存値 / 既定（USB）へつなぎ続ける
+    LanDiscoveryDecision d = selector.Update(Unconnected(usb, 0));
+    assert(d.search && !d.save && d.target == usb);
+
+    // 返事が来たら、その送り元 IP と TCP ポートへ切り替える
+    d = selector.Update(WithReply(Unconnected(usb, 500), found));
+    assert(d.search && !d.save && d.target == found);
+
+    // つながったら探索を止めて保存する
+    d = selector.Update(ConnectedTo(Unconnected(usb, 1000), found));
+    assert(!d.search && d.save && d.target == found);
+
+    // 保存値が base になったら候補は外れ、以後は保存しない
+    d = selector.Update(ConnectedTo(Unconnected(found, 1500), found));
+    assert(!d.search && !d.save && d.target == found);
+
+    // 切断されたら探索を再開する（接続先は保存値のまま）
+    d = selector.Update(Unconnected(found, 2000));
+    assert(d.search && !d.save && d.target == found);
+}
+
+void TestLanSavedAddressChanged() {
+    // 保存値（前の PC の IP）につながらず、探索で別のアドレスが見つかったら切り替えて保存し直す
+    LanEndpointSelector selector;
+    const ConnectionEndpoint saved{"192.168.1.4", 9631};
+    const ConnectionEndpoint moved{"192.168.1.9", 9631};
+    LanDiscoveryDecision d = selector.Update(Unconnected(saved, 0));
+    assert(d.search && d.target == saved);
+    d = selector.Update(WithReply(Unconnected(saved, 500), moved));
+    assert(d.target == moved);
+    d = selector.Update(ConnectedTo(Unconnected(saved, 1000), moved));
+    assert(d.save && d.target == moved);
+
+    // 返事が保存値と同じなら切り替えない
+    LanEndpointSelector same;
+    d = same.Update(WithReply(Unconnected(saved, 0), saved));
+    assert(d.search && !d.save && d.target == saved);
+}
+
+// PC が複数あって返事が交互に届いても、試している候補の待ち時間中は差し替えない
+void TestLanCandidateNotReplacedDuringGrace() {
+    LanEndpointSelector selector;
+    const ConnectionEndpoint usb{kDefaultHost, kDefaultPort};
+    const ConnectionEndpoint first{"192.168.1.4", 9631};
+    const ConnectionEndpoint second{"192.168.1.5", 9631};
+    LanDiscoveryDecision d = selector.Update(WithReply(Unconnected(usb, 0), first));
+    assert(d.target == first);
+    d = selector.Update(WithReply(Unconnected(usb, 1000), second));
+    assert(d.target == first);
+    d = selector.Update(ConnectedTo(Unconnected(usb, 2000), first));
+    assert(d.target == first);
+}
+
+void TestLanCandidateGiveUp() {
+    LanEndpointSelector selector;
+    const ConnectionEndpoint usb{kDefaultHost, kDefaultPort};
+    const ConnectionEndpoint found{"192.168.1.4", 9631};
+    LanDiscoveryDecision d = selector.Update(WithReply(Unconnected(usb, 0), found));
+    assert(d.target == found);
+    // 同じ返事が続いても待ち時間は延ばさない
+    d = selector.Update(WithReply(Unconnected(usb, kLanCandidateConnectGraceMs - 1), found));
+    assert(d.target == found);
+    // つながらないまま待ち時間を過ぎたら USB に戻る
+    d = selector.Update(WithReply(Unconnected(usb, kLanCandidateConnectGraceMs), found));
+    assert(d.search && d.target == usb);
+    // しばらくはその返事を無視する
+    d = selector.Update(WithReply(Unconnected(usb, kLanCandidateConnectGraceMs + 2000), found));
+    assert(d.target == usb);
+    // 別の送り元の返事は受け付ける
+    LanEndpointSelector other = selector;
+    d = other.Update(WithReply(Unconnected(usb, kLanCandidateConnectGraceMs + 2000), {"192.168.1.5", 9631}));
+    assert(d.target.host == "192.168.1.5");
+    // 無視する時間が過ぎたらまた試す
+    const int64_t retry = kLanCandidateConnectGraceMs + kLanCandidateRetryAfterMs;
+    d = selector.Update(WithReply(Unconnected(usb, retry), found));
+    assert(d.target == found);
+}
+
+void TestLanConnectedStopsSearch() {
+    // USB（base）でつながっている間は探索せず、返事が来ても切り替えない
+    LanEndpointSelector selector;
+    const ConnectionEndpoint usb{kDefaultHost, kDefaultPort};
+    LanDiscoveryDecision d = selector.Update(WithReply(ConnectedTo(Unconnected(usb, 0), usb), {"192.168.1.4", 9631}));
+    assert(!d.search && !d.save && d.target == usb);
+    d = selector.Update(Unconnected(usb, 500));
+    assert(d.search && d.target == usb);
+
+    // 明示値に変わったら候補は捨てる
+    d = selector.Update(WithReply(Unconnected(usb, 1000), {"192.168.1.4", 9631}));
+    assert(d.target.host == "192.168.1.4");
+    LanDiscoveryInput input = Unconnected({"10.0.0.5", 9631}, 1500);
+    input.hostExplicit = true;
+    d = selector.Update(input);
+    assert(!d.search && d.target.host == "10.0.0.5");
+    d = selector.Update(Unconnected(usb, 2000));
+    assert(d.target == usb);
+}
+
 }  // namespace
 
 int main() {
@@ -112,6 +247,12 @@ int main() {
     TestShouldSaveConnection();
     TestSerializeRoundTrip();
     TestParseRejectsBrokenFiles();
+    TestLanNoSearchForExplicitOrStillImage();
+    TestLanSearchSwitchAndSave();
+    TestLanSavedAddressChanged();
+    TestLanCandidateNotReplacedDuringGrace();
+    TestLanCandidateGiveUp();
+    TestLanConnectedStopsSearch();
     std::printf("test_connection_store: ok\n");
     return 0;
 }

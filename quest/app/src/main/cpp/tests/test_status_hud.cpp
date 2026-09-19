@@ -63,6 +63,22 @@ void TestDescribeHudState() {
     HudInput connectedNoConfig = connecting;
     connectedNoConfig.connected = true;
     assert(DescribeHudState(connectedNoConfig).kind == HudKind::kConnecting);
+
+    // LAN 探索中は、USB 側の接続失敗（エラー）より探索中の表示を優先する（英大文字と記号だけ）
+    HudInput searching = connecting;
+    searching.host = "127.0.0.1";
+    searching.searchingLan = true;
+    searching.lastError = "connect failed";
+    const HudState searchingState = DescribeHudState(searching);
+    assert(searchingState.kind == HudKind::kConnecting);
+    assert(searchingState.text == "SEARCHING LAN / 127.0.0.1:9631");
+
+    // つながったら探索中の表示は出さない
+    HudInput searchingConnected = searching;
+    searchingConnected.connected = true;
+    searchingConnected.lastError.clear();
+    const HudState connectedState = DescribeHudState(searchingConnected);
+    assert(!Contains(connectedState.text, "SEARCHING"));
 }
 
 void TestHudTrackerHidesAfterReceiving() {

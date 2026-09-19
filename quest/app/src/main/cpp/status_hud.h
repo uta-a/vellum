@@ -23,6 +23,9 @@ struct HudInput {
     bool receivingVideo = false;  // 動画（hevc_frame）を表示中
     bool receivingTiles = false;  // タイル（tile_batch）を表示中（動画ではない）
     std::string lastError;        // 直近の切断理由。空なら無し
+    // LAN 探索の問い合わせを出している（明示値が無く、まだつながっていない）。
+    // 探索中は USB 側の接続失敗が続くのが普通なので、エラーより探索中の表示を優先する
+    bool searchingLan = false;
 };
 
 struct HudState {

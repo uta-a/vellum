@@ -142,3 +142,52 @@ bool ParseConnection(const std::string& text, ConnectionEndpoint* out) {
     out->port = static_cast<int>(port);
     return true;
 }
+
+LanDiscoveryDecision LanEndpointSelector::Update(const LanDiscoveryInput& input) {
+    LanDiscoveryDecision decision;
+    decision.target = input.base;
+
+    // 明示値・静止画モードでは探索しない。候補も持ち越さない
+    if (input.hostExplicit || input.base.host.empty()) {
+        hasCandidate_ = false;
+        return decision;
+    }
+    // 候補が保存されて base になった（または返事が base と同じだった）ら、候補は要らない
+    if (hasCandidate_ && candidate_ == input.base) {
+        hasCandidate_ = false;
+    }
+
+    if (input.connected) {
+        if (hasCandidate_) {
+            decision.target = candidate_;
+            // 候補につながったら保存する（次のポーリングで保存値が base になり、候補は外れる）
+            decision.save = input.connectedTo == candidate_;
+        }
+        return decision;
+    }
+
+    decision.search = true;
+    if (hasRejected_ && input.nowMs >= rejectedUntilMs_) {
+        hasRejected_ = false;
+    }
+    if (hasCandidate_ && input.nowMs - candidateSinceMs_ >= kLanCandidateConnectGraceMs) {
+        // つながらなかった候補は諦めて base（保存値 / USB）に戻る
+        hasRejected_ = true;
+        rejected_ = candidate_;
+        rejectedUntilMs_ = input.nowMs + kLanCandidateRetryAfterMs;
+        hasCandidate_ = false;
+    }
+    // 候補を試している間（待ち時間内）は別の返事で差し替えない。LAN に PC が複数あると返事が交互に届き、
+    // 差し替えのたびに接続をやり直して、どの候補にもつながれなくなるため
+    if (input.hasReply && !hasCandidate_ && !input.reply.host.empty() && input.reply != input.base &&
+        !(hasRejected_ && input.reply == rejected_)) {
+        // 同じ候補の返事が続いても待ち時間は延ばさない（延ばすと、つながらない相手から離れられない）
+        hasCandidate_ = true;
+        candidate_ = input.reply;
+        candidateSinceMs_ = input.nowMs;
+    }
+    if (hasCandidate_) {
+        decision.target = candidate_;
+    }
+    return decision;
+}

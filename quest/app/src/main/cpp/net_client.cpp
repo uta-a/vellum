@@ -244,6 +244,19 @@ void NetClient::SetLastError(const std::string& text) {
     lastError_ = text;
 }
 
+bool NetClient::ConnectedEndpoint(std::string* host, int* port) const {
+    if (!Connected()) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(connectedMutex_);
+    if (connectedHost_.empty()) {
+        return false;
+    }
+    *host = connectedHost_;
+    *port = connectedPort_;
+    return true;
+}
+
 std::string NetClient::LastError() const {
     std::lock_guard<std::mutex> lock(lastErrorMutex_);
     return lastError_;
@@ -296,6 +309,11 @@ void NetClient::ThreadMain() {
         status_.store(kConnecting, std::memory_order_relaxed);
         if (Connect(endpoint)) {
             connectFailures_ = 0;
+            {
+                std::lock_guard<std::mutex> lock(connectedMutex_);
+                connectedHost_ = endpoint.host;
+                connectedPort_ = endpoint.port;
+            }
             status_.store(kConnected, std::memory_order_relaxed);
             // 状態表示（HUD）用。繋がった以上、以前のエラーはもう「直近」ではない
             SetLastError("");
@@ -305,6 +323,11 @@ void NetClient::ThreadMain() {
         }
         Disconnect();
         status_.store(kConnecting, std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> lock(connectedMutex_);
+            connectedHost_.clear();
+            connectedPort_ = 0;
+        }
         reconnectAttempts_.fetch_add(1, std::memory_order_relaxed);
 
         // 切断しても config と最後の画面はそのまま残す（描画側は最後のフレームを出し続ける）。
