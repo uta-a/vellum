@@ -325,15 +325,21 @@ public:
 
     // 動画モード（フェーズ5）。CPU への読み戻しをせず、GPU 上のテクスチャのまま返す
     void SetVideoMode(bool enabled) override;
-    ID3D11Device* GpuDevice() const override { return d3dDevice_.get(); }
-    uint64_t GpuDeviceGeneration() const override { return deviceGeneration_; }
-    ID3D11Texture2D* GpuTexture() const override {
-        // デバイスロストを検出してから RecoverDevice() で作り直すまでの間は、removed になった
-        // デバイスのテクスチャをエンコーダに渡さない（呼び出し側は nullptr ならこのフレームを送らない）
-        if (!videoMode_ || deviceLost_.load()) {
-            return nullptr;
+    GpuDeviceHandle GpuDevice() const override {
+        if (!d3dDevice_) {
+            return {};
         }
-        return videoTexture_.get();
+        return {GpuBackend::kD3D11, d3dDevice_.get()};
+    }
+    uint64_t GpuDeviceGeneration() const override { return deviceGeneration_; }
+    GpuFrameHandle GpuFrame() const override {
+        // デバイスロストを検出してから RecoverDevice() で作り直すまでの間、および
+        // 解像度不一致の古いテクスチャはエンコーダに渡さない
+        if (!videoMode_ || deviceLost_.load() || !videoTexture_ ||
+            videoTextureWidth_ != width_ || videoTextureHeight_ != height_) {
+            return {};
+        }
+        return {GpuBackend::kD3D11, videoTexture_.get()};
     }
 
 private:
@@ -1422,8 +1428,11 @@ void CaptureSource::SetVideoMode(bool enabled) {
     videoMode_ = enabled;
     if (!enabled) {
         // CPU の読み戻しに戻る。buffer_ は動画モード中は更新していないので、次の Frame() では
-        // 古い内容のまま返さず、画面全体を読み直す
+        // 古い内容のまま返さず画面全体を読み直す。また古い解像度の GPU テクスチャを残さない
         needFullReadback_ = true;
+        videoTexture_ = nullptr;
+        videoTextureWidth_ = 0;
+        videoTextureHeight_ = 0;
     }
 }
 

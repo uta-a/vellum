@@ -240,13 +240,17 @@ bool IsExecutableFile(const std::string& path) {
     }
     std::error_code ec;
     const std::filesystem::path p(path);
-    if (ToLower(p.extension().string()) != ".exe") {
+    const std::filesystem::file_status st = std::filesystem::status(p, ec);
+    if (ec || !std::filesystem::is_regular_file(st)) {
         return false;
     }
-    if (!std::filesystem::is_regular_file(p, ec) || ec) {
-        return false;
-    }
-    return true;
+#ifdef _WIN32
+    return ToLower(p.extension().string()) == ".exe";
+#else
+    const auto perms = st.permissions();
+    return (perms & (std::filesystem::perms::owner_exec | std::filesystem::perms::group_exec |
+                     std::filesystem::perms::others_exec)) != std::filesystem::perms::none;
+#endif
 }
 
 namespace {

@@ -85,4 +85,60 @@ bool ContainsHevcParameterSet(const std::vector<NalUnit>& units) {
     return false;
 }
 
+bool ConvertHvccToAnnexB(const uint8_t* hvccData, size_t hvccSize, size_t nalLengthSize,
+                         const std::vector<NalUnit>& parameterSets, std::vector<uint8_t>* out) {
+    if (out == nullptr) {
+        return false;
+    }
+    out->clear();
+    if (hvccData == nullptr || hvccSize == 0) {
+        return false;
+    }
+    if (nalLengthSize != 1 && nalLengthSize != 2 && nalLengthSize != 4) {
+        return false;
+    }
+
+    auto appendStartCodeAndNal = [&](const uint8_t* nal, size_t nalSize) {
+        static constexpr uint8_t kStartCode[4] = {0x00, 0x00, 0x00, 0x01};
+        out->insert(out->end(), kStartCode, kStartCode + 4);
+        out->insert(out->end(), nal, nal + nalSize);
+    };
+
+    // 先にパラメータセット（VPS/SPS/PPS）を並べる
+    for (const NalUnit& ps : parameterSets) {
+        if (ps.data == nullptr || ps.size == 0) {
+            out->clear();
+            return false;
+        }
+        appendStartCodeAndNal(ps.data, ps.size);
+    }
+
+    size_t pos = 0;
+    size_t nalCount = 0;
+    while (pos < hvccSize) {
+        if (hvccSize - pos < nalLengthSize) {
+            out->clear();
+            return false;
+        }
+        uint32_t nalLen = 0;
+        for (size_t i = 0; i < nalLengthSize; ++i) {
+            nalLen = (nalLen << 8) | hvccData[pos + i];
+        }
+        pos += nalLengthSize;
+        if (nalLen == 0 || nalLen > hvccSize - pos) {
+            out->clear();
+            return false;
+        }
+        appendStartCodeAndNal(hvccData + pos, nalLen);
+        pos += nalLen;
+        ++nalCount;
+    }
+
+    if (nalCount == 0) {
+        out->clear();
+        return false;
+    }
+    return true;
+}
+
 }  // namespace qvdp

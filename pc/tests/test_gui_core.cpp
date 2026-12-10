@@ -106,9 +106,18 @@ void TestIsExecutableFile() {
         std::ofstream txtFile(txtPath, std::ios::binary);
         txtFile << "not an exe\n";
     }
+#ifndef _WIN32
+    std::filesystem::permissions(exePath, std::filesystem::perms::owner_exec,
+                                 std::filesystem::perm_options::add);
+    std::filesystem::permissions(
+        txtPath,
+        std::filesystem::perms::owner_exec | std::filesystem::perms::group_exec |
+            std::filesystem::perms::others_exec,
+        std::filesystem::perm_options::remove);
+#endif
 
     assert(IsExecutableFile(exePath.string()));
-    assert(!IsExecutableFile(txtPath.string()));                       // 拡張子が違う
+    assert(!IsExecutableFile(txtPath.string()));                       // 拡張子または実行権限が違う
     assert(!IsExecutableFile((dir / "does_not_exist.exe").string()));  // 実在しない
     assert(!IsExecutableFile(""));
     assert(!IsExecutableFile(dir.string()));  // ディレクトリは受け付けない

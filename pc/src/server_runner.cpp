@@ -1,12 +1,5 @@
 #include "server_runner.h"
 
-// windows.h の min/max マクロが std::min とぶつかるので止める
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#include <timeapi.h>
-
 #include <algorithm>
 #include <cmath>
 #include <cstdarg>
@@ -14,8 +7,10 @@
 #include <cstring>
 
 #include "address.h"
+#include "audio_source.h"
 #include "discovery_responder.h"
 #include "multi_screen.h"
+#include "platform/os_util.h"
 #include "protocol.h"
 #include "session_screen.h"
 #include "tiles.h"
@@ -44,8 +39,8 @@ constexpr auto kConnectionPoll = std::chrono::milliseconds(50);
 // これだけ経ったら、待たずに次の画面を始める
 constexpr auto kScreenStartFallback = std::chrono::seconds(2);
 
-bool BeginTimerResolution() { return timeBeginPeriod(1) == TIMERR_NOERROR; }
-void EndTimerResolution() { timeEndPeriod(1); }
+bool BeginTimerResolution() { return BeginHighResTimer(); }
+void EndTimerResolution() { EndHighResTimer(); }
 
 std::string FormatV(const char* fmt, va_list args) {
     va_list copy;
@@ -305,6 +300,7 @@ bool ServerRunner::Start(const ServerConfig& config, std::string* error) {
         }
     }
 
+    audioEnabled_ = config.audio;
     running_.store(true);
     UpdateStats([](ServerRunnerStats& s) { s.running = true; });
     thread_ = std::thread([this] { ThreadMain(); });
@@ -379,6 +375,28 @@ SessionEnd ServerRunner::RunConnection() {
     // 受けられると言ってくるまで一切送らない（旧クライアントは screen_id が 0 以外のパケットで
     // 切断するため。docs/protocol.md「複数画面」）
     screens_[0]->StartSession(*server_, *server_->Channel(0));
+
+    // フェーズ 10: 音声ループバック（有効時のみ。失敗しても映像配信は継続する）
+    std::unique_ptr<AudioSource> audioSource;
+    std::atomic<uint16_t> audioSeq{0};
+    if (audioEnabled_) {
+        std::string audioErr;
+        audioSource = OpenAudioLoopback(
+            [this, &audioSeq](uint32_t sampleRate, uint8_t channels, const uint8_t* pcm,
+                              size_t len) {
+                if (!stopRequested_.load() && server_ && server_->Connected()) {
+                    const uint16_t seq = audioSeq.fetch_add(1, std::memory_order_relaxed);
+                    server_->Send(BuildAudioFrame(seq, sampleRate, channels, pcm, len));
+                }
+            },
+            &audioErr);
+        if (audioSource) {
+            Logf("audio: streaming 48kHz stereo PCM loopback\n");
+        } else {
+            Errorf("audio: loopback unavailable (%s); continuing without audio\n",
+                   audioErr.c_str());
+        }
+    }
     size_t started = 1;
     size_t target = 1;  // この接続で使う画面の数（交渉で決まる）
     bool negotiated = false;
@@ -442,8 +460,13 @@ SessionEnd ServerRunner::RunConnection() {
     for (size_t i = 0; i < started; ++i) {
         stillRunning = stillRunning || !screens_[i]->SessionFinished();
     }
-    if (stillRunning && server_->Connected()) {
-        server_->DropClient("a screen stopped sending");
+    // 接続がまだ生きていれば先に閉じて、音声スレッドが Send で詰まらないようにしてから止める
+    if (server_->Connected()) {
+        server_->DropClient(stillRunning ? "a screen stopped sending" : "session ending");
+    }
+    if (audioSource) {
+        audioSource->Stop();
+        audioSource.reset();
     }
     SessionEnd end = SessionEnd::kDisconnected;
     for (size_t i = 0; i < started; ++i) {
@@ -479,6 +502,7 @@ void ServerRunner::Stop() {
         return;
     }
     stopRequested_.store(true);
+    NotifyConnectionEvent();
     for (const std::unique_ptr<SessionScreen>& screen : screens_) {
         // 画面の送信ループが接続中ならこれで起こし、次の周回の停止要求のチェックで速やかに抜ける
         screen->RequestStop();

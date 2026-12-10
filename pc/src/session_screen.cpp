@@ -1,11 +1,5 @@
 #include "session_screen.h"
 
-// windows.h の min/max マクロが std::min とぶつかるので止める
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-
 #include <algorithm>
 #include <cmath>
 #include <cstdarg>
@@ -210,7 +204,7 @@ SessionEnd SessionScreen::Run(Server& server, ScreenChannel& channel) {
     // ソースが GPU テクスチャを直接渡せる（CaptureSource）なら、そのデバイスで VideoEncoder を
     // 初期化し、CPU への読み戻しをしない（フェーズ5）。合成パターン・連番 PNG は対応しないので
     // 従来どおり CPU の BGRA を Encode() に渡す
-    const bool useGpuEncode = config.video == VideoMode::kHevc && source.GpuDevice() != nullptr;
+    const bool useGpuEncode = config.video == VideoMode::kHevc && source.GpuDevice().Valid();
     // useGpuEncode のとき、videoEncoder が今使っているデバイスの世代（source.GpuDeviceGeneration()）。
     // デバイスロスト復帰でソースのデバイスが作り直されたら、videoEncoder も作り直す
     uint64_t videoDeviceGeneration = 0;
@@ -220,7 +214,7 @@ SessionEnd SessionScreen::Run(Server& server, ScreenChannel& channel) {
     auto initVideoEncoder = [&](std::string* initError) -> bool {
         videoEncoder_ = std::make_unique<VideoEncoder>();
         const int encoderFps = std::max(1, static_cast<int>(std::lround(fps)));
-        ID3D11Device* const gpuDevice = useGpuEncode ? source.GpuDevice() : nullptr;
+        const GpuDeviceHandle gpuDevice = useGpuEncode ? source.GpuDevice() : GpuDeviceHandle{};
         if (!videoEncoder_->Init(grid_.width, grid_.height, encoderFps, config.videoBitrateMbps,
                                 initError, gpuDevice)) {
             videoEncoder_.reset();
@@ -247,27 +241,57 @@ SessionEnd SessionScreen::Run(Server& server, ScreenChannel& channel) {
     Clock::time_point ackStallSince = start;
     bool ackStallWarned = false;
 
+    // 動画モードの静止リファイン・未送信フレーム追跡（frameDriven 時）
+    StaticRefiner staticRefiner;
+    bool videoFrameSent = false;
+    bool pendingVideoUpdate = false;
+    bool pendingVideoTimed = false;
+    Clock::time_point pendingVideoCaptured{};
+    Clock::time_point pendingVideoArrived{};
+    Clock::time_point videoRetryAfter{};
+
     stat_ = StatCounters();
 
     while (server.Connected() && !stopRequested_.load()) {
         // 上限の fps を超えないよう、前にフレームを処理してから 1 周期は空ける
         std::this_thread::sleep_until(nextFrame);
         if (frameDriven) {
-            // フレームが届くまで待つ。tile_hashes・統計・ping（config の後だけ）・後回しにした
-            // 再送要求の時刻には起きる。再送要求の到着、batch_ack で未確認のフレームが片付いたとき、
-            // 切断・停止要求は受信スレッド・Stop() が Wake で起こす
-            Clock::time_point deadline =
-                std::min(lastHashes + kHashInterval, lastStat + kStatInterval);
-            if (sendsPing && configSent) {
-                deadline = std::min(deadline, lastPing + kPingInterval);
+            const Clock::time_point waitNow = Clock::now();
+            const bool inVideo = videoSession_.InVideoMode();
+            const bool flowBlockedNow = channel.UnackedFrames() >= kMaxUnackedFrames;
+            const bool canEncodeVideoNow =
+                source.State() == SourceState::kReady && (!useGpuEncode || source.GpuFrame().Valid());
+            const bool retryReady = waitNow >= videoRetryAfter;
+            // 流量制御に引っかかっておらず、実際にエンコード可能な状態で未送信の動画更新が
+            // ある場合だけ待たずに即処理する（kUnavailable や !gpuFrame.Valid() での空回りを防ぐ）
+            const bool immediateVideoWork =
+                inVideo && canEncodeVideoNow && !flowBlockedNow && retryReady &&
+                (pendingVideoUpdate || videoSession_.NeedsIdr() || !videoFrameSent);
+            if (!immediateVideoWork) {
+                // フレームが届くまで待つ。統計・（非動画モード時のみ）tile_hashes・ping・
+                // 後回しにした再送要求・静止リファイン・エンコード再試行の時刻には起きる。
+                Clock::time_point deadline = lastStat + kStatInterval;
+                if (!inVideo) {
+                    deadline = std::min(deadline, lastHashes + kHashInterval);
+                }
+                if (sendsPing && configSent) {
+                    deadline = std::min(deadline, lastPing + kPingInterval);
+                }
+                if (resendDeferred) {
+                    deadline = std::min(deadline, lastResend + kResendInterval);
+                }
+                if (configSent && videoSession_.WaitingForCaps()) {
+                    deadline = std::min(deadline, capsWaitUntil);
+                }
+                if (inVideo && canEncodeVideoNow && !flowBlockedNow) {
+                    if (!retryReady) {
+                        deadline = std::min(deadline, videoRetryAfter);
+                    } else if (staticRefiner.HasPending()) {
+                        deadline = std::min(deadline, staticRefiner.NextAt());
+                    }
+                }
+                source.WaitForFrame(deadline);
             }
-            if (resendDeferred) {
-                deadline = std::min(deadline, lastResend + kResendInterval);
-            }
-            if (configSent && videoSession_.WaitingForCaps()) {
-                deadline = std::min(deadline, capsWaitUntil);
-            }
-            source.WaitForFrame(deadline);
         }
         if (stopRequested_.load()) {
             break;
@@ -312,6 +336,12 @@ SessionEnd SessionScreen::Run(Server& server, ScreenChannel& channel) {
             previousFrame.clear();
             hashStale.assign(static_cast<size_t>(grid_.TileCount()), 1);
             pending.Reset();
+            staticRefiner.Reset();
+            lastHashes = now;
+            videoFrameSent = false;
+            pendingVideoUpdate = false;
+            pendingVideoTimed = false;
+            videoRetryAfter = Clock::time_point{};
         }
         wasInVideoMode = videoSession_.InVideoMode();
         if (videoSession_.NeedsFullLosslessSend()) {
@@ -349,6 +379,10 @@ SessionEnd SessionScreen::Run(Server& server, ScreenChannel& channel) {
             }
             lastStat = now;  // 統計は出さない。止まっている間を統計に混ぜない
             resendDeferred = false;  // 再送要求は送れるようになってから応える
+            staticRefiner.Reset();
+            pendingVideoUpdate = false;
+            pendingVideoTimed = false;
+            videoRetryAfter = Clock::time_point{};
             continue;
         }
         if (!unavailableReason.empty()) {
@@ -405,6 +439,11 @@ SessionEnd SessionScreen::Run(Server& server, ScreenChannel& channel) {
             previousFrame.clear();
             hashStale.assign(static_cast<size_t>(grid_.TileCount()), 1);
             pending.Reset();
+            staticRefiner.Reset();
+            videoFrameSent = false;
+            pendingVideoUpdate = false;
+            pendingVideoTimed = false;
+            videoRetryAfter = Clock::time_point{};
             if (!videoSession_.InVideoMode()) {
                 // 動画モード中の解像度変更は、可逆キーフレームを送らず次の hevc_frame を
                 // IDR にするだけ（videoSession.OnConfigResent() が設定済み）
@@ -514,15 +553,36 @@ SessionEnd SessionScreen::Run(Server& server, ScreenChannel& channel) {
 
             // tile_batch と同じ流量制御。未確認が kMaxUnackedFrames フレーム分以上残っていれば
             // このフレームはエンコードも送信もせず、次に送れるようになったときの最新だけを送る
+            const bool contentArrived = !frameDriven || source.Updated();
+            if (contentArrived) {
+                pendingVideoUpdate = true;
+                if (timed && !pendingVideoTimed) {
+                    // 流量制御で見送った最初のフレーム時刻を保持して、送信時に遅延統計へ含める
+                    pendingVideoTimed = true;
+                    pendingVideoCaptured = timing.captured;
+                    pendingVideoArrived = timing.arrived;
+                }
+            }
+            const bool needIdr = videoSession_.NeedsIdr();
+            const bool needContentEncode = pendingVideoUpdate || needIdr || !videoFrameSent;
+            const bool needRefineEncode = !needContentEncode && staticRefiner.IsDue(now);
             if (flowBlocked) {
-                ++stat_.skippedFrames;
-            } else {
-                // GPU 直結のときは CaptureSource が持つ GPU テクスチャをそのまま渡す（CPU 読み戻し
+                if (contentArrived) {
+                    ++stat_.skippedFrames;
+                }
+            } else if ((needContentEncode || needRefineEncode) && now >= videoRetryAfter) {
+                // GPU 直結のときは CaptureSource が持つ GPU フレームをそのまま渡す（CPU 読み戻し
                 // なし）。まだ 1 枚も届いていなければ（接続直後の 1 周回だけ起こりうる）何もしない
-                ID3D11Texture2D* const gpuTexture = useGpuEncode ? source.GpuTexture() : nullptr;
-                if (useGpuEncode && gpuTexture == nullptr) {
-                    // 何も送らない。次の周回で GPU テクスチャが揃っているはず
+                const GpuFrameHandle gpuFrame =
+                    useGpuEncode ? source.GpuFrame() : GpuFrameHandle{};
+                if (useGpuEncode && !gpuFrame.Valid()) {
+                    // 何も送らない。次のフレーム到着で GPU フレームが揃う
                 } else {
+                    if (pendingVideoTimed) {
+                        originTimed = true;
+                        originCaptured = pendingVideoCaptured;
+                        originArrived = pendingVideoArrived;
+                    }
                     const bool forceIdr = videoSession_.TakeNeedsIdr();
                     std::vector<uint8_t> encoded;
                     bool isIdr = false;
@@ -530,8 +590,8 @@ SessionEnd SessionScreen::Run(Server& server, ScreenChannel& channel) {
                     const Clock::time_point encodeStart = Clock::now();
                     const bool ok =
                         useGpuEncode
-                            ? videoEncoder_->EncodeTexture(gpuTexture, forceIdr, &encoded, &isIdr,
-                                                          &videoError)
+                            ? videoEncoder_->EncodeGpuFrame(gpuFrame, forceIdr, &encoded, &isIdr,
+                                                            &videoError)
                             : videoEncoder_->Encode(frame.data(),
                                                    static_cast<size_t>(grid_.width) * 4, forceIdr,
                                                    &encoded, &isIdr, &videoError);
@@ -543,6 +603,9 @@ SessionEnd SessionScreen::Run(Server& server, ScreenChannel& channel) {
                             lastVideoEncodeError = videoError;
                         }
                         videoSession_.RequestKeyframe();
+                        // 一時的な D3D デバイスロスト復旧中に高速連打で失敗回数を食い潰さないよう
+                        // 100ms のバックオフを入れる
+                        videoRetryAfter = now + std::chrono::milliseconds(100);
                         // 連続失敗が続くと動画モードのまま何も送られず Quest の画面が止まるので、
                         // しきい値に達したらエンコーダを 1 回作り直し、それも failed だったら可逆に戻す
                         switch (videoSession_.OnEncodeFailure()) {
@@ -556,6 +619,7 @@ SessionEnd SessionScreen::Run(Server& server, ScreenChannel& channel) {
                                 if (initVideoEncoder(&rebuildError)) {
                                     Logf("video: HEVC encoder rebuilt (usage=%s)\n",
                                          videoEncoder_->UsageName().c_str());
+                                    staticRefiner.Reset();
                                 } else {
                                     Logf(
                                         "video: HEVC encoder rebuild failed (%s); falling back "
@@ -575,6 +639,7 @@ SessionEnd SessionScreen::Run(Server& server, ScreenChannel& channel) {
                         }
                     } else {
                         lastVideoEncodeError.clear();
+                        videoRetryAfter = Clock::time_point{};
                         videoSession_.OnEncodeSuccess();
                         std::vector<uint8_t> packet = forScreen(BuildHevcFrame(
                             frameSeq, isIdr, static_cast<uint16_t>(grid_.width),
@@ -592,21 +657,32 @@ SessionEnd SessionScreen::Run(Server& server, ScreenChannel& channel) {
                         const Clock::time_point sent = Clock::now();
                         stat_.send.Add(sent - sendStart);
                         stat_.packetBytes += packetBytes;
-                        if (originTimed) {
-                            stat_.total.Add(sent - originArrived);
-                            stat_.endToEnd.Add(sent - originCaptured);
+                        videoFrameSent = true;
+                        if (needContentEncode) {
+                            pendingVideoUpdate = false;
+                            pendingVideoTimed = false;
+                            if (frameDriven) {
+                                staticRefiner.OnContentEncoded(sent);
+                            }
+                            if (originTimed) {
+                                stat_.total.Add(sent - originArrived);
+                                stat_.endToEnd.Add(sent - originCaptured);
+                            }
+                            lastChange = now;
+                        } else {
+                            staticRefiner.OnRefineEncoded(sent);
                         }
-                        lastChange = now;
                         ++stat_.frames;
                         ++stat_.videoFrames;
                         if (isIdr) {
                             ++stat_.idrCount;
                         }
                     }
-                }
-                // tile_batch の diffed と同じ役目（上限の間隔は実際に処理した周回だけ数える）
-                if (frameDriven) {
-                    nextFrame = now + period;
+                    // 実コンテンツフレームのみ fps 上限の間隔を進める（静止リファイン直後に
+                    // 届いたユーザー操作フレームを待たせない）
+                    if (frameDriven && needContentEncode) {
+                        nextFrame = now + period;
+                    }
                 }
             }
             // 動画モード中は tile_batch も tile_hashes も送らない（ping は続ける。docs/protocol.md）
@@ -776,7 +852,8 @@ SessionEnd SessionScreen::Run(Server& server, ScreenChannel& channel) {
             // （動画モードの出入りが 1 秒の途中で起きても、送った実績で決める）。
             // idr: --video hevc のときだけ、その 1 秒で送った IDR フレーム数を出す
             // （--video off の出力形式は変えない）
-            const char* modeText = stat_.videoFrames > 0 ? "video" : "lossless";
+            const char* modeText =
+                (stat_.videoFrames > 0 || videoSession_.InVideoMode()) ? "video" : "lossless";
             char idrText[24] = "";
             if (config.video == VideoMode::kHevc) {
                 std::snprintf(idrText, sizeof(idrText), " idr=%zu", stat_.idrCount);

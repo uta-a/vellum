@@ -21,22 +21,14 @@
 
 namespace {
 
-constexpr int kReconnectDelayMs = 1000;  // 指数バックオフはしない
+constexpr int kReconnectDelayMs = 1000;
 constexpr int kConnectTimeoutMs = 3000;
-// poll の締切。データが届けば poll はその場で返るので、これはタイルの反映を遅らせない。
-// 停止・再送要求は wake パイプで起こすので、締切で拾うのは無通信の検出と統計ログだけ
 constexpr int kPollIntervalMs = 200;
-// 接続先が未設定の間は poll するだけ無駄なので長めに待つ（SetEndpoint が wake で起こす）
 constexpr int kIdlePollIntervalMs = 5000;
-// tile_hashes が 5 秒ごとに来るので、これだけ何も届かなければ相手が落ちたとみなす
 constexpr int64_t kIdleTimeoutMs = 15000;
-// 送信が進まないまま放置するとシャットダウンの join が止まるので、全体の締切を設ける
 constexpr int64_t kSendDeadlineMs = 2000;
 constexpr int64_t kStatsIntervalMs = 1000;
-// 相手が落ちている間、1 秒ごとの接続失敗ログで logcat を埋めないよう間引く
 constexpr uint64_t kConnectFailureLogInterval = 30;
-// VideoDecoder::QueueAccessUnit の 1 回あたりの待ち。mutex_ で入出力を直列化しているクラスなので
-// 短く保ち、レンダースレッドの DequeueOutputFrame を長く止めない（video_decoder.h の前提）
 constexpr int kDecoderQueueTimeoutUs = 5000;
 
 int64_t NowMs() {
@@ -61,23 +53,36 @@ const char* TypeName(uint8_t type) {
         case qvdp::kTypePing: return "ping";
         case qvdp::kTypePong: return "pong";
         case qvdp::kTypeBatchAck: return "batch_ack";
+        case qvdp::kTypeScreenList: return "screen_list";
+        case qvdp::kTypeAudioFrame: return "audio_frame";
         default: return "unknown";
     }
 }
 
 }  // namespace
 
-bool NetClient::Init(uint32_t maxWidth, uint32_t maxHeight) {
+bool NetClient::Init(uint32_t maxWidth, uint32_t maxHeight, int maxScreens) {
     maxWidth_ = maxWidth;
     maxHeight_ = maxHeight;
-    // poll を抜けさせるための自己パイプ。接続先変更・停止・再送要求で 1 バイト書く
+    maxScreens_ = std::clamp(maxScreens, 1, qvdp::kMaxScreens);
+
+    {
+        std::lock_guard<std::mutex> lock(screensMutex_);
+        screens_.clear();
+        screens_[0] = std::make_shared<NetScreen>(0);
+        qvdp::ScreenListEntry primary;
+        primary.screenId = 0;
+        activeScreens_ = {primary};
+    }
+    activeScreenIds_ = {0};
+
     if (pipe2(wakeFds_, O_NONBLOCK | O_CLOEXEC) != 0) {
         LOGE("pipe2 failed: %s; the network client stays disabled", strerror(errno));
         wakeFds_[0] = -1;
         wakeFds_[1] = -1;
         return false;
     }
-    LOGI("net client: LZ4 %s", LZ4_versionString());
+    LOGI("net client: LZ4 %s maxScreens=%d", LZ4_versionString(), maxScreens_);
     available_ = true;
     thread_ = std::thread(&NetClient::ThreadMain, this);
     return true;
@@ -89,7 +94,6 @@ void NetClient::Shutdown() {
     if (thread_.joinable()) {
         thread_.join();
     }
-    // スレッド停止後に残っている fd をすべて閉じる
     Disconnect();
     for (int& fd : wakeFds_) {
         if (fd >= 0) {
@@ -100,6 +104,33 @@ void NetClient::Shutdown() {
     available_ = false;
 }
 
+void NetClient::SetAudioCallback(AudioPacketCallback callback) {
+    std::lock_guard<std::mutex> lock(audioMutex_);
+    audioCallback_ = std::move(callback);
+}
+
+std::shared_ptr<NetClient::NetScreen> NetClient::FindScreen(uint32_t screenId) const {
+    std::lock_guard<std::mutex> lock(screensMutex_);
+    const auto it = screens_.find(screenId);
+    return it != screens_.end() ? it->second : nullptr;
+}
+
+std::shared_ptr<NetClient::NetScreen> NetClient::GetOrCreateScreen(uint32_t screenId) {
+    std::lock_guard<std::mutex> lock(screensMutex_);
+    auto it = screens_.find(screenId);
+    if (it != screens_.end()) {
+        return it->second;
+    }
+    auto created = std::make_shared<NetScreen>(screenId);
+    screens_[screenId] = created;
+    return created;
+}
+
+std::vector<qvdp::ScreenListEntry> NetClient::ActiveScreens() const {
+    std::lock_guard<std::mutex> lock(screensMutex_);
+    return activeScreens_;
+}
+
 void NetClient::SetEndpoint(const std::string& host, int port) {
     {
         std::lock_guard<std::mutex> lock(endpointMutex_);
@@ -108,7 +139,6 @@ void NetClient::SetEndpoint(const std::string& host, int port) {
         }
         host_ = host;
         port_ = port;
-        // seq も同じロックの中で進め、受信スレッドが host/port と seq をずれた組で読まないようにする
         endpointSeq_.fetch_add(1, std::memory_order_release);
     }
     if (host.empty()) {
@@ -116,7 +146,6 @@ void NetClient::SetEndpoint(const std::string& host, int port) {
     } else {
         LOGI("net endpoint: %s:%d", host.c_str(), port);
     }
-    // 状態表示（HUD）用。接続先が変わったので、前の相手のエラーは持ち越さない
     SetLastError("");
     Wake();
 }
@@ -135,30 +164,37 @@ bool NetClient::Aborted() const {
            endpointSeq_.load(std::memory_order_acquire) != sessionSeq_;
 }
 
-bool NetClient::TakeUpdate(NetUpdate* update) {
-    std::lock_guard<std::mutex> lock(queueMutex_);
-    if (!hasConfig_) {
+bool NetClient::TakeUpdate(NetUpdate* update, uint32_t screenId) {
+    auto screen = FindScreen(screenId);
+    if (!screen) {
         return false;
     }
-    // 前フレームで渡したバッファを回収してから入れ替える。タイルごとの確保をここで断ち切る
+    std::lock_guard<std::mutex> lock(screen->queueMutex);
+    if (!screen->hasConfig) {
+        return false;
+    }
     for (NetTile& tile : update->tiles) {
         tile.rgba.clear();
-        tilePool_.push_back(std::move(tile));
+        screen->tilePool.push_back(std::move(tile));
     }
     update->tiles.clear();
-    update->configSeq = configSeq_;
-    update->config = queuedConfig_;
-    update->tiles.swap(pending_);
-    std::fill(pendingSlot_.begin(), pendingSlot_.end(), -1);
+    update->configSeq = screen->configSeq;
+    update->config = screen->queuedConfig;
+    update->tiles.swap(screen->pending);
+    std::fill(screen->pendingSlot.begin(), screen->pendingSlot.end(), -1);
     return true;
 }
 
-bool NetClient::GetConfig(qvdp::ScreenConfig* config) {
-    std::lock_guard<std::mutex> lock(queueMutex_);
-    if (!hasConfig_) {
+bool NetClient::GetConfig(qvdp::ScreenConfig* config, uint32_t screenId) {
+    auto screen = FindScreen(screenId);
+    if (!screen) {
         return false;
     }
-    *config = queuedConfig_;
+    std::lock_guard<std::mutex> lock(screen->queueMutex);
+    if (!screen->hasConfig) {
+        return false;
+    }
+    *config = screen->queuedConfig;
     return true;
 }
 
@@ -167,32 +203,34 @@ void NetClient::RequestFullResend() {
     Wake();
 }
 
-void NetClient::SetVideoDecoder(VideoDecoder* decoder, int width, int height) {
-    {
-        std::lock_guard<std::mutex> lock(videoMutex_);
-        videoDecoder_ = decoder;
-        videoDecoderWidth_ = width;
-        videoDecoderHeight_ = height;
+void NetClient::SetVideoDecoder(VideoDecoder* decoder, int width, int height, uint32_t screenId) {
+    auto screen = FindScreen(screenId);
+    if (!screen) {
+        return;
     }
-    // デコーダの用意ができた・使えなくなった・解像度が変わったので、client_caps を再評価する
-    capsDirty_.store(true, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lock(screen->videoMutex);
+        screen->videoDecoder = decoder;
+        screen->videoDecoderWidth = width;
+        screen->videoDecoderHeight = height;
+    }
+    screen->capsDirty.store(true, std::memory_order_relaxed);
     if (decoder != nullptr) {
-        // 新しく用意されたデコーダは、次に渡すアクセスユニットが isIdr=true であることを前提とする
-        // （video_decoder.h の契約）。videoSync_ を IDR 待ちに戻して keyframe_req を送る
-        videoDecoderChangedPending_.store(true, std::memory_order_relaxed);
+        screen->videoDecoderChangedPending.store(true, std::memory_order_relaxed);
     }
     Wake();
 }
 
 void NetClient::SetVideoEnabled(bool enabled) {
-    {
-        std::lock_guard<std::mutex> lock(videoMutex_);
-        if (videoEnabled_ == enabled) {
-            return;
-        }
-        videoEnabled_ = enabled;
+    if (videoEnabled_.exchange(enabled, std::memory_order_relaxed) == enabled) {
+        return;
     }
-    capsDirty_.store(true, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lock(screensMutex_);
+        for (auto& kv : screens_) {
+            kv.second->capsDirty.store(true, std::memory_order_relaxed);
+        }
+    }
     Wake();
 }
 
@@ -226,8 +264,12 @@ void NetClient::ReportVideoLatency(const NetLatency& latency) {
     videoLatency_.Merge(latency);
 }
 
-void NetClient::ReportVideoDecodeError() {
-    videoDecodeErrorPending_.store(true, std::memory_order_relaxed);
+void NetClient::ReportVideoDecodeError(uint32_t screenId) {
+    auto screen = FindScreen(screenId);
+    if (!screen) {
+        return;
+    }
+    screen->videoDecodeErrorPending.store(true, std::memory_order_relaxed);
     Wake();
 }
 
@@ -267,7 +309,6 @@ void NetClient::Wake() {
         return;
     }
     const uint8_t byte = 1;
-    // パイプが詰まっている＝既に起こす予定があるので、書けなくても構わない
     const ssize_t written = write(wakeFds_[1], &byte, 1);
     (void)written;
 }
@@ -298,6 +339,23 @@ void NetClient::ThreadMain() {
         if (endpoint.seq != knownSeq) {
             knownSeq = endpoint.seq;
             connectFailures_ = 0;
+            // ホスト切替時は前ホストの画面状態をクリアして混入を防ぐ
+            std::lock_guard<std::mutex> lock(screensMutex_);
+            for (auto it = screens_.begin(); it != screens_.end();) {
+                if (it->first != 0) {
+                    it = screens_.erase(it);
+                } else {
+                    it->second->configValid = false;
+                    it->second->configSeenThisSession = false;
+                    std::lock_guard<std::mutex> ql(it->second->queueMutex);
+                    it->second->hasConfig = false;
+                    it->second->pending.clear();
+                    ++it;
+                }
+            }
+            qvdp::ScreenListEntry primary;
+            primary.screenId = 0;
+            activeScreens_ = {primary};
         }
         sessionSeq_ = endpoint.seq;
         if (endpoint.host.empty()) {
@@ -315,7 +373,6 @@ void NetClient::ThreadMain() {
                 connectedPort_ = endpoint.port;
             }
             status_.store(kConnected, std::memory_order_relaxed);
-            // 状態表示（HUD）用。繋がった以上、以前のエラーはもう「直近」ではない
             SetLastError("");
             RunSession();
         } else {
@@ -330,11 +387,6 @@ void NetClient::ThreadMain() {
         }
         reconnectAttempts_.fetch_add(1, std::memory_order_relaxed);
 
-        // 切断しても config と最後の画面はそのまま残す（描画側は最後のフレームを出し続ける）。
-        // 同じ config で繋ぎ直せば HandleConfig 側が無視するので、再接続で黒画面を挟まない。
-        // 保留中のタイルも今の config のものなのでそのまま残す
-
-        // 接続先が変わっていれば待たずに繋ぎ直す。同じ相手なら 1 秒おきに再接続する
         if (!stop_.load(std::memory_order_relaxed) && CurrentEndpoint().seq == endpoint.seq) {
             WaitIdle(kReconnectDelayMs);
         }
@@ -352,11 +404,9 @@ bool NetClient::Connect(const Endpoint& endpoint) {
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
     addrinfo* results = nullptr;
-    // getaddrinfo は中断できないが、接続先は LAN の IP かホスト名なので長くはブロックしない
     const int rc = getaddrinfo(endpoint.host.c_str(), portText, &hints, &results);
     if (rc != 0 || results == nullptr) {
         if (logFailure) {
-            // rc == 0 でも結果が空なら gai_strerror(0) が "Success" になってしまうので分ける
             LOGW("getaddrinfo %s:%d failed: %s", endpoint.host.c_str(), endpoint.port,
                  rc != 0 ? gai_strerror(rc) : "no address returned");
         }
@@ -366,7 +416,6 @@ bool NetClient::Connect(const Endpoint& endpoint) {
         }
         return false;
     }
-    // 名前解決の間に停止要求や接続先変更が入っているかもしれない
     if (Aborted()) {
         freeaddrinfo(results);
         return false;
@@ -391,23 +440,14 @@ bool NetClient::Connect(const Endpoint& endpoint) {
                     errno = error;
                 }
             } else if (ready > 0 && (fds[1].revents & POLLIN) != 0) {
-                // 停止・接続先変更で起こされただけ。errno は接続の失敗理由ではない
                 woken = true;
             } else if (ready == 0) {
                 errno = ETIMEDOUT;
             }
         }
         if (ok) {
-            // クライアントが送るのは pong・batch_ack・resend_req だけで、どれも小さい。
-            // Nagle で未 ACK のデータがある間まとめて待たされると、pong の RTT・batch_ack・再送要求が
-            // そのぶん遅れる（batch_ack が遅れるとサーバーは次のフレームを送れない）
             int one = 1;
-            if (setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)) != 0) {
-                LOGW("TCP_NODELAY failed: %s; pong may be delayed by Nagle", strerror(errno));
-            }
-            // SO_RCVBUF は変えない（カーネルの自動調整に任せる）。小さく固定すると帯域が頭打ちになり、
-            // キーフレームの転送が延びる。受信スレッドが追いついていればバッファは空のままなので、
-            // 大きさ自体は遅延にならない。溜まっているかどうかは統計ログの rxq_max で見る
+            setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
             socket_ = fd;
             freeaddrinfo(results);
             LOGI("connected to %s:%d", endpoint.host.c_str(), endpoint.port);
@@ -468,7 +508,6 @@ bool NetClient::ReadExact(void* buffer, size_t size) {
     uint8_t* out = static_cast<uint8_t*>(buffer);
     size_t done = 0;
     int64_t lastProgressMs = NowMs();
-    // TCP は境界を保たないので、1 パケットぶんが揃うまで部分受信を繰り返し読む
     while (done < size) {
         const int ready = WaitReadable();
         if (ready < 0) {
@@ -506,10 +545,8 @@ bool NetClient::ReadExact(void* buffer, size_t size) {
 bool NetClient::SendExact(const void* buffer, size_t size) {
     const uint8_t* in = static_cast<const uint8_t*>(buffer);
     size_t done = 0;
-    // 送信バッファが詰まったまま戻らないと Shutdown の join が止まるので、締切を切って諦める
     const int64_t deadlineMs = NowMs() + kSendDeadlineMs;
     while (done < size) {
-        // MSG_NOSIGNAL: 相手が閉じた後の send で SIGPIPE を受けてプロセスごと落ちないようにする
         const ssize_t sent = send(socket_, in + done, size - done, MSG_NOSIGNAL);
         if (sent > 0) {
             done += static_cast<size_t>(sent);
@@ -545,104 +582,135 @@ bool NetClient::FlushRequests() {
     if (socket_ < 0) {
         return true;
     }
-    if (!SendClientCapsIfNeeded()) {
-        return false;
-    }
-    // レンダースレッド（DequeueOutputFrame）がデコーダのエラーを検出し、Reset した後に伝える。
-    // 入力側（QueueAccessUnit）のエラーは HandleHevcFrame が直接処理するので、ここでは出力側だけ
-    if (videoDecodeErrorPending_.exchange(false, std::memory_order_relaxed)) {
-        videoSync_.Reset();
-        if (!SendKeyframeReqIfAllowed()) {
+    const bool resendAll = fullResendRequested_.exchange(false, std::memory_order_relaxed);
+    for (uint32_t sid : activeScreenIds_) {
+        auto screen = FindScreen(sid);
+        if (!screen) {
+            continue;
+        }
+        if (!SendClientCapsIfNeeded(*screen)) {
+            if (resendAll) {
+                fullResendRequested_.store(true, std::memory_order_relaxed);
+            }
             return false;
         }
-    }
-    // レンダースレッド（SetVideoDecoder）が新しいデコーダを用意した直後に伝える。
-    // そのデコーダへの最初の入力は isIdr=true である必要があるので、IDR 待ちに戻る
-    if (videoDecoderChangedPending_.exchange(false, std::memory_order_relaxed)) {
-        videoSync_.Reset();
-        if (!SendKeyframeReqIfAllowed()) {
-            return false;
+        if (screen->videoDecodeErrorPending.exchange(false, std::memory_order_relaxed)) {
+            screen->videoSync.Reset();
+            if (!SendKeyframeReqIfAllowed(*screen)) {
+                return false;
+            }
+        }
+        if (screen->videoDecoderChangedPending.exchange(false, std::memory_order_relaxed)) {
+            screen->videoSync.Reset();
+            if (!SendKeyframeReqIfAllowed(*screen)) {
+                return false;
+            }
+        }
+        if (resendAll && screen->configValid) {
+            if (!SendResendRequest(*screen, {})) {
+                fullResendRequested_.store(true, std::memory_order_relaxed);
+                return false;
+            }
         }
     }
-    if (!fullResendRequested_.exchange(false, std::memory_order_relaxed)) {
-        return true;
-    }
-    if (SendResendRequest({})) {
-        return true;
-    }
-    // 送れなかった要求は繋ぎ直した後にもう一度送る（要求を落としたまま回り続けない）
-    fullResendRequested_.store(true, std::memory_order_relaxed);
-    return false;
+    return true;
 }
 
-bool NetClient::SendClientCapsIfNeeded() {
-    if (!capsDirty_.exchange(false, std::memory_order_relaxed)) {
+bool NetClient::SendClientCapsIfNeeded(NetScreen& screen) {
+    if (!screen.capsDirty.exchange(false, std::memory_order_relaxed)) {
         return true;
     }
-    // config のflags bit0（サーバーが hevc_frame を送れる）を見たときだけ送る。
-    // 立っていないサーバーは無視するとはいえ、送る意味が無いので送らない
-    // configValid_ は前の接続の config でも立っているので、この接続で config を受けるまでは送らない
-    // （サーバーは config を送る前に届いた client_caps を、flags を立てる前のものとして無視する）
-    if (!configSeenThisSession_ || !configValid_ ||
-        (config_.flags & qvdp::kConfigFlagHevcCapable) == 0) {
+    const bool serverHevc = (screen.config.flags & qvdp::kConfigFlagHevcCapable) != 0;
+    const bool serverMulti =
+        screen.screenId == 0 && (screen.config.flags & qvdp::kConfigFlagMultiScreen) != 0;
+    if (!screen.configSeenThisSession || !screen.configValid || (!serverHevc && !serverMulti)) {
         return true;
     }
 
     bool decoderReady = false;
-    bool videoEnabled = true;
     {
-        std::lock_guard<std::mutex> lock(videoMutex_);
-        decoderReady = videoDecoder_ != nullptr && videoDecoderWidth_ == config_.width &&
-                      videoDecoderHeight_ == config_.height;
-        videoEnabled = videoEnabled_;
+        std::lock_guard<std::mutex> lock(screen.videoMutex);
+        decoderReady = screen.videoDecoder != nullptr &&
+                       screen.videoDecoderWidth == screen.config.width &&
+                       screen.videoDecoderHeight == screen.config.height;
     }
-    const uint32_t desired = (decoderReady && videoEnabled) ? qvdp::kClientCapsHevcDecode : 0;
-    if (capsSentValid_ && capsSentValue_ == desired) {
+    const bool videoEnabled = videoEnabled_.load(std::memory_order_relaxed);
+    uint32_t desired = (serverHevc && decoderReady && videoEnabled) ? qvdp::kClientCapsHevcDecode : 0;
+    const int advertiseScreens = (serverMulti && maxScreens_ > 1) ? maxScreens_ : 0;
+    uint32_t effectiveValue = desired;
+    if (advertiseScreens > 0) {
+        effectiveValue |= qvdp::kClientCapsMultiScreen |
+                          (static_cast<uint32_t>(advertiseScreens) << qvdp::kClientCapsMaxScreensShift);
+    }
+    if (screen.capsSentValid && screen.capsSentValue == effectiveValue) {
         return true;
     }
 
-    qvdp::BuildClientCaps(desired, &sendScratch_);
+    if (screen.screenId == 0 && advertiseScreens > 0) {
+        qvdp::BuildClientCaps(desired, advertiseScreens, &sendScratch_);
+    } else {
+        qvdp::BuildClientCaps(desired, &sendScratch_, screen.screenId);
+    }
     if (!SendExact(sendScratch_.data(), sendScratch_.size())) {
-        // 送れなかった値は繋ぎ直した後にもう一度送る（能力の通知を落としたまま回り続けない）
-        capsDirty_.store(true, std::memory_order_relaxed);
+        screen.capsDirty.store(true, std::memory_order_relaxed);
         return false;
     }
-    capsSentValid_ = true;
-    capsSentValue_ = desired;
-    LOGI("client_caps sent: hevc_decode=%d", desired != 0);
+    screen.capsSentValid = true;
+    screen.capsSentValue = effectiveValue;
+    if (advertiseScreens > 0) {
+        multiScreenActive_ = true;
+    }
+    LOGI("client_caps(s%u) sent: hevc=%d maxScreens=%d", screen.screenId, desired != 0,
+         advertiseScreens);
     return true;
 }
 
-bool NetClient::SendKeyframeReqIfAllowed() {
-    if (!videoSync_.ShouldRequestKeyframe(NowMicros())) {
+bool NetClient::SendKeyframeReqIfAllowed(NetScreen& screen) {
+    if (!screen.videoSync.ShouldRequestKeyframe(NowMicros())) {
         return true;
     }
-    qvdp::BuildKeyframeReq(&sendScratch_);
+    qvdp::BuildKeyframeReq(&sendScratch_, screen.screenId);
     if (!SendExact(sendScratch_.data(), sendScratch_.size())) {
         return false;
     }
-    LOGI("keyframe_req sent");
+    LOGI("keyframe_req(s%u) sent", screen.screenId);
     return true;
 }
 
-bool NetClient::SendResendRequest(const std::vector<uint32_t>& tiles) {
-    qvdp::BuildResendReq(tiles, configValid_ ? config_.tilesX : 1, &sendScratch_);
+bool NetClient::SendResendRequest(NetScreen& screen, const std::vector<uint32_t>& tiles) {
+    qvdp::BuildResendReq(tiles, screen.configValid ? screen.config.tilesX : 1, &sendScratch_,
+                         screen.screenId);
     if (!SendExact(sendScratch_.data(), sendScratch_.size())) {
         return false;
     }
     resendRequests_.fetch_add(1, std::memory_order_relaxed);
-    LOGI("resend_req sent: count=%zu%s", tiles.size(), tiles.empty() ? " (full screen)" : "");
+    LOGI("resend_req(s%u) sent: count=%zu%s", screen.screenId, tiles.size(),
+         tiles.empty() ? " (full screen)" : "");
     return true;
 }
 
 void NetClient::RunSession() {
-    // 接続直後は IDR 待ちに戻る（docs/protocol.md 同期規則）。client_caps も繋ぎ直すたびに送り直す
-    // （サーバーは前の接続で受け取った値を覚えていない）
-    videoSync_.Reset();
-    capsSentValid_ = false;
-    configSeenThisSession_ = false;
-    capsDirty_.store(true, std::memory_order_relaxed);
-    // 復帰直後に接続した場合でも、最初の tile_batch を待たずにキーフレームを要求できるようにする
+    multiScreenActive_ = false;
+    activeScreenIds_ = {0};
+    {
+        std::lock_guard<std::mutex> lock(screensMutex_);
+        qvdp::ScreenListEntry primary;
+        primary.screenId = 0;
+        activeScreens_ = {primary};
+        for (auto it = screens_.begin(); it != screens_.end();) {
+            if (it->first != 0) {
+                // 再接続時に前回の 2〜3 画面目の古い NetScreen を破棄してリークと古い config 混入を防ぐ
+                it = screens_.erase(it);
+            } else {
+                it->second->videoSync.Reset();
+                it->second->capsSentValid = false;
+                it->second->configSeenThisSession = false;
+                it->second->capsDirty.store(true, std::memory_order_relaxed);
+                ++it;
+            }
+        }
+    }
+
     if (!FlushRequests()) {
         return;
     }
@@ -654,7 +722,8 @@ void NetClient::RunSession() {
             return;
         }
         qvdp::PacketHeader header;
-        if (!qvdp::ParseHeader(headerBytes, sizeof(headerBytes), &header, &error_)) {
+        if (!qvdp::ParseHeader(headerBytes, sizeof(headerBytes), &header, &error_,
+                               multiScreenActive_)) {
             LOGE("%s; dropping the connection", error_.c_str());
             SetLastError(error_);
             return;
@@ -664,35 +733,73 @@ void NetClient::RunSession() {
         if (header.payloadLen > 0 && !ReadExact(payload_.data(), header.payloadLen)) {
             return;
         }
-        // 遅延の起点。パケットを読み終えた時刻をタイルに付けて、表示までの時間を測る
         packetReceivedMicros_ = NowMicros();
         int queued = 0;
         if (ioctl(socket_, FIONREAD, &queued) == 0 && queued > 0) {
             statsRxQueueMax_ = std::max(statsRxQueueMax_, static_cast<uint64_t>(queued));
         }
 
+        // 接続全体パケット
+        if (header.type == qvdp::kTypePing) {
+            if (header.screenId != 0) {
+                SetLastError("ping with non-zero screen_id");
+                return;
+            }
+            statsPingBytes_ += qvdp::kHeaderSize + header.payloadLen;
+            if (!HandlePing(payload_.data(), payload_.size(), header.codec)) {
+                return;
+            }
+            continue;
+        }
+        if (header.type == qvdp::kTypeScreenList) {
+            if (!multiScreenActive_ || header.screenId != 0 || header.codec != qvdp::kCodecRaw) {
+                SetLastError("unexpected screen_list");
+                return;
+            }
+            if (!HandleScreenList(payload_.data(), payload_.size())) {
+                return;
+            }
+            continue;
+        }
+        if (header.type == qvdp::kTypeAudioFrame) {
+            if (!HandleAudioFrame(header, payload_.data(), payload_.size())) {
+                return;
+            }
+            continue;
+        }
+
+        // 画面ごとパケット: 直近の screen_list に載っていない screen_id は切断（docs/protocol.md）
+        if (std::find(activeScreenIds_.begin(), activeScreenIds_.end(), header.screenId) ==
+            activeScreenIds_.end()) {
+            LOGE("packet type %u for unknown screen_id %u; dropping connection", header.type,
+                 header.screenId);
+            SetLastError("unknown screen_id");
+            return;
+        }
+        auto screen = FindScreen(header.screenId);
+        if (!screen) {
+            SetLastError("missing screen slot");
+            return;
+        }
+
         bool ok = true;
         switch (header.type) {
             case qvdp::kTypeConfig:
-                ok = HandleConfig(payload_.data(), payload_.size());
+                ok = HandleConfig(*screen, payload_.data(), payload_.size());
                 break;
             case qvdp::kTypeTileBatch:
-                ok = HandleTileBatch(payload_.data(), payload_.size(), header.codec, header.frameSeq);
+                ok = HandleTileBatch(*screen, payload_.data(), payload_.size(), header.codec,
+                                     header.frameSeq);
                 break;
             case qvdp::kTypeTileHashes:
-                ok = HandleTileHashes(payload_.data(), payload_.size());
-                break;
-            case qvdp::kTypePing:
-                statsPingBytes_ += qvdp::kHeaderSize + header.payloadLen;
-                ok = HandlePing(payload_.data(), payload_.size(), header.codec);
+                ok = HandleTileHashes(*screen, payload_.data(), payload_.size());
                 break;
             case qvdp::kTypeHevcFrame:
-                ok = HandleHevcFrame(header, payload_.data(), payload_.size());
+                ok = HandleHevcFrame(*screen, header, payload_.data(), payload_.size());
                 break;
             default:
-                // 将来の型は読み飛ばす。payload は上限内なので安全
-                LOGW("ignoring packet type %u (%s) with %u bytes", header.type, TypeName(header.type),
-                     header.payloadLen);
+                LOGW("ignoring packet type %u (%s) with %u bytes", header.type,
+                     TypeName(header.type), header.payloadLen);
                 break;
         }
         if (!ok) {
@@ -701,78 +808,122 @@ void NetClient::RunSession() {
     }
 }
 
-bool NetClient::HandleConfig(const uint8_t* payload, size_t size) {
+bool NetClient::HandleScreenList(const uint8_t* payload, size_t size) {
+    std::vector<qvdp::ScreenListEntry> entries;
+    if (!qvdp::ParseScreenList(payload, size, maxScreens_, &entries, &error_)) {
+        LOGE("%s; dropping the connection", error_.c_str());
+        SetLastError(error_);
+        return false;
+    }
+    bool hasPrimary = false;
+    std::vector<uint32_t> ids;
+    ids.reserve(entries.size());
+    for (const qvdp::ScreenListEntry& e : entries) {
+        if (e.screenId == 0) {
+            hasPrimary = true;
+        }
+        if (std::find(ids.begin(), ids.end(), e.screenId) != ids.end()) {
+            LOGE("duplicate screen_id %u in screen_list; dropping", e.screenId);
+            SetLastError("duplicate screen_id");
+            return false;
+        }
+        ids.push_back(e.screenId);
+    }
+    if (!hasPrimary) {
+        LOGE("screen_list missing screen 0; dropping");
+        SetLastError("screen_list missing primary");
+        return false;
+    }
+
+    for (uint32_t id : ids) {
+        GetOrCreateScreen(id);
+    }
+    activeScreenIds_ = ids;
+    {
+        std::lock_guard<std::mutex> lock(screensMutex_);
+        // 削除された screen_id != 0 の NetScreen を解放して無制限リークを防ぐ
+        for (auto it = screens_.begin(); it != screens_.end();) {
+            if (it->first != 0 &&
+                std::find(ids.begin(), ids.end(), it->first) == ids.end()) {
+                it = screens_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        activeScreens_ = entries;
+    }
+    LOGI("screen_list updated: count=%zu", entries.size());
+    return true;
+}
+
+bool NetClient::HandleConfig(NetScreen& screen, const uint8_t* payload, size_t size) {
     qvdp::ScreenConfig config;
     if (!qvdp::ParseConfig(payload, size, maxWidth_, maxHeight_, &config, &error_)) {
         LOGE("%s; dropping the connection", error_.c_str());
         SetLastError(error_);
         return false;
     }
-    // flags（サーバーが hevc_frame を送れるか）は画面構成の同一判定に含めないので、
-    // 構成が同じでも変わることがある。client_caps の再評価はここで必ず捉える
-    if (config.flags != lastConfigFlags_ || !configSeenThisSession_) {
-        lastConfigFlags_ = config.flags;
-        capsDirty_.store(true, std::memory_order_relaxed);
+    if (config.flags != screen.lastConfigFlags || !screen.configSeenThisSession) {
+        screen.lastConfigFlags = config.flags;
+        screen.capsDirty.store(true, std::memory_order_relaxed);
     }
-    configSeenThisSession_ = true;
+    screen.configSeenThisSession = true;
 
-    // 同じ内容の config は無視する。再接続のたびに作り直すと画面が一瞬黒くなるうえ、
-    // サーバーが config を連投してきた場合に swapchain の作り直しが止まらなくなる
-    if (configValid_ && config == config_) {
-        config_.flags = config.flags;
-        std::lock_guard<std::mutex> lock(queueMutex_);
-        queuedConfig_.flags = config.flags;
-        return true;
+    if (screen.configValid && config == screen.config) {
+        screen.config.flags = config.flags;
+        {
+            std::lock_guard<std::mutex> lock(screen.queueMutex);
+            screen.queuedConfig.flags = config.flags;
+        }
+        return SendClientCapsIfNeeded(screen);
     }
 
-    config_ = config;
-    configValid_ = true;
+    screen.config = config;
+    screen.configValid = true;
     const size_t tileCount = config.TileCount();
-    tileHashes_.assign(tileCount, 0);
-    tileValid_.assign(tileCount, 0);
-    scratch_.assign(static_cast<size_t>(config.tileSize) * config.tileSize * 4, 0);
-    // 画面構成が変わったので、動画モードも IDR 待ちに戻る（docs/protocol.md 同期規則）
-    videoSync_.Reset();
+    screen.tileHashes.assign(tileCount, 0);
+    screen.tileValid.assign(tileCount, 0);
+    screen.scratch.assign(static_cast<size_t>(config.tileSize) * config.tileSize * 4, 0);
+    screen.videoSync.Reset();
 
     {
-        std::lock_guard<std::mutex> lock(queueMutex_);
-        hasConfig_ = true;
-        ++configSeq_;
-        queuedConfig_ = config;
-        // 前の構成で積んだタイルは座標の意味が変わるので捨てる
-        for (NetTile& tile : pending_) {
+        std::lock_guard<std::mutex> lock(screen.queueMutex);
+        screen.hasConfig = true;
+        ++screen.configSeq;
+        screen.queuedConfig = config;
+        for (NetTile& tile : screen.pending) {
             tile.rgba.clear();
-            tilePool_.push_back(std::move(tile));
+            screen.tilePool.push_back(std::move(tile));
         }
-        pending_.clear();
-        pendingSlot_.assign(tileCount, -1);
+        screen.pending.clear();
+        screen.pendingSlot.assign(tileCount, -1);
     }
-    LOGI("config: %dx%d tile=%d tiles=%dx%d flags=0x%x (seq=%llu)", config.width, config.height,
-         config.tileSize, config.tilesX, config.tilesY, config.flags,
-         static_cast<unsigned long long>(configSeq_));
-    return true;
+    LOGI("config(s%u): %dx%d tile=%d tiles=%dx%d flags=0x%x (seq=%llu)", screen.screenId,
+         config.width, config.height, config.tileSize, config.tilesX, config.tilesY, config.flags,
+         static_cast<unsigned long long>(screen.configSeq));
+    return SendClientCapsIfNeeded(screen);
 }
 
 void NetClient::QueueSink::OnTile(int tileX, int tileY, int width, int height, const uint8_t* bgra,
                                   size_t bytes) {
-    // ハッシュは仕様どおり「タイルの生バイト列」＝ BGRA のまま、RGBA へ直す前に取る
-    const size_t index = static_cast<size_t>(tileY) * owner_->config_.tilesX + tileX;
-    owner_->tileHashes_[index] = qvdp::Fnv1a(bgra, bytes);
-    owner_->tileValid_[index] = 1;
-    owner_->PushTile(tileX, tileY, width, height, bgra);
+    const size_t index = static_cast<size_t>(tileY) * screen_->config.tilesX + tileX;
+    screen_->tileHashes[index] = qvdp::Fnv1a(bgra, bytes);
+    screen_->tileValid[index] = 1;
+    owner_->PushTile(*screen_, tileX, tileY, width, height, bgra);
 }
 
-bool NetClient::HandleTileBatch(const uint8_t* payload, size_t size, uint8_t codec, uint16_t frameSeq) {
-    if (!configValid_) {
-        LOGE("tile_batch before config; dropping the connection");
+bool NetClient::HandleTileBatch(NetScreen& screen, const uint8_t* payload, size_t size,
+                                uint8_t codec, uint16_t frameSeq) {
+    if (!screen.configSeenThisSession || !screen.configValid) {
+        LOGE("tile_batch(s%u) before config; dropping the connection", screen.screenId);
         SetLastError("protocol error");
         return false;
     }
     const int64_t start = NowMicros();
-    QueueSink sink(this);
+    QueueSink sink(this, &screen);
     uint32_t tileCount = 0;
-    const bool ok = qvdp::ParseTileBatch(payload, size, codec, config_, scratch_.data(), scratch_.size(),
-                                         &sink, &tileCount, &error_);
+    const bool ok = qvdp::ParseTileBatch(payload, size, codec, screen.config, screen.scratch.data(),
+                                         screen.scratch.size(), &sink, &tileCount, &error_);
     statsTileMicros_ += static_cast<uint64_t>(NowMicros() - start);
     if (!ok) {
         LOGE("%s; dropping the connection", error_.c_str());
@@ -782,10 +933,7 @@ bool NetClient::HandleTileBatch(const uint8_t* payload, size_t size, uint8_t cod
     statsTiles_ += tileCount;
     receivedTiles_.fetch_add(tileCount, std::memory_order_relaxed);
 
-    // 流量制御。サーバーは未確認の tile_batch が 2 フレーム分残っている間は次を送らないので、
-    // 描画を待たずにこのスレッドから返す。展開の後に返すので、こちらの処理が追いつかないときも
-    // サーバーは送りを控える。送れなければセッションを終える（pong と同じ扱い）
-    qvdp::BuildBatchAck(frameSeq, &sendScratch_);
+    qvdp::BuildBatchAck(frameSeq, &sendScratch_, screen.screenId);
     if (!SendExact(sendScratch_.data(), sendScratch_.size())) {
         return false;
     }
@@ -793,13 +941,13 @@ bool NetClient::HandleTileBatch(const uint8_t* payload, size_t size, uint8_t cod
     return true;
 }
 
-bool NetClient::HandleTileHashes(const uint8_t* payload, size_t size) {
-    if (!configValid_) {
-        LOGE("tile_hashes before config; dropping the connection");
+bool NetClient::HandleTileHashes(NetScreen& screen, const uint8_t* payload, size_t size) {
+    if (!screen.configSeenThisSession || !screen.configValid) {
+        LOGE("tile_hashes(s%u) before config; dropping the connection", screen.screenId);
         SetLastError("protocol error");
         return false;
     }
-    const size_t tileCount = tileHashes_.size();
+    const size_t tileCount = screen.tileHashes.size();
     if (!qvdp::ParseTileHashes(payload, size, tileCount, &hashScratch_, &error_)) {
         LOGE("%s; dropping the connection", error_.c_str());
         SetLastError(error_);
@@ -808,21 +956,18 @@ bool NetClient::HandleTileHashes(const uint8_t* payload, size_t size) {
 
     std::vector<uint32_t> mismatched;
     for (size_t i = 0; i < tileCount; ++i) {
-        // まだ受け取っていないタイルも取りこぼしとして再要求する
-        if (tileValid_[i] == 0 || tileHashes_[i] != hashScratch_[i]) {
+        if (screen.tileValid[i] == 0 || screen.tileHashes[i] != hashScratch_[i]) {
             mismatched.push_back(static_cast<uint32_t>(i));
         }
     }
     if (mismatched.empty()) {
         return true;
     }
-    LOGI("tile_hashes: %zu/%zu tiles differ", mismatched.size(), tileCount);
-    // 大半が食い違うなら個別に並べるより全画面再送のほうが小さい
+    LOGI("tile_hashes(s%u): %zu/%zu tiles differ", screen.screenId, mismatched.size(), tileCount);
     if (mismatched.size() * 2 > tileCount) {
         mismatched.clear();
     }
-    // 再要求したタイルのハッシュはそのまま残す。届かなければ次の tile_hashes でまた要求する
-    return SendResendRequest(mismatched);
+    return SendResendRequest(screen, mismatched);
 }
 
 bool NetClient::HandlePing(const uint8_t* payload, size_t size, uint8_t codec) {
@@ -832,7 +977,6 @@ bool NetClient::HandlePing(const uint8_t* payload, size_t size, uint8_t codec) {
         SetLastError(error_);
         return false;
     }
-    // レンダースレッドを待たずにここで返す。RTT に描画のフレーム待ちを混ぜない
     qvdp::BuildPong(serverTimeUs, &sendScratch_);
     if (!SendExact(sendScratch_.data(), sendScratch_.size())) {
         return false;
@@ -841,62 +985,67 @@ bool NetClient::HandlePing(const uint8_t* payload, size_t size, uint8_t codec) {
     return true;
 }
 
-bool NetClient::HandleHevcFrame(const qvdp::PacketHeader& header, const uint8_t* payload, size_t size) {
-    if (!configValid_) {
-        LOGE("hevc_frame before config; dropping the connection");
+bool NetClient::HandleAudioFrame(const qvdp::PacketHeader& header, const uint8_t* payload,
+                                 size_t size) {
+    qvdp::AudioFrameView frame;
+    std::string audioErr;
+    if (!qvdp::ParseAudioFrame(header, payload, size, &frame, &audioErr)) {
+        LOGW("dropping malformed audio_frame: %s", audioErr.c_str());
+        return true;
+    }
+    AudioPacketCallback cb;
+    {
+        std::lock_guard<std::mutex> lock(audioMutex_);
+        cb = audioCallback_;
+    }
+    if (cb) {
+        cb(header.frameSeq, frame.sampleRate, frame.channels, frame.pcm, frame.pcmLen);
+    }
+    return true;
+}
+
+bool NetClient::HandleHevcFrame(NetScreen& screen, const qvdp::PacketHeader& header,
+                                const uint8_t* payload, size_t size) {
+    if (!screen.configSeenThisSession || !screen.configValid) {
+        LOGE("hevc_frame(s%u) before config; dropping the connection", screen.screenId);
         SetLastError("protocol error");
         return false;
     }
     qvdp::HevcFrame frame;
-    if (!qvdp::ParseHevcFrame(header, payload, size, config_, &frame, &error_)) {
+    if (!qvdp::ParseHevcFrame(header, payload, size, screen.config, &frame, &error_)) {
         LOGE("%s; dropping the connection", error_.c_str());
         SetLastError(error_);
         return false;
     }
 
-    // decoder の有無は videoSync_ の状態を変える前に確かめる（AcceptFrame は waitingForIdr_ を
-    // 更新してしまうので、デコーダが無いフレームには適用しない。デコードできず捨てるフレームで
-    // IDR 待ちを外してしまうと、後でデコーダが用意できたときに非 IDR フレームを先頭として渡す
-    // ことになり video_decoder.h の契約に違反する）
     bool hasDecoderNow = false;
     {
-        std::lock_guard<std::mutex> lock(videoMutex_);
-        hasDecoderNow = videoDecoder_ != nullptr && videoDecoderWidth_ == config_.width &&
-                       videoDecoderHeight_ == config_.height;
+        std::lock_guard<std::mutex> lock(screen.videoMutex);
+        hasDecoderNow = screen.videoDecoder != nullptr &&
+                        screen.videoDecoderWidth == screen.config.width &&
+                        screen.videoDecoderHeight == screen.config.height;
     }
 
     if (!hasDecoderNow) {
-        // client_caps を送っていない・送り直す前・decoder の差し替え中などの短い過渡期以外は
-        // 来ないはずだが、来た場合はデコードできないので捨てる（batch_ack は返す）
-        LOGW("hevc_frame received but no video decoder is ready; dropping the frame");
-    } else if (!videoSync_.AcceptFrame(frame.isIdr)) {
-        // IDR 待ちの間に IDR 以外を受けた。捨てて keyframe_req を検討する
-        if (!SendKeyframeReqIfAllowed()) {
+        LOGW("hevc_frame(s%u) received without decoder; dropping", screen.screenId);
+    } else if (!screen.videoSync.AcceptFrame(frame.isIdr)) {
+        if (!SendKeyframeReqIfAllowed(screen)) {
             return false;
         }
     } else {
-        // decoder の取得（ポインタの読み出し）と QueueAccessUnit の呼び出しは videoMutex_ を
-        // 保持したまま行う。これにより SetVideoDecoder(nullptr, 0, 0) が videoMutex_ を取れた
-        // 時点で、この呼び出しが進行中でないことが保証される（main.cpp は decoder.Shutdown() の
-        // 前に必ず SetVideoDecoder(nullptr, 0, 0) を呼ぶ）。
-        // 投入が詰まっている間（背圧）は受信スレッドで待つが、1 回ごとにロックを取り直して
-        // ポインタを読み直し、null になっていたら（decoder の差し替え中）このフレームを捨てる。
-        // その間 batch_ack を返さないことでサーバー側に背圧をかける（docs/protocol.md）が、
-        // 詰まったまま kBackpressureTimeoutMicros（video_sync.h、200ms 目安）を過ぎたら諦めて
-        // フレームを捨て、IDR 待ちに戻って keyframe_req を送る。これでセッション停止中などに
-        // 受信スレッドが ping/pong・生存確認（tile_hashes 等）を長時間止めないようにする
         std::string decodeError;
         bool queued = false;
         bool hasDecoder = false;
         bool timedOut = false;
-        videoSync_.BeginBackpressure(NowMicros());
+        screen.videoSync.BeginBackpressure(NowMicros());
         for (;;) {
             bool backpressure = false;
             {
-                std::lock_guard<std::mutex> lock(videoMutex_);
-                VideoDecoder* decoder = (videoDecoder_ != nullptr && videoDecoderWidth_ == config_.width &&
-                                         videoDecoderHeight_ == config_.height)
-                                            ? videoDecoder_
+                std::lock_guard<std::mutex> lock(screen.videoMutex);
+                VideoDecoder* decoder = (screen.videoDecoder != nullptr &&
+                                         screen.videoDecoderWidth == screen.config.width &&
+                                         screen.videoDecoderHeight == screen.config.height)
+                                            ? screen.videoDecoder
                                             : nullptr;
                 if (decoder == nullptr) {
                     hasDecoder = false;
@@ -913,48 +1062,43 @@ bool NetClient::HandleHevcFrame(const qvdp::PacketHeader& header, const uint8_t*
             if (Aborted()) {
                 return false;
             }
-            if (videoSync_.BackpressureTimedOut(NowMicros())) {
+            if (screen.videoSync.BackpressureTimedOut(NowMicros())) {
                 timedOut = true;
                 break;
             }
         }
-        videoSync_.EndBackpressure();
+        screen.videoSync.EndBackpressure();
 
         if (!hasDecoder) {
-            // 背圧の途中でデコーダが差し替えられた（もう使われていない）。捨てて keyframe_req は
-            // 出さない。差し替え後の新デコーダは videoDecoderChangedPending_ 側で IDR 待ちに戻る
-            LOGW("hevc_frame: video decoder was replaced while queuing; dropping the frame");
+            LOGW("hevc_frame(s%u): decoder replaced while queuing; dropping", screen.screenId);
         } else if (timedOut) {
-            LOGW("video_decoder: input stalled; dropping the frame");
-            videoSync_.Reset();
-            if (!SendKeyframeReqIfAllowed()) {
+            LOGW("video_decoder(s%u): input stalled; dropping", screen.screenId);
+            screen.videoSync.Reset();
+            if (!SendKeyframeReqIfAllowed(screen)) {
                 return false;
             }
         } else if (!queued) {
-            // 本物のデコーダエラー。作り直して IDR 待ちに戻り、keyframe_req で復旧を試みる。
-            // Reset も videoMutex_ を保持したまま呼ぶ（QueueAccessUnit と同じ理由）。この間に
-            // decoder が差し替えられていたら（もう使われていないので）何もしない
-            LOGW("video_decoder: %s; resetting", decodeError.c_str());
+            LOGW("video_decoder(s%u): %s; resetting", screen.screenId, decodeError.c_str());
             {
-                std::lock_guard<std::mutex> lock(videoMutex_);
-                if (videoDecoder_ != nullptr && videoDecoderWidth_ == config_.width &&
-                    videoDecoderHeight_ == config_.height) {
+                std::lock_guard<std::mutex> lock(screen.videoMutex);
+                if (screen.videoDecoder != nullptr &&
+                    screen.videoDecoderWidth == screen.config.width &&
+                    screen.videoDecoderHeight == screen.config.height) {
                     std::string resetError;
-                    if (!videoDecoder_->Reset(&resetError)) {
-                        LOGE("video_decoder: reset failed: %s", resetError.c_str());
+                    if (!screen.videoDecoder->Reset(&resetError)) {
+                        LOGE("video_decoder(s%u): reset failed: %s", screen.screenId,
+                             resetError.c_str());
                     }
                 }
             }
-            videoSync_.Reset();
-            if (!SendKeyframeReqIfAllowed()) {
+            screen.videoSync.Reset();
+            if (!SendKeyframeReqIfAllowed(screen)) {
                 return false;
             }
         }
     }
 
-    // デコーダへの投入を試みた（成功・失敗・デコーダ未準備・タイムアウトのいずれか）直後に返す。
-    // デコード完了は待たない
-    qvdp::BuildBatchAck(header.frameSeq, &sendScratch_);
+    qvdp::BuildBatchAck(header.frameSeq, &sendScratch_, screen.screenId);
     if (!SendExact(sendScratch_.data(), sendScratch_.size())) {
         return false;
     }
@@ -962,39 +1106,33 @@ bool NetClient::HandleHevcFrame(const qvdp::PacketHeader& header, const uint8_t*
     return true;
 }
 
-void NetClient::PushTile(int tileX, int tileY, int width, int height, const uint8_t* bgra) {
-    std::lock_guard<std::mutex> lock(queueMutex_);
-    const size_t index = static_cast<size_t>(tileY) * config_.tilesX + tileX;
-    if (index >= pendingSlot_.size()) {
+void NetClient::PushTile(NetScreen& screen, int tileX, int tileY, int width, int height,
+                         const uint8_t* bgra) {
+    std::lock_guard<std::mutex> lock(screen.queueMutex);
+    const size_t index = static_cast<size_t>(tileY) * screen.config.tilesX + tileX;
+    if (index >= screen.pendingSlot.size()) {
         return;
     }
-    // 同じタイルが 2 回来たら新しい方で置き換える。保留キューは最大でも画面 1 枚ぶんに収まる
-    int32_t slot = pendingSlot_[index];
+    int32_t slot = screen.pendingSlot[index];
     if (slot < 0) {
-        slot = static_cast<int32_t>(pending_.size());
-        pendingSlot_[index] = slot;
-        if (tilePool_.empty()) {
-            pending_.emplace_back();
+        slot = static_cast<int32_t>(screen.pending.size());
+        screen.pendingSlot[index] = slot;
+        if (screen.tilePool.empty()) {
+            screen.pending.emplace_back();
         } else {
-            // レンダースレッドから返ってきたバッファを使い回し、タイルごとの確保をなくす
-            pending_.push_back(std::move(tilePool_.back()));
-            tilePool_.pop_back();
+            screen.pending.push_back(std::move(screen.tilePool.back()));
+            screen.tilePool.pop_back();
         }
     }
 
-    NetTile& tile = pending_[static_cast<size_t>(slot)];
+    NetTile& tile = screen.pending[static_cast<size_t>(slot)];
     tile.x = tileX;
     tile.y = tileY;
     tile.width = width;
     tile.height = height;
-    // 同じタイルを置き換えたときは新しい方の時刻にする（表示されるのは新しい内容なので）
     tile.receivedMicros = packetReceivedMicros_;
     tile.rgba.resize(static_cast<size_t>(width) * height * 4);
 
-    // BGRA・上から下の行順で届くので、RGBA・GL のテクスチャ行順（下から上）へ 1 回の走査で直す。
-    // GL_EXT_texture_format_BGRA8888 があっても GL_BGRA_EXT を TexSubImage2D の format に使えるのは
-    // テクスチャの内部フォーマットが GL_BGRA_EXT のときだけで、OpenXR の swapchain は
-    // GL_SRGB8_ALPHA8 / GL_RGBA8 なので使えない。よって受信スレッド側で並べ替える
     const size_t rowBytes = static_cast<size_t>(width) * 4;
     for (int row = 0; row < height; ++row) {
         const uint8_t* src = bgra + static_cast<size_t>(row) * rowBytes;
@@ -1003,7 +1141,6 @@ void NetClient::PushTile(int tileX, int tileY, int width, int height, const uint
             dst[x * 4 + 0] = src[x * 4 + 2];
             dst[x * 4 + 1] = src[x * 4 + 1];
             dst[x * 4 + 2] = src[x * 4 + 0];
-            // デスクトップキャプチャのアルファは信用できないので不透明に固定する
             dst[x * 4 + 3] = 255;
         }
     }
@@ -1053,7 +1190,6 @@ void NetClient::LogStats(bool reset) {
         videoLatency = videoLatency_;
         videoLatency_ = NetLatency();
     }
-    // 何も動いていない間はログを埋めない（1 秒ごとの ping だけでは出さない）
     if (statsTiles_ == 0 && statsBytes_ == statsPingBytes_ && applied == 0 && latency.tiles == 0 &&
         videoFrames == 0) {
         statsBytes_ = 0;
@@ -1064,8 +1200,6 @@ void NetClient::LogStats(bool reset) {
         return;
     }
 
-    // latency_end は受信から xrEndFrame まで、latency_display は受信から predictedDisplayTime まで
-    // （どちらもタイルごとの平均/最大）。display は時計を揃えられないときは出さない
     char latencyText[128];
     if (latency.tiles == 0) {
         snprintf(latencyText, sizeof(latencyText), "latency=-");
@@ -1078,8 +1212,6 @@ void NetClient::LogStats(bool reset) {
                      static_cast<double>(latency.displayMaxMicros) / 1000.0);
         }
     }
-    // vfps はデコード完了した動画フレーム数（毎秒）、dec は受信からデコード完了までの平均。
-    // vlatency_end / vlatency_display は latency_end / latency_display と同じ定義を動画フレームに適用したもの
     char videoText[192] = "";
     if (videoFrames > 0) {
         const double decAverageMs =
@@ -1101,15 +1233,13 @@ void NetClient::LogStats(bool reset) {
     const int64_t periodNs = displayPeriodNs_.load(std::memory_order_relaxed);
     const double refreshHz = periodNs > 0 ? 1e9 / static_cast<double>(periodNs) : 0.0;
 
-    // tile_cpu は展開・ハッシュ・RGBA 変換（受信スレッド）、apply は GL へのアップロード（レンダースレッド）。
-    // rxq_max はパケットを読み終えた時点でカーネルに残っていた未読バイト数の最大（追いつけていれば 0 付近）。
-    // acks は返した batch_ack の数（受け取った tile_batch・hevc_frame のパケット数と同じ）
-    LOGI("net: tiles=%llu/s bytes=%llu/s (%.2fMbps) tile_cpu=%.2fms apply=%.2fms/%llu tiles %s%s "
-         "refresh=%.1fHz rxq_max=%lluKB pongs=%llu acks=%llu reconnect_attempts=%llu",
-         static_cast<unsigned long long>(statsTiles_), static_cast<unsigned long long>(statsBytes_),
-         static_cast<double>(statsBytes_) * 8.0 / 1e6, static_cast<double>(statsTileMicros_) / 1000.0,
-         static_cast<double>(applyMicros) / 1000.0, static_cast<unsigned long long>(applied), latencyText,
-         videoText, refreshHz, static_cast<unsigned long long>(statsRxQueueMax_ / 1024),
+    LOGI("net(screens=%zu): tiles=%llu/s bytes=%llu/s (%.2fMbps) tile_cpu=%.2fms apply=%.2fms/%llu %s%s "
+         "refresh=%.1fHz rxq_max=%lluKB pongs=%llu acks=%llu reconnects=%llu",
+         activeScreenIds_.size(), static_cast<unsigned long long>(statsTiles_),
+         static_cast<unsigned long long>(statsBytes_), static_cast<double>(statsBytes_) * 8.0 / 1e6,
+         static_cast<double>(statsTileMicros_) / 1000.0, static_cast<double>(applyMicros) / 1000.0,
+         static_cast<unsigned long long>(applied), latencyText, videoText, refreshHz,
+         static_cast<unsigned long long>(statsRxQueueMax_ / 1024),
          static_cast<unsigned long long>(statsPongs_), static_cast<unsigned long long>(statsAcks_),
          static_cast<unsigned long long>(reconnectAttempts_.load(std::memory_order_relaxed)));
     statsTiles_ = 0;

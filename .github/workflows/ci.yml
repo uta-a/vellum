@@ -1,0 +1,65 @@
+name: CI (Windows & macOS)
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  cpp-and-desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2022
+            name: Windows x64
+            pc_gen: -G "Visual Studio 17 2022" -A x64
+            build_cfg: --config Release
+            ctest_cfg: -C Release
+          - os: macos-14
+            name: macOS Apple Silicon
+            pc_gen: -DCMAKE_BUILD_TYPE=Release
+            build_cfg: ""
+            ctest_cfg: ""
+
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure & build pc/ (vellum-server + tests)
+        shell: bash
+        run: |
+          cmake -S pc -B pc/build ${{ matrix.pc_gen }}
+          cmake --build pc/build ${{ matrix.build_cfg }} --parallel
+          ctest --test-dir pc/build ${{ matrix.ctest_cfg }} --output-on-failure
+
+      - name: Configure & build Quest host tests
+        shell: bash
+        run: |
+          cmake -S quest/app/src/main/cpp/tests -B build/quest-tests ${{ matrix.pc_gen }}
+          cmake --build build/quest-tests ${{ matrix.build_cfg }} --parallel
+          ctest --test-dir build/quest-tests ${{ matrix.ctest_cfg }} --output-on-failure
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build Desktop Frontend (React + TypeScript)
+        shell: bash
+        working-directory: desktop
+        run: |
+          if [ -f package-lock.json ]; then npm ci; else npm install; fi
+          npm run build
+
+      - name: Test & Check Desktop Backend (Tauri v2 Rust)
+        shell: bash
+        working-directory: desktop/src-tauri
+        run: |
+          cargo test
+          cargo check

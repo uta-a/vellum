@@ -12,6 +12,12 @@ target_link_libraries(test_discovery_responder PRIVATE server_runner)
 target_compile_options(test_discovery_responder PRIVATE ${VELLUM_WARNINGS})
 add_test(NAME test_discovery_responder COMMAND test_discovery_responder)
 
+# Engine IPC（NDJSON コマンドパース・JSON レスポンス/イベント整形）
+add_executable(test_ipc_protocol test_ipc_protocol.cpp)
+target_link_libraries(test_ipc_protocol PRIVATE server_runner)
+target_compile_options(test_ipc_protocol PRIVATE ${VELLUM_WARNINGS})
+add_test(NAME test_ipc_protocol COMMAND test_ipc_protocol)
+
 # vellum（GUI）の OS 非依存ロジック（設定ファイル・adb 出力の解析・Quest 選択）
 add_executable(test_gui_core test_gui_core.cpp)
 target_link_libraries(test_gui_core PRIVATE gui_core)

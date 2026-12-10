@@ -499,6 +499,32 @@ void TestSerialize() {
     assert(parsed.angleDeg == defaults.angleDeg && parsed.sharpen == defaults.sharpen);
 }
 
+void TestTwoHandGrab() {
+    const Vec3f head{0.0f, 1.5f, 0.0f};
+    ScreenLayout layout;
+    layout.distance = 20.0f;
+    layout.angleDeg = 80.0f;
+    layout.pose = MakePose(YawPitch(0.0f, 0.0f), {0.0f, 1.5f, -20.0f});
+
+    const Posef left0 = MakePose(YawPitch(0.0f, 0.0f), {-0.2f, 1.2f, -0.4f});
+    const Posef right0 = MakePose(YawPitch(0.0f, 0.0f), {+0.2f, 1.2f, -0.4f});
+    TwoHandGrabState state = BeginTwoHandGrab(left0, right0, layout);
+
+    // 両手を 1.5 倍に広げると angleDeg が 80° → 120° へ拡大し、画面中心はほぼ動かない
+    const Posef leftWide = MakePose(YawPitch(0.0f, 0.0f), {-0.3f, 1.2f, -0.4f});
+    const Posef rightWide = MakePose(YawPitch(0.0f, 0.0f), {+0.3f, 1.2f, -0.4f});
+    UpdateTwoHandGrab(&state, leftWide, rightWide, head, 0.0f, &layout);
+    assert(Near(layout.angleDeg, 120.0f, 0.1f));
+    assert(Near(layout.pose.position.x, 0.0f, 0.05f));
+
+    // 両手を右へ -20° 回すと画面が右 (+X) へ移動する
+    const Posef leftTurn = MakePose(YawPitch(-20.0f, 0.0f), {-0.2f, 1.2f, -0.4f});
+    const Posef rightTurn = MakePose(YawPitch(-20.0f, 0.0f), {+0.2f, 1.2f, -0.4f});
+    UpdateTwoHandGrab(&state, leftTurn, rightTurn, head, 0.0f, &layout);
+    assert(Near(layout.angleDeg, 80.0f, 0.1f));
+    assert(layout.pose.position.x > 5.0f);
+}
+
 }  // namespace
 
 int main() {
@@ -507,6 +533,7 @@ int main() {
     TestHitScreen();
     TestHitBar();
     TestGrab();
+    TestTwoHandGrab();
     TestInteraction();
     TestSerialize();
     std::printf("test_screen_layout: ok\n");

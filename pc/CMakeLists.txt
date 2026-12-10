@@ -1,11 +1,19 @@
 cmake_minimum_required(VERSION 3.22.1)
+if(APPLE)
+    # ScreenCaptureKit 音声キャプチャ等の macOS 13+ API を前提とする
+    set(CMAKE_OSX_DEPLOYMENT_TARGET "13.0" CACHE STRING "Minimum macOS deployment version")
+endif()
 project(vellum_server CXX C)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-if(NOT WIN32)
-    message(FATAL_ERROR "vellum-server targets Windows (Winsock2) only")
+if(NOT WIN32 AND NOT APPLE)
+    message(FATAL_ERROR "vellum-server targets Windows or macOS")
+endif()
+
+if(APPLE)
+    enable_language(OBJCXX)
 endif()
 
 if(MSVC)
@@ -45,30 +53,72 @@ target_include_directories(vellum_core PUBLIC
 target_link_libraries(vellum_core PUBLIC lz4)
 target_compile_options(vellum_core PRIVATE ${VELLUM_WARNINGS})
 
-# HEVC 動画モードの下準備（AMD AMF、third_party/amf は公開ヘッダのみ）。amfrt64.dll 本体は
-# リンクせず、video_encoder.cpp が実行時に LoadLibraryExW で読み込む。vellum_core とは別にして
-# あるが、annexb（IDR/パラメータセット判定）は使うので vellum_core に依存する
-add_library(video_encoder STATIC src/video_encoder.cpp)
-target_include_directories(video_encoder PUBLIC
-    ${CMAKE_CURRENT_SOURCE_DIR}/src
-    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/amf/amf/public/include)
-target_link_libraries(video_encoder PUBLIC vellum_core d3d11 dxgi)
+# ハードウェア HEVC エンコーダ（プラットフォーム別実装）
+if(WIN32)
+    add_library(video_encoder STATIC src/platform/win/video_encoder_amf.cpp)
+    target_include_directories(video_encoder PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party/amf/amf/public/include)
+    target_link_libraries(video_encoder PUBLIC vellum_core d3d11 dxgi)
+elseif(APPLE)
+    add_library(video_encoder STATIC src/platform/mac/video_encoder_vt.mm)
+    target_include_directories(video_encoder PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_compile_options(video_encoder PRIVATE -fobjc-arc)
+    target_link_libraries(video_encoder PUBLIC
+        vellum_core
+        "-framework CoreFoundation"
+        "-framework CoreMedia"
+        "-framework CoreVideo"
+        "-framework VideoToolbox")
+    target_link_options(video_encoder PUBLIC -fobjc-link-runtime)
+endif()
 target_compile_options(video_encoder PRIVATE ${VELLUM_WARNINGS})
 
-# サーバー本体（待ち受け〜RunSession のループ）。vellum-server（CLI）と vellum（GUI、pc/gui）の
-# 両方から使うので静的ライブラリに分けてある。キャプチャは Windows.Graphics.Capture（C++/WinRT）。
-# C++/WinRT は Windows SDK 同梱のヘッダ（Include/<ver>/cppwinrt）を使うので NuGet は不要。
-# co_await は使わず /std:c++17 のまま。video_encoder は --video hevc（フェーズ4 段階1）のために
-# リンクする。amfrt64.dll 自体は実行時ロードなので、ドライバが無い環境でも起動できる
-add_library(server_runner STATIC
+# サーバー本体（待ち受け〜RunSession のループ）。vellum-server（CLI / IPC）と GUI の両方から使う。
+# OS 固有のソケット・タイマー・キャプチャ・音声は src/platform/<os>/ に閉じる
+set(SERVER_RUNNER_SOURCES
     src/server_runner.cpp
     src/session_screen.cpp
     src/server.cpp
     src/frame_source.cpp
-    src/capture_source.cpp
-    src/discovery_responder.cpp)
+    src/discovery_responder.cpp
+    src/ipc_protocol.cpp
+    src/ipc_server.cpp)
+if(WIN32)
+    list(APPEND SERVER_RUNNER_SOURCES
+        src/platform/win/net_socket_win.cpp
+        src/platform/win/os_util_win.cpp
+        src/platform/win/capture_source_win.cpp
+        src/platform/win/audio_source_wasapi.cpp)
+elseif(APPLE)
+    list(APPEND SERVER_RUNNER_SOURCES
+        src/platform/mac/net_socket_posix.cpp
+        src/platform/mac/os_util_mac.mm
+        src/platform/mac/capture_source_mac.mm
+        src/platform/mac/audio_source_mac.mm)
+endif()
+add_library(server_runner STATIC ${SERVER_RUNNER_SOURCES})
 target_include_directories(server_runner PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_link_libraries(server_runner PUBLIC vellum_core video_encoder ws2_32 d3d11 dxgi windowsapp winmm)
+target_link_libraries(server_runner PUBLIC vellum_core video_encoder)
+if(WIN32)
+    target_link_libraries(server_runner PUBLIC ws2_32 d3d11 dxgi windowsapp winmm ole32)
+elseif(APPLE)
+    set_source_files_properties(
+        src/platform/mac/os_util_mac.mm
+        src/platform/mac/capture_source_mac.mm
+        src/platform/mac/audio_source_mac.mm
+        PROPERTIES COMPILE_FLAGS "-fobjc-arc")
+    target_link_libraries(server_runner PUBLIC
+        "-framework Foundation"
+        "-framework CoreGraphics"
+        "-framework ColorSync"
+        "-framework CoreMedia"
+        "-framework CoreVideo"
+        "-framework CoreAudio"
+        "-framework ScreenCaptureKit"
+        "-framework SystemConfiguration")
+    target_link_options(server_runner PUBLIC -fobjc-link-runtime)
+endif()
 target_compile_options(server_runner PRIVATE ${VELLUM_WARNINGS})
 
 add_executable(vellum-server src/main.cpp)

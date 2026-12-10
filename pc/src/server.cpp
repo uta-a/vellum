@@ -1,17 +1,15 @@
 #include "server.h"
 
-// winsock2.h は windows.h より先に include する必要がある
-#include <winsock2.h>
-#include <ws2tcpip.h>
-
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
 
+#include "platform/net_socket.h"
+
 namespace qvdp {
 namespace {
 
-constexpr uintptr_t kInvalidSocket = ~static_cast<uintptr_t>(0);  // INVALID_SOCKET
+constexpr net::SocketHandle kInvalidSocket = net::kInvalidSocket;
 
 // 送受信のタイムアウト。Quest がスリープしたり Wi-Fi が切れたときに、
 // ここで止まったままにならないようにする
@@ -31,25 +29,6 @@ uint64_t NowMicros() {
                                      .count());
 }
 
-// Winsock の初期化はプロセスに 1 回。デストラクタ順に依存しないよう静的に持つ
-struct WinsockInit {
-    WinsockInit() {
-        WSADATA data{};
-        ok = WSAStartup(MAKEWORD(2, 2), &data) == 0;
-    }
-    ~WinsockInit() {
-        if (ok) {
-            WSACleanup();
-        }
-    }
-    bool ok = false;
-};
-
-bool EnsureWinsock() {
-    static WinsockInit init;
-    return init.ok;
-}
-
 enum class RecvResult {
     kOk,
     kClosed,   // 相手が正しく閉じた
@@ -59,18 +38,17 @@ enum class RecvResult {
 
 // 指定バイト数をきっちり受け取る。received にはその時点で受け取れていたバイト数を入れる
 // （タイムアウトがパケットの途中かどうかの判定に使う）
-RecvResult RecvExact(SOCKET socket, uint8_t* buffer, size_t len, size_t* received, int* wsaError) {
+RecvResult RecvExact(net::SocketHandle socket, uint8_t* buffer, size_t len, size_t* received,
+                     int* sockError) {
     *received = 0;
-    *wsaError = 0;
+    *sockError = 0;
     while (*received < len) {
-        const int n = recv(socket, reinterpret_cast<char*>(buffer + *received),
-                           static_cast<int>(std::min<size_t>(len - *received, 64 * 1024)), 0);
+        const int n = net::RecvBytes(socket, buffer + *received, len - *received, sockError);
         if (n == 0) {
             return RecvResult::kClosed;
         }
         if (n < 0) {
-            *wsaError = WSAGetLastError();
-            if (*wsaError == WSAETIMEDOUT) {
+            if (net::IsTimeoutError(*sockError)) {
                 return RecvResult::kTimeout;
             }
             return RecvResult::kError;
@@ -78,23 +56,6 @@ RecvResult RecvExact(SOCKET socket, uint8_t* buffer, size_t len, size_t* receive
         *received += static_cast<size_t>(n);
     }
     return RecvResult::kOk;
-}
-
-// accept が返したエラーが、listen を続けたまま再試行できるものか
-bool IsRetryableAcceptError(int wsaError) {
-    switch (wsaError) {
-        case WSAECONNRESET:   // 繋いだ直後に相手が切った
-        case WSAECONNABORTED:
-        case WSAEMFILE:  // ハンドルが一時的に足りない
-        case WSAENOBUFS:
-        case WSAEINTR:
-        case WSAEWOULDBLOCK:
-        case WSAETIMEDOUT:
-        case WSAENETDOWN:
-            return true;
-        default:
-            return false;
-    }
 }
 
 }  // namespace
@@ -110,10 +71,6 @@ Server::~Server() {
 
 bool Server::Start(uint16_t port, const std::string& bindAddress, const TileGrid& grid,
                    std::string* error) {
-    if (!EnsureWinsock()) {
-        *error = "WSAStartup failed";
-        return false;
-    }
     // screen 0 は接続をまたいでずっと残す。それ以外は接続中に AddChannel で足す
     {
         std::lock_guard<std::mutex> lock(channelsMutex_);
@@ -123,51 +80,23 @@ bool Server::Start(uint16_t port, const std::string& bindAddress, const TileGrid
         channels_.at(0)->SetGrid(grid);
     }
 
-    sockaddr_in address{};
-    address.sin_family = AF_INET;
-    address.sin_port = htons(port);
-    if (inet_pton(AF_INET, bindAddress.c_str(), &address.sin_addr) != 1) {
-        *error = "invalid bind address: " + bindAddress;
+    const net::SocketHandle listener = net::CreateTcpListenSocket(bindAddress, port, error);
+    if (listener == kInvalidSocket) {
         return false;
     }
-
-    const SOCKET listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (listener == INVALID_SOCKET) {
-        *error = "socket failed: " + std::to_string(WSAGetLastError());
-        return false;
-    }
-
-    // Windows の SO_REUSEADDR は listen 中のポートへの後乗りを許してしまうので使わない。
-    // 代わりに排他指定で、他プロセスに同じポートを奪われないようにする
-    BOOL exclusive = TRUE;
-    setsockopt(listener, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
-               reinterpret_cast<const char*>(&exclusive), sizeof(exclusive));
-
-    if (bind(listener, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == SOCKET_ERROR) {
-        *error = "bind failed: " + std::to_string(WSAGetLastError());
-        closesocket(listener);
-        return false;
-    }
-    if (listen(listener, 1) == SOCKET_ERROR) {
-        *error = "listen failed: " + std::to_string(WSAGetLastError());
-        closesocket(listener);
-        return false;
-    }
-
-    listenSocket_ = static_cast<uintptr_t>(listener);
+    listenSocket_ = listener;
     return true;
 }
 
 void Server::Stop() {
     // GUI など別スレッドから呼ばれることがある。ソケットの実際のクローズは所有スレッド
     // （WaitForClient/Send を呼んでいるサーバースレッド）だけが行う。ここでは停止フラグを立て、
-    // shutdown でブロック中の accept・send・recv を起こすだけにする（closesocket はしない。
-    // 別スレッドが閉じるとハンドル再利用で別のソケットに誤送信するおそれがあるため）
+    // shutdown でブロック中の accept・send・recv を起こすだけにする
     stopRequested_.store(true);
     {
         std::lock_guard<std::mutex> lock(disconnectMutex_);
         if (clientSocket_ != kInvalidSocket) {
-            shutdown(static_cast<SOCKET>(clientSocket_), SD_BOTH);
+            net::ShutdownSocket(clientSocket_);
         }
     }
     connected_.store(false);
@@ -176,7 +105,7 @@ void Server::Stop() {
 void Server::CloseListenSocket() {
     // 所有スレッド（WaitForClient を呼んでいるスレッド）だけが呼ぶこと
     if (listenSocket_ != kInvalidSocket) {
-        closesocket(static_cast<SOCKET>(listenSocket_));
+        net::CloseSocket(listenSocket_);
         listenSocket_ = kInvalidSocket;
     }
 }
@@ -188,60 +117,37 @@ AcceptResult Server::WaitForClient(std::string* error) {
         return AcceptResult::kFatal;
     }
 
-    const SOCKET listener = static_cast<SOCKET>(listenSocket_);
-    sockaddr_in peer{};
-    SOCKET client = INVALID_SOCKET;
+    std::string peerIp;
+    uint16_t peerPort = 0;
+    net::SocketHandle client = kInvalidSocket;
     for (;;) {
         if (stopRequested_.load()) {
             *error = "stopped";
             return AcceptResult::kStopped;
         }
-        // accept はブロックせず、select のタイムアウトでポーリングする。listen ソケットは
-        // この所有スレッドだけが使うので、別スレッドの Stop() を取りこぼさずに済む
-        fd_set readSet;
-        FD_ZERO(&readSet);
-        FD_SET(listener, &readSet);
-        timeval pollTimeout{};
-        pollTimeout.tv_sec = 0;
-        pollTimeout.tv_usec = kAcceptPollMs * 1000;
-        const int ready = select(0, &readSet, nullptr, nullptr, &pollTimeout);
-        if (ready == SOCKET_ERROR) {
-            const int wsaError = WSAGetLastError();
-            *error = "select failed: " + std::to_string(wsaError);
-            return IsRetryableAcceptError(wsaError) ? AcceptResult::kRetry : AcceptResult::kFatal;
+        int sockErr = 0;
+        const int ready = net::PollReadable(listenSocket_, kAcceptPollMs, &sockErr);
+        if (ready < 0) {
+            *error = "select failed: " + std::to_string(sockErr);
+            return net::IsRetryableAcceptError(sockErr) ? AcceptResult::kRetry
+                                                        : AcceptResult::kFatal;
         }
         if (ready == 0) {
             continue;  // タイムアウト。停止要求を見直して待ち直す
         }
 
-        int peerLen = sizeof(peer);
-        client = accept(listener, reinterpret_cast<sockaddr*>(&peer), &peerLen);
-        if (client == INVALID_SOCKET) {
-            const int wsaError = WSAGetLastError();
-            *error = "accept failed: " + std::to_string(wsaError);
-            return IsRetryableAcceptError(wsaError) ? AcceptResult::kRetry : AcceptResult::kFatal;
+        client = net::AcceptClient(listenSocket_, kIoTimeoutMs, &peerIp, &peerPort, &sockErr);
+        if (client == kInvalidSocket) {
+            *error = "accept failed: " + std::to_string(sockErr);
+            return net::IsRetryableAcceptError(sockErr) ? AcceptResult::kRetry
+                                                        : AcceptResult::kFatal;
         }
         break;
     }
 
-    // 差分は小さいパケットが続くので Nagle は切る
-    BOOL noDelay = TRUE;
-    setsockopt(client, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&noDelay),
-               sizeof(noDelay));
-
-    // 送受信とも 5 秒で諦める。送信が詰まったままフレームループが止まるのを防ぐ。
-    // 受信側はパケットの途中でのタイムアウトだけを切断として扱う（下の ReceiveLoop）
-    DWORD ioTimeout = kIoTimeoutMs;
-    setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&ioTimeout),
-               sizeof(ioTimeout));
-    setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&ioTimeout),
-               sizeof(ioTimeout));
-
-    char addressText[INET_ADDRSTRLEN] = {};
-    inet_ntop(AF_INET, &peer.sin_addr, addressText, sizeof(addressText));
     char connectedLine[96];
-    std::snprintf(connectedLine, sizeof(connectedLine), "client connected: %s:%u", addressText,
-                  ntohs(peer.sin_port));
+    std::snprintf(connectedLine, sizeof(connectedLine), "client connected: %s:%u", peerIp.c_str(),
+                  static_cast<unsigned>(peerPort));
     Log(connectedLine);
 
     {
@@ -311,18 +217,19 @@ bool Server::Send(const std::vector<uint8_t>& packet) {
     if (!connected_.load()) {
         return false;
     }
-    const SOCKET socket = static_cast<SOCKET>(clientSocket_);
+    const net::SocketHandle socket = clientSocket_;
     size_t sent = 0;
     while (sent < packet.size()) {
-        const int n = send(socket, reinterpret_cast<const char*>(packet.data() + sent),
-                           static_cast<int>(std::min<size_t>(packet.size() - sent, 64 * 1024)), 0);
+        int sockError = 0;
+        const int n = net::SendBytes(socket, packet.data() + sent,
+                                     std::min<size_t>(packet.size() - sent, 64 * 1024), &sockError);
         if (n <= 0) {
-            const int wsaError = WSAGetLastError();
             // タイムアウトした場合、何バイト出ていったかは分からない。
             // 途中まで送ったストリームは使えないので、いずれにせよ切る
             char reason[96];
-            std::snprintf(reason, sizeof(reason), "%s (WSA %d)",
-                          wsaError == WSAETIMEDOUT ? "send timed out" : "send failed", wsaError);
+            std::snprintf(reason, sizeof(reason), "%s (err %d)",
+                          net::IsTimeoutError(sockError) ? "send timed out" : "send failed",
+                          sockError);
             FailConnection(reason);
             return false;
         }
@@ -560,12 +467,12 @@ void Server::Disconnect() {
     }
     connected_.store(false);
     // 受信スレッドの recv を起こしてから join する
-    shutdown(static_cast<SOCKET>(clientSocket_), SD_BOTH);
+    net::ShutdownSocket(clientSocket_);
     if (receiveThread_.joinable()) {
         receiveThread_.join();
     }
-    // closesocket はスレッドを畳んだ後にだけ呼ぶ（ハンドル再利用の取り違えを避ける）
-    closesocket(static_cast<SOCKET>(clientSocket_));
+    // CloseSocket はスレッドを畳んだ後にだけ呼ぶ（ハンドル再利用の取り違えを避ける）
+    net::CloseSocket(clientSocket_);
     clientSocket_ = kInvalidSocket;
 }
 
@@ -574,7 +481,7 @@ void Server::FailConnection(const char* reason) {
         char line[128];
         std::snprintf(line, sizeof(line), "disconnecting client: %s", reason);
         Log(line);
-        shutdown(static_cast<SOCKET>(clientSocket_), SD_BOTH);
+        net::ShutdownSocket(clientSocket_);
         // フレーム待ちで眠っている画面ごとの送信スレッドに切断を気づかせる
         std::lock_guard<std::mutex> lock(channelsMutex_);
         for (auto& entry : channels_) {
@@ -593,15 +500,15 @@ void Server::Log(const std::string& line) {
 }
 
 void Server::ReceiveLoop() {
-    const SOCKET socket = static_cast<SOCKET>(clientSocket_);
+    const net::SocketHandle socket = clientSocket_;
     std::vector<uint8_t> payload;
 
     char reason[96];
     while (connected_.load()) {
         uint8_t headerBytes[kHeaderSize] = {};
         size_t received = 0;
-        int wsaError = 0;
-        const RecvResult result = RecvExact(socket, headerBytes, kHeaderSize, &received, &wsaError);
+        int sockError = 0;
+        const RecvResult result = RecvExact(socket, headerBytes, kHeaderSize, &received, &sockError);
         if (result == RecvResult::kTimeout) {
             if (received == 0) {
                 // クライアントは resend_req が要るときと pong・batch_ack しか送ってこない。
@@ -616,7 +523,7 @@ void Server::ReceiveLoop() {
             return;
         }
         if (result == RecvResult::kError) {
-            std::snprintf(reason, sizeof(reason), "receive failed (WSA %d)", wsaError);
+            std::snprintf(reason, sizeof(reason), "receive failed (err %d)", sockError);
             FailConnection(reason);
             return;
         }
@@ -699,7 +606,7 @@ void Server::ReceiveLoop() {
         payload.resize(header.payloadLen);
         if (header.payloadLen > 0) {
             const RecvResult body =
-                RecvExact(socket, payload.data(), payload.size(), &received, &wsaError);
+                RecvExact(socket, payload.data(), payload.size(), &received, &sockError);
             if (body == RecvResult::kTimeout) {
                 // ヘッダだけ送って黙るのは正常な動作ではない
                 FailConnection("receive timed out in the middle of a payload");
@@ -710,7 +617,7 @@ void Server::ReceiveLoop() {
                 return;
             }
             if (body == RecvResult::kError) {
-                std::snprintf(reason, sizeof(reason), "receive failed (WSA %d)", wsaError);
+                std::snprintf(reason, sizeof(reason), "receive failed (err %d)", sockError);
                 FailConnection(reason);
                 return;
             }

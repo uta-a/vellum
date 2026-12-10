@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "frame_source.h"
+#include "ipc_server.h"
 #include "multi_screen.h"
 #include "server_runner.h"
 
@@ -64,6 +65,8 @@ void PrintUsage() {
         "                      back to lossless tile_batch if the encoder cannot be created.\n"
         "                      off sends lossless tile diffs only\n"
         "  --video-bitrate <n> HEVC target bitrate in Mbps (default: %d)\n"
+        "  --audio             stream system loopback audio (48kHz stereo PCM)\n"
+        "  --ipc               run in NDJSON IPC mode on stdin/stdout (for Desktop UI)\n"
         "  --help              show this message\n",
         qvdp::kDefaultWidth, qvdp::kDefaultHeight, qvdp::kDefaultFps, qvdp::kDefaultCaptureMaxFps,
         static_cast<unsigned>(qvdp::kDefaultPort), qvdp::kDefaultVideoBitrateMbps);
@@ -71,7 +74,7 @@ void PrintUsage() {
 
 // 引数を読む。使い方が違えば false（呼び出し側で終了する）
 bool ParseArgs(int argc, char** argv, qvdp::ServerConfig* config, bool* listMonitors,
-               bool* showHelp) {
+               bool* ipcMode, bool* showHelp) {
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         const bool hasValue = i + 1 < argc;
@@ -79,6 +82,8 @@ bool ParseArgs(int argc, char** argv, qvdp::ServerConfig* config, bool* listMoni
         if (arg == "--help" || arg == "-h") {
             *showHelp = true;
             return true;
+        } else if (arg == "--ipc") {
+            *ipcMode = true;
         } else if (arg == "--list-monitors") {
             *listMonitors = true;
         } else if (arg == "--capture") {
@@ -96,6 +101,8 @@ bool ParseArgs(int argc, char** argv, qvdp::ServerConfig* config, bool* listMoni
             }
         } else if (arg == "--no-cursor") {
             config->captureCursor = false;
+        } else if (arg == "--audio") {
+            config->audio = true;
         } else if (arg == "--dirty-regions") {
             config->dirtyRegions = true;
         } else if (arg == "--synthetic") {
@@ -167,13 +174,17 @@ bool ParseArgs(int argc, char** argv, qvdp::ServerConfig* config, bool* listMoni
 int main(int argc, char** argv) {
     qvdp::ServerConfig config;
     bool listMonitors = false;
+    bool ipcMode = false;
     bool showHelp = false;
-    if (!ParseArgs(argc, argv, &config, &listMonitors, &showHelp)) {
+    if (!ParseArgs(argc, argv, &config, &listMonitors, &ipcMode, &showHelp)) {
         return 2;
     }
     if (showHelp) {
         PrintUsage();
         return 0;
+    }
+    if (ipcMode) {
+        return qvdp::ipc::RunIpcLoop();
     }
 
     if (listMonitors) {

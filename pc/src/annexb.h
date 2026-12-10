@@ -51,4 +51,12 @@ bool ContainsHevcIdr(const std::vector<NalUnit>& units);
 // units のいずれかが HEVC のパラメータセット（VPS/SPS/PPS、NAL type 32/33/34）なら true
 bool ContainsHevcParameterSet(const std::vector<NalUnit>& units);
 
+// HVCC 形式（ビッグエンディアンの長さプレフィックス付き NALU 列。macOS VideoToolbox 等の出力）を
+// HEVC Annex-B（4 バイトスタートコード 00 00 00 01 区切り）へ変換する。
+// - nalLengthSize: 長さフィールドのバイト数（1, 2, 4 のいずれか。通常 4）
+// - parameterSets: 先頭に付加する VPS/SPS/PPS の生 NALU 列（スタートコードなし）。不要なら空
+// - 不正な長さ・範囲外・空 NALU・出力が空になる入力は false を返す
+bool ConvertHvccToAnnexB(const uint8_t* hvccData, size_t hvccSize, size_t nalLengthSize,
+                         const std::vector<NalUnit>& parameterSets, std::vector<uint8_t>* out);
+
 }  // namespace qvdp

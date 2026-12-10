@@ -138,6 +138,20 @@ bool LanDiscovery::TakeReply(ConnectionEndpoint* endpoint) {
     return true;
 }
 
+std::vector<DiscoveredHost> LanDiscovery::Hosts() const {
+    const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              Clock::now().time_since_epoch())
+                              .count();
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<DiscoveredHost> active;
+    for (const DiscoveredHost& h : hosts_) {
+        if (nowMs - h.lastSeenMs <= 12000) {
+            active.push_back(h);
+        }
+    }
+    return active;
+}
+
 void LanDiscovery::ThreadMain() {
     std::mt19937 random(std::random_device{}());
     int fd = -1;
@@ -227,10 +241,32 @@ void LanDiscovery::ThreadMain() {
                 lastFound = key;
                 LOGI("lan discovery: found %s (%s)", key.c_str(), response.name.c_str());
             }
+            const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                      Clock::now().time_since_epoch())
+                                      .count();
             std::lock_guard<std::mutex> lock(mutex_);
             if (active_) {
                 reply_ = found;
                 hasReply_ = true;
+                // 期限切れ（12 秒超）のホストを掃除してから追加・更新する
+                hosts_.erase(std::remove_if(hosts_.begin(), hosts_.end(),
+                                            [nowMs](const DiscoveredHost& h) {
+                                                return nowMs - h.lastSeenMs > 12000;
+                                            }),
+                             hosts_.end());
+                bool updated = false;
+                for (DiscoveredHost& h : hosts_) {
+                    if (h.host == found.host && h.port == found.port) {
+                        h.name = response.name;
+                        h.osKind = response.osKind;
+                        h.lastSeenMs = nowMs;
+                        updated = true;
+                        break;
+                    }
+                }
+                if (!updated && hosts_.size() < 8) {
+                    hosts_.push_back({found.host, found.port, response.name, response.osKind, nowMs});
+                }
             }
         }
     }

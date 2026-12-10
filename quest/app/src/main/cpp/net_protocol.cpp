@@ -90,7 +90,8 @@ bool PayloadReader::Bytes(size_t count, const uint8_t** out) {
     return true;
 }
 
-bool ParseHeader(const uint8_t* data, size_t size, PacketHeader* header, std::string* error) {
+bool ParseHeader(const uint8_t* data, size_t size, PacketHeader* header, std::string* error,
+                 bool allowNonZeroScreenId) {
     if (size < kHeaderSize) {
         return Fail(error, "header is %zu bytes (expected %zu)", size, kHeaderSize);
     }
@@ -109,9 +110,7 @@ bool ParseHeader(const uint8_t* data, size_t size, PacketHeader* header, std::st
     if (header->codec != kCodecRaw && header->codec != kCodecLz4) {
         return Fail(error, "unknown codec %u", header->codec);
     }
-    // screen_id は v1 では予約。0 以外はマルチモニタ用の別画面を指すので、
-    // 今の 1 画面ぶんの状態に混ぜて描くと破綻する
-    if (header->screenId != 0) {
+    if (!allowNonZeroScreenId && header->screenId != 0) {
         return Fail(error, "screen_id %u is not supported (v1 expects 0)", header->screenId);
     }
     return true;
@@ -236,7 +235,8 @@ bool ParseTileHashes(const uint8_t* payload, size_t size, size_t tileCount, std:
     return true;
 }
 
-void BuildResendReq(const std::vector<uint32_t>& tiles, int tilesX, std::vector<uint8_t>* packet) {
+void BuildResendReq(const std::vector<uint32_t>& tiles, int tilesX, std::vector<uint8_t>* packet,
+                    uint32_t screenId) {
     const size_t count = tiles.size();
     packet->assign(kHeaderSize + 4 + count * 4, 0);
     uint8_t* p = packet->data();
@@ -245,7 +245,7 @@ void BuildResendReq(const std::vector<uint32_t>& tiles, int tilesX, std::vector<
     p[5] = kCodecRaw;
     PutU16(&p[6], 0);
     PutU32(&p[8], static_cast<uint32_t>(4 + count * 4));
-    PutU32(&p[12], 0);
+    PutU32(&p[12], screenId);
     PutU32(&p[kHeaderSize], static_cast<uint32_t>(count));
     for (size_t i = 0; i < count; ++i) {
         uint8_t* entry = &p[kHeaderSize + 4 + i * 4];
@@ -279,7 +279,7 @@ void BuildPong(uint64_t serverTimeUs, std::vector<uint8_t>* packet) {
     PutU64(&p[kHeaderSize], serverTimeUs);
 }
 
-void BuildBatchAck(uint16_t frameSeq, std::vector<uint8_t>* packet) {
+void BuildBatchAck(uint16_t frameSeq, std::vector<uint8_t>* packet, uint32_t screenId) {
     packet->assign(kHeaderSize + kBatchAckPayloadSize, 0);
     uint8_t* p = packet->data();
     PutU32(&p[0], kMagic);
@@ -287,7 +287,7 @@ void BuildBatchAck(uint16_t frameSeq, std::vector<uint8_t>* packet) {
     p[5] = kCodecRaw;
     PutU16(&p[6], 0);
     PutU32(&p[8], static_cast<uint32_t>(kBatchAckPayloadSize));
-    PutU32(&p[12], 0);
+    PutU32(&p[12], screenId);
     PutU16(&p[kHeaderSize], frameSeq);
     PutU16(&p[kHeaderSize + 2], 0);  // reserved
 }
@@ -323,7 +323,7 @@ bool ParseHevcFrame(const PacketHeader& header, const uint8_t* payload, size_t s
     return true;
 }
 
-void BuildClientCaps(uint32_t flags, std::vector<uint8_t>* packet) {
+void BuildClientCaps(uint32_t flags, std::vector<uint8_t>* packet, uint32_t screenId) {
     packet->assign(kHeaderSize + kClientCapsPayloadSize, 0);
     uint8_t* p = packet->data();
     PutU32(&p[0], kMagic);
@@ -331,7 +331,7 @@ void BuildClientCaps(uint32_t flags, std::vector<uint8_t>* packet) {
     p[5] = kCodecRaw;
     PutU16(&p[6], 0);
     PutU32(&p[8], static_cast<uint32_t>(kClientCapsPayloadSize));
-    PutU32(&p[12], 0);
+    PutU32(&p[12], screenId);
     PutU32(&p[kHeaderSize], flags);
 }
 
@@ -388,7 +388,7 @@ bool ParseScreenList(const uint8_t* payload, size_t size, int maxScreens,
     return true;
 }
 
-void BuildKeyframeReq(std::vector<uint8_t>* packet) {
+void BuildKeyframeReq(std::vector<uint8_t>* packet, uint32_t screenId) {
     packet->assign(kHeaderSize, 0);
     uint8_t* p = packet->data();
     PutU32(&p[0], kMagic);
@@ -396,7 +396,41 @@ void BuildKeyframeReq(std::vector<uint8_t>* packet) {
     p[5] = kCodecRaw;
     PutU16(&p[6], 0);
     PutU32(&p[8], 0);
-    PutU32(&p[12], 0);
+    PutU32(&p[12], screenId);
+}
+
+bool ParseAudioFrame(const PacketHeader& header, const uint8_t* payload, size_t size,
+                     AudioFrameView* out, std::string* error) {
+    if (header.screenId != 0) {
+        return Fail(error, "audio_frame must use screen_id 0 (got %u)", header.screenId);
+    }
+    if (header.codec != kCodecRaw) {
+        return Fail(error, "audio_frame codec %u is not raw", header.codec);
+    }
+    if (payload == nullptr || size <= kAudioFrameHeaderSize) {
+        return Fail(error, "audio_frame payload too short (%zu bytes)", size);
+    }
+    const size_t pcmLen = size - kAudioFrameHeaderSize;
+    if (pcmLen > kMaxAudioFramePcmBytes) {
+        return Fail(error, "audio_frame pcmLen %zu exceeds %zu byte limit", pcmLen,
+                    kMaxAudioFramePcmBytes);
+    }
+    const uint8_t audioCodec = payload[0];
+    const uint8_t channels = payload[1];
+    const uint32_t sampleRate = GetU32(payload + 4);
+    if (audioCodec != kAudioCodecPcm16Le || (channels != 1 && channels != 2) ||
+        sampleRate < 8000 || sampleRate > 192000) {
+        return Fail(error, "invalid audio_frame format (codec=%u ch=%u rate=%u)", audioCodec,
+                    channels, sampleRate);
+    }
+    if ((pcmLen % (static_cast<size_t>(channels) * 2)) != 0) {
+        return Fail(error, "audio_frame pcmLen %zu not aligned to frame size", pcmLen);
+    }
+    out->channels = channels;
+    out->sampleRate = sampleRate;
+    out->pcm = payload + kAudioFrameHeaderSize;
+    out->pcmLen = pcmLen;
+    return true;
 }
 
 }  // namespace qvdp

@@ -346,6 +346,54 @@ void PushGrab(GrabState* grab, const Posef& controller, const Vec3f& head, float
     }
 }
 
+Posef MakeMidHandPose(const Posef& hand0, const Posef& hand1) {
+    Posef mid;
+    mid.position = {(hand0.position.x + hand1.position.x) * 0.5f,
+                    (hand0.position.y + hand1.position.y) * 0.5f,
+                    (hand0.position.z + hand1.position.z) * 0.5f};
+    const Vec3f f0 = Rotate(hand0.orientation, {0.0f, 0.0f, -1.0f});
+    const Vec3f f1 = Rotate(hand1.orientation, {0.0f, 0.0f, -1.0f});
+    Vec3f fwd = Add(f0, f1);
+    const float len = Length(fwd);
+    if (len < 1e-4f) {
+        mid.orientation = RemoveRoll(hand0.orientation);
+        return mid;
+    }
+    fwd = Scale(fwd, 1.0f / len);
+    const float horizontal = std::hypot(fwd.x, fwd.z);
+    const float yaw = horizontal > 1e-4f ? std::atan2(-fwd.x, -fwd.z) : 0.0f;
+    const float pitch = std::atan2(fwd.y, horizontal);
+    const Quatf pitchQ = {std::sin(pitch * 0.5f), 0.0f, 0.0f, std::cos(pitch * 0.5f)};
+    mid.orientation = Multiply(AxisAngleY(yaw), pitchQ);
+    return mid;
+}
+
+TwoHandGrabState BeginTwoHandGrab(const Posef& hand0, const Posef& hand1, const ScreenLayout& layout) {
+    TwoHandGrabState state;
+    const Posef mid = MakeMidHandPose(hand0, hand1);
+    state.midGrab = BeginGrab(mid, layout.pose);
+    // 両手がほぼくっついた状態から広げても急拡大しないよう最小分母を設ける
+    state.startHandDist = std::max(Length(Sub(hand1.position, hand0.position)), 0.08f);
+    state.startAngleDeg = layout.angleDeg;
+    return state;
+}
+
+void UpdateTwoHandGrab(TwoHandGrabState* state, const Posef& hand0, const Posef& hand1,
+                       const Vec3f& head, float pushMeters, ScreenLayout* layout) {
+    if (state == nullptr || layout == nullptr) {
+        return;
+    }
+    const Posef mid = MakeMidHandPose(hand0, hand1);
+    if (std::fabs(pushMeters) > 1e-6f) {
+        PushGrab(&state->midGrab, mid, head, pushMeters);
+    }
+    layout->pose = GrabbedScreenPose(state->midGrab, mid);
+    const float curDist = Length(Sub(hand1.position, hand0.position));
+    const float scale = curDist / std::max(state->startHandDist, 0.08f);
+    layout->angleDeg = std::clamp(state->startAngleDeg * scale, kMinAngleDeg, kMaxAngleDeg);
+    layout->distance = std::clamp(Length(Sub(layout->pose.position, head)), kMinDistance, kMaxDistance);
+}
+
 bool ScreenInteraction::Update(ScreenLayout* layout, float aspect, bool allowCylinder, const Vec3f& head,
                                const HandInput hands[2], float dtSeconds, int64_t nowMicros) {
     const ScreenLayout before = *layout;

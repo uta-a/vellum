@@ -28,6 +28,9 @@ add_library(vellum SHARED
     hud_overlay.cpp
     screen_layout.cpp
     screen_ui.cpp
+    ui_canvas.cpp
+    spatial_ui.cpp
+    audio_player.cpp
     video_decoder.cpp
     video_sync.cpp
     # LZ4 r1.10.0 の単一ファイル実装（lib/lz4.c, lib/lz4.h をそのまま取り込んだもの）
@@ -49,4 +52,6 @@ target_link_libraries(vellum PRIVATE
     log
     # video_decoder.cpp の AMediaCodec / AMediaFormat（NDK MediaCodec）用。
     # ANativeWindow_fromSurface と ASurfaceTexture_* は libandroid.so 側にあるので android で足りる
-    mediandk)
+    mediandk
+    # audio_player.cpp の低遅延 AAudio 再生用（API 26+、Quest 3S は API 32+）
+    aaudio)

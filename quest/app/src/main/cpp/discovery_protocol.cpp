@@ -49,6 +49,7 @@ bool ParseDiscoveryResponse(const uint8_t* data, size_t size, uint32_t expectedN
     }
     out->nonce = nonce;
     out->tcpPort = tcpPort;
+    out->osKind = data[13];
     out->name.clear();
     for (size_t i = 0; i < nameLength; ++i) {
         const uint8_t c = data[kDiscoveryResponseHeaderSize + i];

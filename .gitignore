@@ -19,5 +19,11 @@ __pycache__/
 Thumbs.db
 .DS_Store
 
+# Desktop (Tauri v2)
+desktop/node_modules/
+desktop/dist/
+desktop/src-tauri/target/
+desktop/src-tauri/gen/
+
 # Editor
 .vscode/

@@ -58,6 +58,8 @@ struct ServerConfig {
     std::string bindAddress = "127.0.0.1";
     VideoMode video = VideoMode::kHevc;
     int videoBitrateMbps = kDefaultVideoBitrateMbps;
+    // システム音声（48kHz ステレオ PCM）を type=11 audio_frame で送る（フェーズ 10）
+    bool audio = false;
 };
 
 // GetStats() で取れる、今の接続の状態のスナップショット（[stat]/[lat] 相当）。
@@ -152,6 +154,7 @@ private:
     // LAN 探索（docs/protocol.md「LAN 探索」）の待ち受け。bind アドレスがループバック以外のときだけ
     // Start() が作る。ThreadMain は抜けるときに停止を要求するだけで、join と破棄は Stop()/Join() が行う
     std::unique_ptr<DiscoveryResponder> discovery_;
+    bool audioEnabled_ = false;
 
     // RunConnection の待ち（最初のフレームの送信、画面のループの終わり、複数画面の client_caps）
     std::mutex eventMutex_;

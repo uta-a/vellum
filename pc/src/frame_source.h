@@ -6,12 +6,8 @@
 #include <string>
 #include <vector>
 
+#include "gpu_surface.h"
 #include "tiles.h"
-
-// GPU テクスチャを直接エンコーダに渡す経路（動画モード、フェーズ5）でだけ使う。ポインタとして
-// 受け渡すだけなので、このヘッダでは前方宣言だけにして d3d11.h への依存は持ち込まない
-struct ID3D11Device;
-struct ID3D11Texture2D;
 
 // 画面内容の出どころ。「連番画像」「合成パターン」「実モニタのキャプチャ」の 3 種類。
 // いずれも BGRA8（PC 側キャプチャと同じ並び）の width*height*4 バイトを返す。
@@ -98,18 +94,18 @@ public:
     // （動画モード中に更新していない古い内容を返さない）
     virtual void SetVideoMode(bool enabled) { (void)enabled; }
 
-    // GPU 上でエンコーダに直接渡すためのデバイス。対応しない・まだ開けていなければ nullptr。
-    // 呼び出し側はこれで得たデバイスで VideoEncoder を初期化する（InitDX11 を合わせるため）
-    virtual ID3D11Device* GpuDevice() const { return nullptr; }
+    // GPU 上でエンコーダに直接渡すためのデバイスハンドル。対応しない・まだ開けていなければ
+    // GpuBackend::kNone。呼び出し側はこれで得たハンドルで VideoEncoder を初期化する
+    virtual GpuDeviceHandle GpuDevice() const { return {}; }
 
     // GpuDevice() が返すデバイスを作り直す（デバイスロスト復帰等）たびに進む番号。対応しなければ 0
     // のまま。呼び出し側はこれが変わったら VideoEncoder を作り直す（古いデバイスを指したままにしない）
     virtual uint64_t GpuDeviceGeneration() const { return 0; }
 
-    // SetVideoMode(true) の間、直前までに読み戻した画面を持つ GPU テクスチャ（GpuDevice() 上、
-    // BGRA8）。まだ 1 枚も読めていなければ nullptr。ポインタの有効期間は次の Frame() 呼び出しまで
+    // SetVideoMode(true) の間、直前までに取得した画面を持つ GPU フレームハンドル（BGRA8）。
+    // まだ 1 枚も読めていなければ Valid() == false。ハンドルの有効期間は次の Frame() 呼び出しまで
     // （ソースが所有する）
-    virtual ID3D11Texture2D* GpuTexture() const { return nullptr; }
+    virtual GpuFrameHandle GpuFrame() const { return {}; }
 
     int Width() const { return width_; }
     int Height() const { return height_; }

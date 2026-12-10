@@ -23,9 +23,15 @@ constexpr size_t kDiscoveryResponseHeaderSize = 16;
 constexpr size_t kMaxDiscoveryNameBytes = 32;
 constexpr size_t kMaxDiscoveryResponseSize = kDiscoveryResponseHeaderSize + kMaxDiscoveryNameBytes;
 
+constexpr uint8_t kOsKindUnknown = 0;
+constexpr uint8_t kOsKindWindows = 1;
+constexpr uint8_t kOsKindMacOS = 2;
+
 struct DiscoveryResponse {
     uint32_t nonce = 0;
     uint16_t tcpPort = 0;
+    // reserved[0] に載る OS 種別（0: unknown, 1: Windows, 2: macOS）。旧サーバーでは 0
+    uint8_t osKind = kOsKindUnknown;
     // サーバー名。ログに出すので、制御文字（0x00〜0x1f・0x7f）は '?' に置き換えてある
     std::string name;
 };

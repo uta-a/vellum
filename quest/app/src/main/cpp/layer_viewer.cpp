@@ -645,8 +645,8 @@ bool LayerViewer::EnsureVideoProgram() {
     return true;
 }
 
-bool LayerViewer::DrainVideoDecoder(NetClient* net, VideoDecoder* videoDecoder, int64_t* receivedMicros,
-                                    int64_t* decodeMicros) {
+bool LayerViewer::DrainVideoDecoder(NetClient* net, VideoDecoder* videoDecoder, uint32_t screenId,
+                                    int64_t* receivedMicros, int64_t* decodeMicros) {
     // 1 回の呼び出しにつき 1 出力バッファを release+updateTexImage するので、詰まっている間は
     // timeoutUs=0 で最後まで drain する。SurfaceTexture の updateTexImage は常に最新のバッファを
     // 取り込むので、複数フレームが溜まっていても古いものは自動的に読み飛ばされる
@@ -657,13 +657,13 @@ bool LayerViewer::DrainVideoDecoder(NetClient* net, VideoDecoder* videoDecoder, 
         std::string error;
         if (!videoDecoder->DequeueOutputFrame(0, &recvUs, &decUs, &error)) {
             if (!error.empty()) {
-                LOGW("video_decoder: %s; resetting", error.c_str());
+                LOGW("video_decoder(s%u): %s; resetting", screenId, error.c_str());
                 std::string resetError;
                 if (!videoDecoder->Reset(&resetError)) {
-                    LOGE("video_decoder: reset failed: %s", resetError.c_str());
+                    LOGE("video_decoder(s%u): reset failed: %s", screenId, resetError.c_str());
                 }
                 // IDR 待ちに戻す・keyframe_req（上限つき）を送るのは受信スレッドの責務
-                net->ReportVideoDecodeError();
+                net->ReportVideoDecodeError(screenId);
             }
             break;
         }
@@ -779,7 +779,8 @@ void LayerViewer::SetProbe(const std::string& spec) {
     probeY_ = y;
 }
 
-bool LayerViewer::PrepareNetFrame(NetClient* net, VideoDecoder* videoDecoder, bool srgb) {
+bool LayerViewer::PrepareNetFrame(NetClient* net, VideoDecoder* videoDecoder, bool srgb,
+                                  uint32_t screenId) {
     const int64_t format = srgb ? GL_SRGB8_ALPHA8 : GL_RGBA8;
 
     // 保留タイルの取り出しは、このフレームで待たされうる処理をすべて済ませた後に行う。
@@ -805,7 +806,7 @@ bool LayerViewer::PrepareNetFrame(NetClient* net, VideoDecoder* videoDecoder, bo
     }
 
     // netUpdate_ は使い回す。前フレームのタイルのバッファが NetClient 側で再利用される
-    if (!net->TakeUpdate(&netUpdate_)) {
+    if (!net->TakeUpdate(&netUpdate_, screenId)) {
         // config 未受信（未接続を含む）。出せるものが無いのでレイヤーを提出しない。
         // 一度 config を受け取った後は切断中でも true が返り、最後の画面を出し続ける
         if (acquired) {
@@ -889,7 +890,7 @@ bool LayerViewer::PrepareNetFrame(NetClient* net, VideoDecoder* videoDecoder, bo
     if (videoDecoder != nullptr) {
         int64_t videoReceivedMicros = 0;
         int64_t videoDecodeMicros = 0;
-        if (DrainVideoDecoder(net, videoDecoder, &videoReceivedMicros, &videoDecodeMicros)) {
+        if (DrainVideoDecoder(net, videoDecoder, screenId, &videoReceivedMicros, &videoDecodeMicros)) {
             if (!videoActive_) {
                 videoActive_ = true;
                 std::fill(imageGeneration_.begin(), imageGeneration_.end(), 0);

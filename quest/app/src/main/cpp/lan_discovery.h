@@ -5,8 +5,18 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "connection_store.h"
+#include "discovery_protocol.h"
+
+struct DiscoveredHost {
+    std::string host;
+    int port = 9631;
+    std::string name;
+    uint8_t osKind = qvdp::kOsKindUnknown;
+    int64_t lastSeenMs = 0;
+};
 
 // LAN 探索（docs/protocol.md「LAN 探索」）の問い合わせを出して返事を受け取る小さなスレッド。
 // SetActive(true) の間だけ 2 秒ごとに UDP 9631 へブロードキャストし（255.255.255.255 と、
@@ -28,14 +38,18 @@ public:
     // 前回取り出してから届いた返事のうち最新のものを取り出す。無ければ false
     bool TakeReply(ConnectionEndpoint* endpoint);
 
+    // 直近 12 秒以内に見つかった LAN ホスト一覧（Host Picker Card 表示用）
+    std::vector<DiscoveredHost> Hosts() const;
+
 private:
     void ThreadMain();
 
     std::thread thread_;
-    std::mutex mutex_;
+    mutable std::mutex mutex_;
     std::condition_variable wake_;
     bool stop_ = false;
     bool active_ = false;
     bool hasReply_ = false;
     ConnectionEndpoint reply_;
+    std::vector<DiscoveredHost> hosts_;
 };

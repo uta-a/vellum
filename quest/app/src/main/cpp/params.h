@@ -8,7 +8,7 @@
 
 // 実行時パラメータ。`adb shell setprop debug.vellum.<name> <value>` で変更する
 struct Params {
-    float angleDeg = 70.0f;      // debug.vellum.angle    centralAngle（度）
+    float angleDeg = 80.0f;      // debug.vellum.angle    centralAngle（度）
     float radius = 20.0f;        // debug.vellum.radius   m
     int srgb = 1;                // debug.vellum.srgb     1: GL_SRGB8_ALPHA8 / 0: GL_RGBA8
     int flags = 1;               // debug.vellum.flags    bit0 SHARPENING, bit1 NORMAL_SUPER_SAMPLING
@@ -62,6 +62,7 @@ private:
     XrAction recenter_ = XR_NULL_HANDLE;
     XrAction aimPose_ = XR_NULL_HANDLE;
     XrAction trigger_ = XR_NULL_HANDLE;
+    XrAction squeeze_ = XR_NULL_HANDLE;
     XrAction thumbstickY_ = XR_NULL_HANDLE;
     XrPath handPaths_[2] = {XR_NULL_PATH, XR_NULL_PATH};
     XrSpace aimSpaces_[2] = {XR_NULL_HANDLE, XR_NULL_HANDLE};

@@ -10,6 +10,7 @@
 
 #include <winrt/base.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -101,7 +102,8 @@ struct VideoEncoder::Impl {
     bool CreateEncoderComponent(std::string* error);
     bool CreateConverter(std::string* error);
     bool TryInitEncoder(AMF_SURFACE_FORMAT format, std::string* error);
-    void ConfigureEncoderStaticProperties();
+    void ConfigureEncoderStaticProperties(bool peakVbr, bool enableIntraRefresh,
+                                          amf_int64* outPeakBits, amf_int64* outIntraRefreshCtbs);
     bool UploadBgra(const uint8_t* bgra, size_t stride, std::string* error);
     // input を（必要なら VideoConverter で変換してから）エンコーダへ送り、出力を 1 個取り出して
     // out に詰める。Encode()/EncodeTexture() の共通の後半部分
@@ -131,6 +133,9 @@ struct VideoEncoder::Impl {
     std::string usageName;
     double lastEncodeMs = 0.0;
     int64_t frameCount = 0;
+    bool hasStartTime = false;
+    std::chrono::steady_clock::time_point ptsOrigin{};
+    amf_pts lastPts = -1;
 };
 
 VideoEncoder::Impl::~Impl() {
@@ -325,21 +330,98 @@ bool VideoEncoder::Impl::CreateConverter(std::string* error) {
 
 // USAGE 以外の、直前で決めた bitrate/fps に依らない静的・動的プロパティ。Init() の直前に毎回
 // 設定し直す（Terminate() 後に Init() をやり直す度にここを通す）
-void VideoEncoder::Impl::ConfigureEncoderStaticProperties() {
+void VideoEncoder::Impl::ConfigureEncoderStaticProperties(bool peakVbr, bool enableIntraRefresh,
+                                                          amf_int64* outPeakBits,
+                                                          amf_int64* outIntraRefreshCtbs) {
     encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_PROFILE,
                          static_cast<amf_int64>(AMF_VIDEO_ENCODER_HEVC_PROFILE_MAIN));
-    encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD,
-                         static_cast<amf_int64>(AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_CBR));
-    encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_TARGET_BITRATE, static_cast<amf_int64>(bitrateBits));
-    encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_PEAK_BITRATE, static_cast<amf_int64>(bitrateBits));
-    // VBV は 16 フレーム分。1 フレーム分だと IDR（切替直後や keyframe_req 後）が平均の P と
-    // 同じ量に押し込まれて大きく崩れるため、IDR だけは大きく出せるようにする
-    // （120fps・50Mbps で約 830KB。USB の実効 37MB/s なら送信は約 22ms で済む）
+    // FRAMESIZE を先に設定してから INTRA_REFRESH 等を構成する（ドライバ側の範囲検証対策）
+    encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_FRAMESIZE, AMFConstructSize(width, height));
+
+    // VBV は最大 16 フレーム分かつ 0.5 秒分以内・AMF の有効上限 100 Mbit 以下へ収める
     constexpr amf_int64 kVbvFrames = 16;
-    const amf_int64 vbvBits = bitrateBits / fps * kVbvFrames;
+    constexpr amf_int64 kMaxPeakBits = 200'000'000;
+    constexpr amf_int64 kMinVbvBits = 1'000'000;
+    constexpr amf_int64 kMaxVbvBits = 100'000'000;
+    const amf_int64 targetBits = std::max<amf_int64>(1'000'000, bitrateBits);
+    const amf_int64 peakBits =
+        peakVbr ? std::max(targetBits, std::min<amf_int64>(targetBits * 2, kMaxPeakBits))
+                : targetBits;
+    if (peakBits > 40'000'000) {
+        // Main Tier (L5.1=40Mbps) を超えるピークを扱うときは High Tier を要求（非対応なら無視）
+        encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_TIER,
+                             static_cast<amf_int64>(AMF_VIDEO_ENCODER_HEVC_TIER_HIGH));
+    }
+    const amf_int64 vbvFramesBits = (peakBits / fps) * kVbvFrames;
+    const amf_int64 vbvHalfSecBits = peakBits / 2;
+    const amf_int64 vbvBits = std::clamp<amf_int64>(
+        std::max<amf_int64>(targetBits / 4, std::min(vbvFramesBits, vbvHalfSecBits)),
+        kMinVbvBits, kMaxVbvBits);
+
+    encoder->SetProperty(
+        AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD,
+        static_cast<amf_int64>(peakVbr
+                                   ? AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_PEAK_CONSTRAINED_VBR
+                                   : AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_CBR));
+    encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_TARGET_BITRATE, targetBits);
+    encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_PEAK_BITRATE, peakBits);
     encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_VBV_BUFFER_SIZE, vbvBits);
     encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_INITIAL_VBV_BUFFER_FULLNESS,
                          static_cast<amf_int64>(64));
+    // フィラー送出・厳格 HRD・エンコーダ内部フレームスキップを抑止し、急変時の劣化や取りこぼしを防ぐ
+    encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_FILLER_DATA_ENABLE, false);
+    encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_ENFORCE_HRD, false);
+    encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_SKIP_FRAME_ENABLE, false);
+    encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_DE_BLOCKING_FILTER_DISABLE, false);
+
+    if (peakVbr) {
+        encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_QUALITY_PRESET,
+                             static_cast<amf_int64>(AMF_VIDEO_ENCODER_HEVC_QUALITY_PRESET_BALANCED));
+        // 解像度に対するビットレート余裕に応じて MAX_QP を調整する（低ビットレート Wi-Fi 時の
+        // 帯域超過を防ぎつつ、50Mbps 以上の高ビットレート時は文字のブロック崩れを抑える）
+        const double pixels =
+            std::max(1.0, static_cast<double>(width) * static_cast<double>(height));
+        const double bitsPerPixelPerSec = static_cast<double>(targetBits) / pixels;
+        amf_int64 maxQpI = 28;
+        amf_int64 maxQpP = 30;
+        if (bitsPerPixelPerSec < 10.0) {
+            maxQpI = 38;
+            maxQpP = 42;
+        } else if (bitsPerPixelPerSec < 18.0) {
+            maxQpI = 32;
+            maxQpP = 34;
+        }
+        encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_MIN_QP_I, static_cast<amf_int64>(14));
+        encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_MAX_QP_I, maxQpI);
+        encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_MIN_QP_P, static_cast<amf_int64>(14));
+        encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_MAX_QP_P, maxQpP);
+    }
+
+    // サイクリック Intra Refresh: 約 60 フレームで画面全体（64x64 CTB）を一巡リフレッシュし、
+    // IDR のような遅延スパイクなしで劣化ブロックの居座りを防ぐ
+    amf_int64 intraRefreshCtbs = 0;
+    if (enableIntraRefresh) {
+        const amf_int64 ctbCols = (width + 63) / 64;
+        const amf_int64 ctbRows = (height + 63) / 64;
+        const amf_int64 totalCtbs = std::max<amf_int64>(1, ctbCols * ctbRows);
+        constexpr amf_int64 kIntraRefreshCycleFrames = 60;
+        intraRefreshCtbs = std::max<amf_int64>(
+            1, (totalCtbs + kIntraRefreshCycleFrames - 1) / kIntraRefreshCycleFrames);
+    }
+    if (encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_INTRA_REFRESH_NUM_CTBS_PER_SLOT,
+                             intraRefreshCtbs) != AMF_OK) {
+        intraRefreshCtbs = 0;
+    }
+
+    // HEVC は B フレームを作らない。GOP / IDR 周期ともに無限（0）にして、不要な周期 I フレーム
+    // スパイクを抑えつつ Encode(forceIdr=true) のときだけ IDR を出す
+    encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_GOP_SIZE, static_cast<amf_int64>(0));
+    if (outPeakBits != nullptr) {
+        *outPeakBits = peakBits;
+    }
+    if (outIntraRefreshCtbs != nullptr) {
+        *outIntraRefreshCtbs = intraRefreshCtbs;
+    }
     // HEVC は元々 B フレームを作らない。IDR 周期は無限（0）にして、Encode(forceIdr=true) の
     // ときだけ FORCE_PICTURE_TYPE で IDR を要求する
     encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_NUM_GOPS_PER_IDR, static_cast<amf_int64>(0));
@@ -362,31 +444,54 @@ void VideoEncoder::Impl::ConfigureEncoderStaticProperties() {
 }
 
 bool VideoEncoder::Impl::TryInitEncoder(AMF_SURFACE_FORMAT format, std::string* error) {
-    struct UsageAttempt {
+    struct InitAttempt {
         AMF_VIDEO_ENCODER_HEVC_USAGE_ENUM usage;
         const char* name;
+        bool peakVbr;
+        bool intraRefresh;
     };
-    const UsageAttempt attempts[] = {
-        {AMF_VIDEO_ENCODER_HEVC_USAGE_ULTRA_LOW_LATENCY, "ultra_low_latency"},
-        {AMF_VIDEO_ENCODER_HEVC_USAGE_LOW_LATENCY, "low_latency"},
+    const InitAttempt attempts[] = {
+        {AMF_VIDEO_ENCODER_HEVC_USAGE_ULTRA_LOW_LATENCY, "ultra_low_latency", true, true},
+        {AMF_VIDEO_ENCODER_HEVC_USAGE_ULTRA_LOW_LATENCY, "ultra_low_latency", true, false},
+        {AMF_VIDEO_ENCODER_HEVC_USAGE_ULTRA_LOW_LATENCY, "ultra_low_latency", false, false},
+        {AMF_VIDEO_ENCODER_HEVC_USAGE_LOW_LATENCY, "low_latency", true, true},
+        {AMF_VIDEO_ENCODER_HEVC_USAGE_LOW_LATENCY, "low_latency", true, false},
+        {AMF_VIDEO_ENCODER_HEVC_USAGE_LOW_LATENCY, "low_latency", false, false},
     };
     AMF_RESULT lastResult = AMF_FAIL;
-    for (const UsageAttempt& attempt : attempts) {
+    for (const InitAttempt& attempt : attempts) {
+        // 前の試行で設定したプロパティが次へ漏れないよう、毎回新しいエンコーダコンポーネントを作る
+        if (encoder != nullptr) {
+            encoder->Terminate();
+            encoder = nullptr;
+        }
+        if (!CreateEncoderComponent(error)) {
+            return false;
+        }
         encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_USAGE, static_cast<amf_int64>(attempt.usage));
-        ConfigureEncoderStaticProperties();
+        amf_int64 peakBits = 0;
+        amf_int64 intraCtbs = 0;
+        ConfigureEncoderStaticProperties(attempt.peakVbr, attempt.intraRefresh, &peakBits,
+                                         &intraCtbs);
         const AMF_RESULT res = encoder->Init(format, width, height);
         if (res == AMF_OK) {
             usageName = attempt.name;
-            std::printf("video_encoder: HEVC usage=%s format=%s\n", attempt.name,
-                       format == AMF_SURFACE_BGRA ? "BGRA" : "NV12");
+            std::printf(
+                "video_encoder: HEVC usage=%s format=%s rc=%s peak=%lldMbps intra_refresh=%lld\n",
+                attempt.name, format == AMF_SURFACE_BGRA ? "BGRA" : "NV12",
+                attempt.peakVbr ? "peak_vbr" : "cbr",
+                static_cast<long long>(peakBits / 1'000'000),
+                static_cast<long long>(intraCtbs));
             std::fflush(stdout);
             return true;
         }
-        std::printf("video_encoder: HEVC usage=%s init failed (AMF_RESULT=%d); trying fallback\n",
-                   attempt.name, static_cast<int>(res));
+        std::printf(
+            "video_encoder: HEVC usage=%s rc=%s intra=%d init failed (AMF_RESULT=%d); trying "
+            "fallback\n",
+            attempt.name, attempt.peakVbr ? "peak_vbr" : "cbr", attempt.intraRefresh ? 1 : 0,
+            static_cast<int>(res));
         std::fflush(stdout);
         lastResult = res;
-        encoder->Terminate();
     }
     char message[96];
     std::snprintf(message, sizeof(message), "HEVC encoder Init failed for format=%s (last AMF_RESULT=%d)",
@@ -531,8 +636,26 @@ bool VideoEncoder::Impl::EncodeSurface(amf::AMFSurface* input, bool forceIdr,
         AMF_VIDEO_ENCODER_HEVC_FORCE_PICTURE_TYPE,
         static_cast<amf_int64>(forceIdr ? AMF_VIDEO_ENCODER_HEVC_PICTURE_TYPE_IDR
                                         : AMF_VIDEO_ENCODER_HEVC_PICTURE_TYPE_NONE));
-    encodeInput->SetPts(frameCount * AMF_SECOND / fps);
-    encodeInput->SetDuration(AMF_SECOND / fps);
+    // 実経過時間（100ns 単位、単調増加・1ms〜1s クランプ）を PTS として渡し、
+    // 可変フレームレートや静止リファイン（33ms 間隔）の VBV 回復が正確に働くようにする
+    if (!hasStartTime) {
+        ptsOrigin = encodeStart;
+        hasStartTime = true;
+    }
+    const amf_pts elapsed100ns = static_cast<amf_pts>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(encodeStart - ptsOrigin).count() / 100);
+    constexpr amf_pts kMinPtsStep = 10'000;        // 1 ms
+    constexpr amf_pts kMaxPtsStep = 10'000'000;    // 1 s
+    amf_pts pts = 0;
+    amf_pts duration = AMF_SECOND / fps;
+    if (lastPts >= 0) {
+        const amf_pts delta = std::clamp<amf_pts>(elapsed100ns - lastPts, kMinPtsStep, kMaxPtsStep);
+        pts = lastPts + delta;
+        duration = delta;
+    }
+    lastPts = pts;
+    encodeInput->SetPts(pts);
+    encodeInput->SetDuration(duration);
     ++frameCount;
 
     amf::AMFData* encodedData = nullptr;
@@ -573,8 +696,16 @@ VideoEncoder::~VideoEncoder() {
 }
 
 bool VideoEncoder::Init(int width, int height, int fps, int bitrateMbps, std::string* error,
-                        ID3D11Device* sharedDevice) {
-    return impl_->Init(width, height, fps, bitrateMbps, error, sharedDevice);
+                        GpuDeviceHandle sharedDevice) {
+    ID3D11Device* d3dDevice = nullptr;
+    if (sharedDevice.Valid()) {
+        if (sharedDevice.backend != GpuBackend::kD3D11 || sharedDevice.native == nullptr) {
+            *error = "unsupported GPU backend for AMF encoder";
+            return false;
+        }
+        d3dDevice = static_cast<ID3D11Device*>(sharedDevice.native);
+    }
+    return impl_->Init(width, height, fps, bitrateMbps, error, d3dDevice);
 }
 
 bool VideoEncoder::Encode(const uint8_t* bgra, size_t stride, bool forceIdr,
@@ -582,9 +713,14 @@ bool VideoEncoder::Encode(const uint8_t* bgra, size_t stride, bool forceIdr,
     return impl_->Encode(bgra, stride, forceIdr, out, isIdr, error);
 }
 
-bool VideoEncoder::EncodeTexture(ID3D11Texture2D* texture, bool forceIdr, std::vector<uint8_t>* out,
-                                 bool* isIdr, std::string* error) {
-    return impl_->EncodeTexture(texture, forceIdr, out, isIdr, error);
+bool VideoEncoder::EncodeGpuFrame(GpuFrameHandle frame, bool forceIdr, std::vector<uint8_t>* out,
+                                  bool* isIdr, std::string* error) {
+    if (!frame.Valid() || frame.backend != GpuBackend::kD3D11) {
+        *error = "invalid or unsupported GPU frame handle for AMF encoder";
+        return false;
+    }
+    return impl_->EncodeTexture(static_cast<ID3D11Texture2D*>(frame.native), forceIdr, out, isIdr,
+                                error);
 }
 
 double VideoEncoder::LastEncodeMs() const {

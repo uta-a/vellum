@@ -54,14 +54,14 @@ private:
 
     DiscoveryResponderOptions options_;
     LogCallback errorCallback_;
-    uintptr_t socket_ = ~static_cast<uintptr_t>(0);  // INVALID_SOCKET。受信スレッドが閉じる
+    uintptr_t socket_ = ~static_cast<uintptr_t>(0);  // kInvalidSocket。受信スレッドが閉じる
     uint16_t boundPort_ = 0;
-    bool winsockStarted_ = false;
     std::atomic<bool> stopRequested_{false};
     std::thread thread_;
 };
 
 // このマシンのコンピューター名（DNS ホスト名）を UTF-8 で返す。取れなければ空
+// （実体は platform/os_util.h）
 std::string LocalComputerName();
 
 }  // namespace qvdp

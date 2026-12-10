@@ -85,6 +85,57 @@ void TestNoStartCodeOrEmpty() {
     assert(units.empty());
 }
 
+void TestConvertHvccToAnnexB() {
+    // 4 バイト長プレフィックス付きの 2 NALU（IDR + TRAIL）＋ 先頭に VPS/SPS/PPS を付与
+    const uint8_t vps[] = {NalHeaderByte0(kHevcNalTypeVps), 0x01, 0x10};
+    const uint8_t sps[] = {NalHeaderByte0(kHevcNalTypeSps), 0x01, 0x20, 0x21};
+    const uint8_t pps[] = {NalHeaderByte0(kHevcNalTypePps), 0x01, 0x30};
+    const std::vector<NalUnit> paramSets = {
+        {vps, sizeof(vps)},
+        {sps, sizeof(sps)},
+        {pps, sizeof(pps)},
+    };
+
+    const uint8_t hvcc[] = {
+        0x00, 0x00, 0x00, 0x03, NalHeaderByte0(kHevcNalTypeIdrWRadl), 0x01, 0xaa,
+        0x00, 0x00, 0x00, 0x02, NalHeaderByte0(1),                    0x01,
+    };
+
+    std::vector<uint8_t> annexb;
+    assert(ConvertHvccToAnnexB(hvcc, sizeof(hvcc), 4, paramSets, &annexb));
+
+    std::vector<NalUnit> parsed;
+    assert(SplitAnnexBNalUnits(annexb.data(), annexb.size(), &parsed));
+    assert(parsed.size() == 5);
+    assert(parsed[0].HevcNalType() == kHevcNalTypeVps);
+    assert(parsed[1].HevcNalType() == kHevcNalTypeSps);
+    assert(parsed[2].HevcNalType() == kHevcNalTypePps);
+    assert(parsed[3].HevcNalType() == kHevcNalTypeIdrWRadl);
+    assert(parsed[4].HevcNalType() == 1);
+    assert(ContainsHevcIdr(parsed));
+    assert(ContainsHevcParameterSet(parsed));
+
+    // パラメータセットなし（P フレーム相当）＋ 2 バイト長プレフィックス
+    const uint8_t hvcc2[] = {
+        0x00, 0x03, NalHeaderByte0(1), 0x01, 0xbb,
+    };
+    assert(ConvertHvccToAnnexB(hvcc2, sizeof(hvcc2), 2, {}, &annexb));
+    assert(SplitAnnexBNalUnits(annexb.data(), annexb.size(), &parsed));
+    assert(parsed.size() == 1);
+    assert(!ContainsHevcIdr(parsed));
+    assert(!ContainsHevcParameterSet(parsed));
+
+    // 不正ケース（長さ超過、長さ 0、不正な nalLengthSize、空入力）
+    const uint8_t truncated[] = {0x00, 0x00, 0x00, 0x10, 0x26, 0x01};
+    assert(!ConvertHvccToAnnexB(truncated, sizeof(truncated), 4, {}, &annexb));
+    assert(annexb.empty());
+
+    const uint8_t zeroLen[] = {0x00, 0x00, 0x00, 0x00};
+    assert(!ConvertHvccToAnnexB(zeroLen, sizeof(zeroLen), 4, {}, &annexb));
+    assert(!ConvertHvccToAnnexB(hvcc, sizeof(hvcc), 3, {}, &annexb));
+    assert(!ConvertHvccToAnnexB(nullptr, 0, 4, {}, &annexb));
+}
+
 }  // namespace
 
 int main() {
@@ -92,6 +143,7 @@ int main() {
     TestFourByteStartCode();
     TestIdrAndParameterSetDetection();
     TestNoStartCodeOrEmpty();
+    TestConvertHvccToAnnexB();
     std::printf("test_annexb: ok\n");
     return 0;
 }

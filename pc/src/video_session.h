@@ -1,11 +1,45 @@
 #pragma once
 
-// HEVC 動画モード（docs/protocol.md の「動画モード」節）の状態遷移。
+#include <chrono>
+
+// HEVC 動画モード（docs/protocol.md の「動画モード」節）の状態遷移と、
+// 静止リファイン（動きが止まった直後に低 QP で収束させる追加エンコード）のスケジュール管理。
 // ネットワーク入出力や VideoEncoder には触れず、判定だけを行う（pc/tests/test_video_session.cpp
-// で単体テストできるようにするための切り出し）。呼び出し側（main.cpp の RunSession）は
+// で単体テストできるようにするための切り出し）。呼び出し側（SessionScreen）は
 // 1 クライアント接続につき 1 個のインスタンスを持つ。
 
 namespace qvdp {
+
+// 動きが止まった直後に残る一時的な圧縮ノイズ／低解像度感を素早く消すための静止リファイン。
+// 実コンテンツフレームを送ったあと、interval ごとに最大 refineCount 回だけ最新フレームを再エンコード
+// させることで、VBR/QP 制御下でも 0.1 秒以内に鮮明な画質へ収束させ、その後は 0fps アイドルへ落とす。
+class StaticRefiner {
+public:
+    using Clock = std::chrono::steady_clock;
+    static constexpr int kDefaultRefineCount = 3;
+    static constexpr auto kDefaultRefineInterval = std::chrono::milliseconds(33);
+
+    explicit StaticRefiner(int refineCount = kDefaultRefineCount,
+                           Clock::duration interval = kDefaultRefineInterval);
+
+    // 実際の画面変化（または初回 / IDR）をエンコード送信した直後に呼ぶ
+    void OnContentEncoded(Clock::time_point now);
+    // 静止リファインフレームを 1 回エンコード送信した直後に呼ぶ
+    void OnRefineEncoded(Clock::time_point now);
+    // 動画モード離脱・解像度変更・モニタ切断時に予約を破棄する
+    void Reset();
+
+    bool HasPending() const { return remaining_ > 0; }
+    bool IsDue(Clock::time_point now) const { return remaining_ > 0 && now >= nextAt_; }
+    Clock::time_point NextAt() const { return nextAt_; }
+    int Remaining() const { return remaining_; }
+
+private:
+    int refineCount_;
+    Clock::duration interval_;
+    int remaining_ = 0;
+    Clock::time_point nextAt_{};
+};
 
 // videoEncoder->Encode() が連続で失敗したときに呼び出し側が取るべき行動
 // （VideoSession::OnEncodeFailure() の戻り値）
@@ -57,7 +91,8 @@ public:
     // 動画モードを抜けて全タイルを送り直している最中か（tile_hashes をまだ再開してはいけない）
     bool NeedsRefine() const { return needsRefine_; }
 
-    // 次に送る hevc_frame を IDR にする必要があるか。取り出すと下りる（1 回にまとめる）
+    // 次に送る hevc_frame を IDR にする必要があるか。NeedsIdr() は参照のみ、TakeNeedsIdr() は消費する
+    bool NeedsIdr() const { return needsIdr_; }
     bool TakeNeedsIdr();
 
     // videoEncoder->Encode() が失敗した直後に呼ぶ。連続失敗回数を数え、しきい値

@@ -331,6 +331,24 @@ Quest に映っているものが自分の PC の画面だとは限らない。�
 デコーダがエラーを返した場合はデコーダをリセットし keyframe_req を送って復旧を試みる
 （keyframe_req には既定の 1 秒 1 回の上限があり、それ以上は連鎖的に送らない）。
 
+## 音声転送（フェーズ 10）
+
+システム音声を 48kHz ステレオ PCM 16bit little-endian（約 1.54Mbps、10ms チャンク）で送る。
+
+### type=11 audio_frame（サーバー → クライアント、接続全体、screen_id=0）
+
+ヘッダは `codec=0`。
+
+```
+u8  audio_codec       1: PCM16LE
+u8  channels          1 (mono) または 2 (stereo)
+u16 reserved = 0
+u32 sample_rate       48000（8000〜192000）
+u8  pcm[payload_len-8] インターリーブ PCM16LE（channels*2 の倍数バイト）
+```
+
+旧クライアントは未知のパケットタイプとして読み飛ばすため後方互換を保つ。
+
 ## 未実装（v1 では送らない）
 
 - 入力転送: 別のパケットタイプを後から追加する。

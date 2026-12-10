@@ -4,11 +4,14 @@
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <string>
+#include <vector>
 
-#include "hud_overlay.h"
+#include "audio_player.h"
 #include "lan_discovery.h"
 #include "layer_viewer.h"
 #include "log.h"
@@ -16,6 +19,7 @@
 #include "params.h"
 #include "screen_layout.h"
 #include "screen_ui.h"
+#include "spatial_ui.h"
 #include "status_hud.h"
 #include "video_decoder.h"
 #include "xr_context.h"
@@ -23,20 +27,18 @@
 namespace {
 
 constexpr auto kParamsPollInterval = std::chrono::milliseconds(500);
-// セッション停止中（READY 待ちや pause 中）に OpenXR イベントを取りこぼさないためのポーリング間隔
 constexpr int kIdlePollTimeoutMs = 100;
-// 画面の配置が変わってから保存するまでの時間（ドラッグ中に毎フレーム書かないように）
 constexpr auto kLayoutSaveDelay = std::chrono::seconds(1);
-// layout.txt として読む最大サイズ。これより大きいファイルは壊れているとみなす
 constexpr size_t kMaxLayoutFileBytes = 4096;
-// 画像の縦横比が分かるまで（最初のフレームより前）のヒットテストに使う値
 constexpr float kDefaultAspect = 16.0f / 9.0f;
+constexpr int64_t kDockHideAfterMicros = 3000 * 1000;
+constexpr int64_t kDockExpandedHideAfterMicros = 6000 * 1000;
 
-// 画面の配置（ScreenLayout）と、その保存（internalDataPath/layout.txt）
 struct LayoutStore {
-    std::string path;  // 空なら保存しない
+    std::string path;
+    std::string fallbackPath;  // screen 0 は従来の layout.txt をフォールバック読み取り
     ScreenLayout layout;
-    bool placed = false;  // layout.pose が有効か（保存から読めた・頭の正面に置いた）
+    bool placed = false;
     bool dirty = false;
     std::chrono::steady_clock::time_point changedAt;
 
@@ -51,7 +53,6 @@ struct LayoutStore {
         }
     }
 
-    // 一時ファイルに書いてから rename する（書き込み途中で落ちても前の内容が残る）
     void Save() {
         dirty = false;
         if (path.empty() || !placed) {
@@ -71,51 +72,46 @@ struct LayoutStore {
             std::remove(temp.c_str());
             return;
         }
-        LOGI("layout saved: position=(%.3f, %.3f, %.3f) distance=%.2f angle=%.1f curve=%.2f sharpen=%d",
-             layout.pose.position.x, layout.pose.position.y, layout.pose.position.z, layout.distance,
-             layout.angleDeg, layout.curve, layout.sharpen ? 1 : 0);
     }
 
-    // 保存があれば読む。壊れた値・範囲外は defaults の値にする。pose が読めなければ placed は false のまま
-    void Load(const ScreenLayout& defaults) {
-        layout = defaults;
-        placed = false;
-        if (path.empty()) {
-            return;
+    bool LoadFrom(const std::string& filePath, const ScreenLayout& defaults) {
+        if (filePath.empty()) {
+            return false;
         }
-        FILE* file = std::fopen(path.c_str(), "rb");
+        FILE* file = std::fopen(filePath.c_str(), "rb");
         if (file == nullptr) {
-            LOGI("layout: %s not found; using the defaults", path.c_str());
-            return;
+            return false;
         }
         std::string text;
         char buffer[512];
         size_t read = 0;
-        while (text.size() <= kMaxLayoutFileBytes && (read = std::fread(buffer, 1, sizeof(buffer), file)) > 0) {
+        while (text.size() <= kMaxLayoutFileBytes &&
+               (read = std::fread(buffer, 1, sizeof(buffer), file)) > 0) {
             text.append(buffer, read);
         }
         std::fclose(file);
         if (text.size() > kMaxLayoutFileBytes) {
-            LOGW("layout: %s is too large; using the defaults", path.c_str());
-            return;
+            return false;
         }
-        placed = ParseLayout(text, defaults, &layout);
-        LOGI("layout loaded: pose=%s distance=%.2f angle=%.1f curve=%.2f sharpen=%d",
-             placed ? "saved" : "recenter", layout.distance, layout.angleDeg, layout.curve, layout.sharpen ? 1 : 0);
+        return ParseLayout(text, defaults, &layout);
+    }
+
+    void Load(const ScreenLayout& defaults) {
+        layout = defaults;
+        placed = LoadFrom(path, defaults);
+        if (!placed && !fallbackPath.empty()) {
+            placed = LoadFrom(fallbackPath, defaults);
+        }
     }
 };
 
-// 接続先（debug.vellum.host / port の明示値と、LAN 探索で見つけてつながった接続先）の保存
-// （internalDataPath/connection.txt）。
-// 一度 Wi-Fi の接続先を setprop すれば（または探索でつながれば）、以後は setprop が空でも（再起動後も）そこへつなぎに行く
 struct ConnectionStore {
-    std::string path;  // 空なら保存しない
+    std::string path;
     ConnectionEndpoint saved;
     bool hasSaved = false;
 
     const ConnectionEndpoint* Saved() const { return hasSaved ? &saved : nullptr; }
 
-    // 保存があれば読む。壊れている・知らない版なら保存なし（既定の接続先）として扱う
     void Load() {
         hasSaved = false;
         if (path.empty()) {
@@ -123,30 +119,22 @@ struct ConnectionStore {
         }
         FILE* file = std::fopen(path.c_str(), "rb");
         if (file == nullptr) {
-            LOGI("connection: %s not found; using the default endpoint", path.c_str());
             return;
         }
         std::string text;
         char buffer[256];
         size_t read = 0;
-        while (text.size() <= kMaxConnectionFileBytes && (read = std::fread(buffer, 1, sizeof(buffer), file)) > 0) {
+        while (text.size() <= kMaxConnectionFileBytes &&
+               (read = std::fread(buffer, 1, sizeof(buffer), file)) > 0) {
             text.append(buffer, read);
         }
         std::fclose(file);
         if (text.size() > kMaxConnectionFileBytes) {
-            LOGW("connection: %s is too large; using the default endpoint", path.c_str());
             return;
         }
         hasSaved = ParseConnection(text, &saved);
-        if (hasSaved) {
-            LOGI("connection loaded: %s:%d", saved.host.c_str(), saved.port);
-        } else {
-            LOGW("connection: %s is invalid; using the default endpoint", path.c_str());
-        }
     }
 
-    // params の接続先が setprop の明示値で、保存と違えば保存する。
-    // 書き込みに失敗してもこの実行中は新しい値を保存値として使う（500ms ごとに書き直そうとしないように）
     void Update(const Params& params) {
         ResolvedEndpoint resolved;
         resolved.host = params.host;
@@ -158,7 +146,6 @@ struct ConnectionStore {
         SaveEndpoint(ConnectionEndpoint{params.host, params.port});
     }
 
-    // endpoint を保存する（保存と同じなら何もしない）。LAN 探索で見つけた接続先につながったときにも使う
     void SaveEndpoint(const ConnectionEndpoint& endpoint) {
         if (hasSaved && saved == endpoint) {
             return;
@@ -168,18 +155,15 @@ struct ConnectionStore {
         if (path.empty()) {
             return;
         }
-        // 一時ファイルに書いてから rename する（書き込み途中で落ちても前の内容が残る）
         const std::string text = SerializeConnection(saved);
         const std::string temp = path + ".tmp";
         FILE* file = std::fopen(temp.c_str(), "wb");
         if (file == nullptr) {
-            LOGW("connection: cannot open %s: %s", temp.c_str(), std::strerror(errno));
             return;
         }
         const bool written = std::fwrite(text.data(), 1, text.size(), file) == text.size();
         const bool closed = std::fclose(file) == 0;
         if (!written || !closed || std::rename(temp.c_str(), path.c_str()) != 0) {
-            LOGW("connection: failed to save %s: %s", path.c_str(), std::strerror(errno));
             std::remove(temp.c_str());
             return;
         }
@@ -187,7 +171,67 @@ struct ConnectionStore {
     }
 };
 
-// 保存が無い・壊れているときの既定値。setprop（未設定なら angle 70 / radius 20 / flags bit0）から作る
+struct VideoDecoderState {
+    VideoDecoder decoder;
+    bool ready = false;
+    int width = 0;
+    int height = 0;
+    int failedWidth = 0;
+    int failedHeight = 0;
+};
+
+struct ScreenSlot {
+    uint32_t screenId = 0;
+    std::vector<uint8_t> key;
+    LayerViewer viewer;
+    VideoDecoderState decoder;
+    LayoutStore layoutStore;
+    float aspect = kDefaultAspect;
+    bool renderedThisFrame = false;
+    bool pendingAspectAutoSize = false;
+};
+
+struct AppPauseContext {
+    std::vector<std::unique_ptr<ScreenSlot>>* slots = nullptr;
+};
+
+void OnAppCmd(android_app* app, int32_t cmd) {
+    switch (cmd) {
+        case APP_CMD_RESUME:
+            LOGI("APP_CMD_RESUME");
+            break;
+        case APP_CMD_PAUSE:
+            LOGI("APP_CMD_PAUSE");
+            if (app->userData != nullptr) {
+                auto* ctx = static_cast<AppPauseContext*>(app->userData);
+                if (ctx->slots != nullptr) {
+                    for (auto& slot : *ctx->slots) {
+                        if (slot->layoutStore.dirty) {
+                            slot->layoutStore.Save();
+                        }
+                    }
+                }
+            }
+            break;
+        case APP_CMD_DESTROY:
+            LOGI("APP_CMD_DESTROY");
+            break;
+        default:
+            break;
+    }
+}
+
+int64_t NowMicros() {
+    return std::chrono::duration_cast<std::chrono::microseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+size_t WrapIndex(long value, size_t count) {
+    const long n = static_cast<long>(count);
+    return static_cast<size_t>(((value % n) + n) % n);
+}
+
 ScreenLayout LayoutFromParams(const Params& params) {
     ScreenLayout layout;
     layout.angleDeg = std::clamp(params.angleDeg, kMinAngleDeg, kMaxAngleDeg);
@@ -197,9 +241,8 @@ ScreenLayout LayoutFromParams(const Params& params) {
     return layout;
 }
 
-// 起動後に setprop の angle / radius / quad / flags bit0 が変わったときだけ layout に反映する。変えたら true
-bool ApplyParamChanges(const Params& before, const Params& after, bool moveAlongHead, const Vec3f& head,
-                       ScreenLayout* layout) {
+bool ApplyParamChanges(const Params& before, const Params& after, bool moveAlongHead,
+                       const Vec3f& head, ScreenLayout* layout) {
     bool changed = false;
     if (after.angleDeg != before.angleDeg) {
         layout->angleDeg = std::clamp(after.angleDeg, kMinAngleDeg, kMaxAngleDeg);
@@ -224,72 +267,17 @@ bool ApplyParamChanges(const Params& before, const Params& after, bool moveAlong
     return changed;
 }
 
-// 表示の開始・停止は OpenXR のセッション状態で制御するので、Android 側のライフサイクルはログだけ残す。
-// 一時停止時だけ、未保存の画面の配置を保存する（userData は android_main の LayoutStore）
-void OnAppCmd(android_app* app, int32_t cmd) {
-    switch (cmd) {
-        case APP_CMD_RESUME:
-            LOGI("APP_CMD_RESUME");
-            break;
-        case APP_CMD_PAUSE:
-            LOGI("APP_CMD_PAUSE");
-            if (app->userData != nullptr) {
-                auto* store = static_cast<LayoutStore*>(app->userData);
-                if (store->dirty) {
-                    store->Save();
-                }
-            }
-            break;
-        case APP_CMD_DESTROY:
-            LOGI("APP_CMD_DESTROY");
-            break;
-        default:
-            break;
-    }
-}
-
-// steady_clock（Android の libc++ では CLOCK_MONOTONIC）。受信スレッドの時刻と同じ時計
-int64_t NowMicros() {
-    return std::chrono::duration_cast<std::chrono::microseconds>(
-               std::chrono::steady_clock::now().time_since_epoch())
-        .count();
-}
-
-// 負の値も含めて [0, count) に折り返す
-size_t WrapIndex(long value, size_t count) {
-    const long n = static_cast<long>(count);
-    return static_cast<size_t>(((value % n) + n) % n);
-}
-
-// HEVC デコーダの状態。Init/Shutdown は EGL コンテキストがカレントなこのスレッド（android_main）から行う
-struct VideoDecoderState {
-    VideoDecoder decoder;
-    bool ready = false;
-    int width = 0;
-    int height = 0;
-    // 直前に Init が失敗した解像度。毎フレーム再試行してログを溢れさせないようにする
-    int failedWidth = 0;
-    int failedHeight = 0;
-};
-
-// net が伝える config（flags のサーバー側 hevc 対応と width/height）と debug.vellum.video を見て、
-// 動画デコーダの初期化・再初期化・破棄を判断する。準備できたデコーダは net に渡し、
-// 受信スレッドが hevc_frame をそのまま QueueAccessUnit できるようにする
-void UpdateVideoDecoder(JNIEnv* env, NetClient* net, const Params& params, bool netMode,
-                        VideoDecoderState* state) {
-    net->SetVideoEnabled(params.video != 0);
-
+void UpdateVideoDecoderForSlot(JNIEnv* env, NetClient* net, const Params& params, bool netMode,
+                               ScreenSlot* slot) {
     qvdp::ScreenConfig config;
-    const bool wantDecoder = netMode && params.video != 0 && net->GetConfig(&config) &&
+    const bool wantDecoder = netMode && params.video != 0 &&
+                             net->GetConfig(&config, slot->screenId) &&
                              (config.flags & qvdp::kConfigFlagHevcCapable) != 0;
+    VideoDecoderState* state = &slot->decoder;
 
     if (!wantDecoder) {
         if (state->ready) {
-            LOGI("video decoder shutdown (video mode not wanted)");
-            // 受信スレッドが decoder を使い切っていることを保証してから Shutdown する
-            // （net_client.cpp: SetVideoDecoder(nullptr) は videoMutex_ を取ってポインタを
-            // クリアするので、これが返った時点で QueueAccessUnit/Reset の呼び出しは進行中でない）
-            net->SetVideoDecoder(nullptr, 0, 0);
+            net->SetVideoDecoder(nullptr, 0, 0, slot->screenId);
             state->decoder.Shutdown();
             state->ready = false;
         }
@@ -297,9 +285,7 @@ void UpdateVideoDecoder(JNIEnv* env, NetClient* net, const Params& params, bool 
     }
 
     if (state->ready && (state->width != config.width || state->height != config.height)) {
-        LOGI("video decoder reinit: %dx%d -> %dx%d", state->width, state->height, config.width,
-             config.height);
-        net->SetVideoDecoder(nullptr, 0, 0);
+        net->SetVideoDecoder(nullptr, 0, 0, slot->screenId);
         state->decoder.Shutdown();
         state->ready = false;
     }
@@ -312,7 +298,8 @@ void UpdateVideoDecoder(JNIEnv* env, NetClient* net, const Params& params, bool 
 
     std::string error;
     if (!state->decoder.Init(env, config.width, config.height, params.decoder, &error)) {
-        LOGE("video decoder init failed: %s; staying on tile_batch", error.c_str());
+        LOGE("video decoder(s%u) init failed: %s; staying on tile_batch", slot->screenId,
+             error.c_str());
         state->failedWidth = config.width;
         state->failedHeight = config.height;
         return;
@@ -322,69 +309,147 @@ void UpdateVideoDecoder(JNIEnv* env, NetClient* net, const Params& params, bool 
     state->height = config.height;
     state->failedWidth = 0;
     state->failedHeight = 0;
-    net->SetVideoDecoder(&state->decoder, state->width, state->height);
-    LOGI("video decoder ready: %dx%d", state->width, state->height);
+    net->SetVideoDecoder(&state->decoder, state->width, state->height, slot->screenId);
+    LOGI("video decoder(s%u) ready: %dx%d", slot->screenId, state->width, state->height);
 }
 
-// LAN 探索（docs/protocol.md「LAN 探索」）の反映。params のポーリングごとに呼び、今つなぐ先を NetClient に渡す。
-// 探索するのは明示値が無く、まだつながっていない間だけ。見つけた接続先につながったら connection.txt に保存する
-LanDiscoveryDecision UpdateLanDiscovery(const Params& params, NetClient& net, LanDiscovery& discovery,
-                                        LanEndpointSelector& selector, ConnectionStore& store) {
-    LanDiscoveryInput input;
-    input.hostExplicit = params.hostExplicit;
-    input.base = ConnectionEndpoint{params.host, params.port};
-    input.connected = net.ConnectedEndpoint(&input.connectedTo.host, &input.connectedTo.port);
-    input.hasReply = discovery.TakeReply(&input.reply);
-    input.nowMs = NowMicros() / 1000;
-    LanDiscoveryDecision decision = selector.Update(input);
-    decision.search = decision.search && net.Available();
-    if (decision.save) {
-        store.SaveEndpoint(decision.target);
+BarGeometry ComputeDockGeometry(const ScreenLayout& layout, float aspect, bool expanded) {
+    const float w = ScreenWidth(layout) * 0.56f;
+    const float pixH = static_cast<float>(vellum::ui::DockPixelHeight(expanded));
+    const float h = w * (pixH / static_cast<float>(vellum::ui::kDockWidth));
+    const float gap = ScreenWidth(layout) * 0.025f;
+    BarGeometry g;
+    g.width = w;
+    g.height = h;
+    g.pose = AttachedQuadPose(layout, aspect, h, gap, /*above=*/false);
+    return g;
+}
+
+BarGeometry ComputeHostCardGeometry(const Posef& head, float distance) {
+    const float d = std::clamp(distance, 1.4f, 2.6f);
+    ScreenLayout ref;
+    ref.distance = d;
+    ref.angleDeg = 42.0f;
+    ref.curve = 0.0f;
+    RecenterLayout(&ref, head);
+    BarGeometry g;
+    g.width = ScreenWidth(ref);
+    g.height = g.width * (static_cast<float>(vellum::ui::kHostCardHeight) /
+                          static_cast<float>(vellum::ui::kHostCardWidth));
+    g.pose = ref.pose;
+    return g;
+}
+
+void SyncScreenSlots(const std::vector<qvdp::ScreenListEntry>& activeScreens, const XrContext& xr,
+                     NetClient* net, const Params& params, const std::string& internalDir,
+                     const char* imageDir, bool hasLastHead, const Vec3f& lastHead,
+                     std::vector<std::unique_ptr<ScreenSlot>>* slots, int* activeScreenIndex) {
+    // 1. 消えた画面の解放（screen 0 は残す）
+    for (auto it = slots->begin(); it != slots->end();) {
+        const uint32_t sid = (*it)->screenId;
+        const bool stillPresent =
+            sid == 0 || std::any_of(activeScreens.begin(), activeScreens.end(),
+                                    [sid](const qvdp::ScreenListEntry& e) { return e.screenId == sid; });
+        if (!stillPresent) {
+            if ((*it)->layoutStore.dirty) {
+                (*it)->layoutStore.Save();
+            }
+            if ((*it)->decoder.ready) {
+                net->SetVideoDecoder(nullptr, 0, 0, sid);
+                (*it)->decoder.decoder.Shutdown();
+            }
+            (*it)->viewer.Shutdown();
+            it = slots->erase(it);
+        } else {
+            ++it;
+        }
     }
-    discovery.SetActive(decision.search);
-    net.SetEndpoint(decision.target.host, decision.target.port);
-    return decision;
-}
 
-// 接続状態の表示（HUD）用。net / viewer の既存の情報と、LAN 探索で決めた接続先から入力を組み立てる
-// （docs/tasks.md フェーズ7）
-HudInput MakeHudInput(const LanDiscoveryDecision& lan, NetClient& net, const LayerViewer& viewer) {
-    HudInput input;
-    input.hostConfigured = !lan.target.host.empty();
-    input.host = lan.target.host;
-    input.port = lan.target.port;
-    input.searchingLan = lan.search;
-    input.connected = net.Connected();
-    qvdp::ScreenConfig config;
-    const bool hasConfig = net.Connected() && net.GetConfig(&config);
-    input.receivingVideo = hasConfig && viewer.NetVideoActive();
-    input.receivingTiles = hasConfig && !viewer.NetVideoActive();
-    input.lastError = net.LastError();
-    return input;
-}
+    // 2. 追加・key 更新された画面の反映
+    const std::string layoutsDir = internalDir.empty() ? "" : (internalDir + "/layouts");
+    if (!layoutsDir.empty()) {
+        mkdir(layoutsDir.c_str(), 0700);
+    }
 
-// 比較記録用に、現在の全状態を 1 行で出す
-void LogState(const char* reason, const Params& params, const ScreenLayout& layout, size_t imageIndex,
-              const LayerViewer& viewer, const XrContext& xr, const NetClient& net) {
-    const bool cylinder = xr.hasCylinder && layout.curve > kFlatCurve;
-    LOGI("state(%s): image=%zu/%zu \"%s\" %dx%d angle=%.1f radius=%.2f curve=%.2f srgb=%d flags=0x%x"
-         "[sharpen=%d supersample=%d settings_ext=%d] layer=%s recenter=%s "
-         "refresh=%d(%.1fHz) net=%s(%s:%d) tiles=%llu resend=%llu connect_attempts=%llu",
-         reason, imageIndex, viewer.ImageCount(), viewer.ImageName(imageIndex).c_str(),
-         viewer.ImageWidth(imageIndex), viewer.ImageHeight(imageIndex), layout.angleDeg, layout.distance,
-         layout.curve, params.srgb, params.flags, layout.sharpen ? 1 : 0, (params.flags & 0x2) ? 1 : 0,
-         xr.hasLayerSettings ? 1 : 0, cylinder ? "cylinder" : "quad", params.recenter.c_str(),
-         params.refresh, xr.displayRefreshRate, net.StatusText(),
-         params.host.empty() ? "-" : params.host.c_str(), params.port,
-         static_cast<unsigned long long>(net.ReceivedTiles()),
-         static_cast<unsigned long long>(net.ResendRequests()),
-         static_cast<unsigned long long>(net.ReconnectAttempts()));
+    for (const qvdp::ScreenListEntry& entry : activeScreens) {
+        ScreenSlot* existing = nullptr;
+        for (auto& s : *slots) {
+            if (s->screenId == entry.screenId) {
+                existing = s.get();
+                break;
+            }
+        }
+        if (existing != nullptr) {
+            if (!entry.key.empty() && existing->key != entry.key && !layoutsDir.empty()) {
+                if (existing->layoutStore.dirty) {
+                    existing->layoutStore.Save();
+                }
+                existing->key = entry.key;
+                const std::string newPath =
+                    layoutsDir + "/" + vellum::ui::LayoutFileNameForKey(entry.key);
+                existing->layoutStore.path = newPath;
+                // モニタ固有の保存済み配置があれば読み込み直す（無ければ今の配置を保つ）
+                ScreenLayout savedLayout = existing->layoutStore.layout;
+                if (existing->layoutStore.LoadFrom(newPath, savedLayout)) {
+                    existing->layoutStore.layout = savedLayout;
+                    existing->layoutStore.placed = true;
+                }
+            }
+            continue;
+        }
+        if (slots->size() >= static_cast<size_t>(qvdp::kMaxScreens)) {
+            continue;
+        }
+
+        auto slot = std::make_unique<ScreenSlot>();
+        slot->screenId = entry.screenId;
+        slot->key = entry.key;
+        slot->viewer.Init(xr.session, xr.maxSwapchainWidth, xr.maxSwapchainHeight);
+        if (entry.screenId == 0) {
+            slot->viewer.LoadImages(imageDir);
+        }
+        if (!layoutsDir.empty()) {
+            if (!entry.key.empty()) {
+                slot->layoutStore.path =
+                    layoutsDir + "/" + vellum::ui::LayoutFileNameForKey(entry.key);
+            } else if (entry.screenId == 0) {
+                slot->layoutStore.path = internalDir + "/layout.txt";
+            }
+            if (entry.screenId == 0) {
+                slot->layoutStore.fallbackPath = internalDir + "/layout.txt";
+            }
+        }
+
+        const ScreenLayout defaults = LayoutFromParams(params);
+        slot->layoutStore.Load(defaults);
+        if (!slot->layoutStore.placed && !slots->empty()) {
+            std::vector<ScreenLayout> currentLayouts;
+            for (const auto& s : *slots) {
+                if (s->layoutStore.placed) {
+                    currentLayouts.push_back(s->layoutStore.layout);
+                }
+            }
+            if (!currentLayouts.empty()) {
+                const Vec3f headPos = hasLastHead ? lastHead : Vec3f{0.0f, 0.0f, 0.0f};
+                const float mainAspect = (*slots)[0]->aspect;
+                slot->layoutStore.layout = vellum::ui::ComputeAdjacentLayout(
+                    currentLayouts, defaults, headPos, mainAspect, slot->aspect);
+                slot->layoutStore.placed = true;
+                slot->pendingAspectAutoSize = true;
+                slot->layoutStore.MarkChanged();
+            }
+        }
+        slots->push_back(std::move(slot));
+    }
+
+    if (*activeScreenIndex < 0 || *activeScreenIndex >= static_cast<int>(slots->size())) {
+        *activeScreenIndex = 0;
+    }
 }
 
 }  // namespace
 
 void android_main(android_app* app) {
-    // OpenXR ローダーとランタイムはこのスレッドから JNI を使う
     JNIEnv* env = nullptr;
     if (app->activity->vm->AttachCurrentThread(&env, nullptr) != JNI_OK) {
         LOGE("AttachCurrentThread failed");
@@ -392,95 +457,112 @@ void android_main(android_app* app) {
         return;
     }
 
-    // 一時停止時の保存（OnAppCmd）で使う。OnAppCmd はこのスレッドの ALooper_pollOnce から呼ばれる
-    LayoutStore layoutStore;
-    app->userData = &layoutStore;
+    std::vector<std::unique_ptr<ScreenSlot>> slots;
+    AppPauseContext pauseCtx{&slots};
+    app->userData = &pauseCtx;
     app->onAppCmd = OnAppCmd;
 
     XrContext xr;
-    LayerViewer viewer;
     ControllerInput controller;
+    // net のコールバックが audioPlayer を参照するため、必ず net より先に宣言して長寿命にする
+    AudioPlayer audioPlayer;
     NetClient net;
-    VideoDecoderState videoDecoderState;
-    HudOverlay hud;
-    HudTracker hudTracker;
-    ControlBarOverlay controlBar;
+    SpatialDockOverlay dockOverlay;
+    HostPickerOverlay hostPickerOverlay;
     CursorOverlay cursor;
-    ScreenInteraction interaction;
+
+    const std::string internalDir =
+        app->activity->internalDataPath != nullptr ? app->activity->internalDataPath : "";
+    if (!internalDir.empty()) {
+        mkdir(internalDir.c_str(), 0700);
+    }
+    const std::string imageDirStr =
+        app->activity->externalDataPath != nullptr
+            ? (std::string(app->activity->externalDataPath) + "/images")
+            : "";
+    const char* imageDir = imageDirStr.empty() ? nullptr : imageDirStr.c_str();
+
+    ConnectionStore connectionStore;
+    if (!internalDir.empty()) {
+        connectionStore.path = internalDir + "/connection.txt";
+    }
+    connectionStore.Load();
+    Params params = ReadParams(connectionStore.Saved());
+    connectionStore.Update(params);
 
     bool initialized = xr.Init(app);
     if (initialized) {
-        // config の寸法検証にランタイムの上限を使うので、Init の後に起動する。
-        // 起動に失敗しても静止画モードとしては動くので続行する
-        if (!net.Init(xr.maxSwapchainWidth, xr.maxSwapchainHeight)) {
-            LOGW("the network client is unavailable; staying in the still image mode");
-        }
-        // 画像の列挙で maxSwapchainImage を使うので、Init の後に読む
-        viewer.Init(xr.session, xr.maxSwapchainWidth, xr.maxSwapchainHeight);
-        if (app->activity->externalDataPath != nullptr) {
-            const std::string imageDir = std::string(app->activity->externalDataPath) + "/images";
-            viewer.LoadImages(imageDir.c_str());
-        } else {
-            LOGW("externalDataPath is unavailable; showing the built-in test pattern");
-            viewer.LoadImages(nullptr);
-        }
-        if (!controller.Init(xr.instance, xr.session)) {
-            // 入力が無くても setprop で切り替えられるので続行する
-            LOGW("controller input is unavailable");
-        }
-        // 用意できなくても致命的にはしない（HUD なしで動く。hud_overlay.cpp 参照）
-        hud.Init(xr.session);
-        // 操作バー・カーソルも用意できなければ出さないだけ（つかむ操作は使える）
-        controlBar.Init(xr.session);
+        audioPlayer.Init();
+        net.SetAudioCallback([&audioPlayer](uint16_t /*seq*/, uint32_t sampleRate, uint8_t channels,
+                                            const uint8_t* pcm, size_t len) {
+            audioPlayer.PushPcm(sampleRate, channels, pcm, len);
+        });
+        net.Init(xr.maxSwapchainWidth, xr.maxSwapchainHeight, qvdp::kMaxScreens);
+        controller.Init(xr.instance, xr.session);
+        dockOverlay.Init(xr.session);
+        hostPickerOverlay.Init(xr.session);
         cursor.Init(xr.session);
+        xr.RequestRefreshRate(params.refresh);
     } else {
         LOGE("OpenXR initialization failed");
     }
 
-    // 画面の配置と接続先の保存先。接続先は ReadParams の前に読む（setprop が空なら保存値を使うため）
-    ConnectionStore connectionStore;
-    if (app->activity->internalDataPath != nullptr) {
-        const std::string dir = app->activity->internalDataPath;
-        if (mkdir(dir.c_str(), 0700) != 0 && errno != EEXIST) {
-            LOGW("layout: cannot create %s: %s", dir.c_str(), std::strerror(errno));
-        }
-        layoutStore.path = dir + "/layout.txt";
-        connectionStore.path = dir + "/connection.txt";
-    } else {
-        LOGW("internalDataPath is unavailable; the screen layout and the endpoint are not saved");
+    // 初期スロット（screen 0）を用意
+    int activeScreenIndex = 0;
+    if (initialized) {
+        qvdp::ScreenListEntry primary;
+        primary.screenId = 0;
+        SyncScreenSlots({primary}, xr, &net, params, internalDir, imageDir, false, {}, &slots,
+                        &activeScreenIndex);
+        slots[0]->viewer.SetProbe(params.probe);
     }
-    connectionStore.Load();
 
-    Params params = ReadParams(connectionStore.Saved());
-    connectionStore.Update(params);
-    // LAN 探索。接続先は params（明示値 > 保存値 > 既定）を基に LanEndpointSelector が決める
     LanDiscovery lanDiscovery;
     LanEndpointSelector lanSelector;
     LanDiscoveryDecision lanDecision;
     if (initialized) {
         lanDiscovery.Init();
     }
-    size_t imageIndex = initialized ? WrapIndex(params.image, viewer.ImageCount()) : 0;
-    // 画面の配置。保存があればそれを使い、無ければ setprop の値から作って最初の頭部 pose の正面に置く
-    layoutStore.Load(LayoutFromParams(params));
-    if (initialized) {
-        lanDecision = UpdateLanDiscovery(params, net, lanDiscovery, lanSelector, connectionStore);
-        xr.RequestRefreshRate(params.refresh);
-        viewer.SetProbe(params.probe);
-        LogState("start", params, layoutStore.layout, imageIndex, viewer, xr, net);
-        hud.SetState(hudTracker.Update(MakeHudInput(lanDecision, net, viewer), NowMicros()));
-    }
+
+    // UI 状態
+    bool dockExpanded = false;
+    bool hostsOpen = false;
+    bool hostCardDismissed = false;
+    bool prevShowHostCard = false;
+    bool lanSearchActive = false;
+    bool manualHostSelected = false;
+    std::string lastSetpropHost = params.hostExplicit ? params.host : "";
+    int lastSetpropPort = params.port;
+    bool audioMuted = false;
+    int64_t lastDockHoverMicros = 0;
+    bool dockVisible = false;
+    BarGeometry hostCardGeom{};
+    bool hostCardPlaced = false;
+
+    // コントローラー操作状態機械
+    enum class InteractMode { kIdle, kGrabScreen, kTwoHandScreen, kDragDockSlider };
+    InteractMode interactMode = InteractMode::kIdle;
+    int interactHand = -1;
+    uint32_t grabbedScreenId = 0;
+    GrabState grabState;
+    TwoHandGrabState twoHandState;
+    vellum::ui::DockControl activeDockControl = vellum::ui::DockControl::kNone;
+    BarGeometry lockedDockGeom;
+    bool triggerDown[2] = {false, false};
+    bool grabDown[2] = {false, false};
+    bool hasHandAnchor[2] = {false, false};
+    Vec3f handAnchorPos[2] = {};
+    Vec3f handAnchorDir[2] = {};
+    int64_t handLastMoveMicros[2] = {0, 0};
+
+    size_t imageIndex =
+        (initialized && !slots.empty()) ? WrapIndex(params.image, slots[0]->viewer.ImageCount()) : 0;
+
     auto nextParamsPoll = std::chrono::steady_clock::now() + kParamsPollInterval;
-
-    // アプリ復帰（FOCUSED 復帰）で count=0 の resend_req を送るための直前の状態
     XrSessionState previousSessionState = xr.sessionState;
-
-    // 保存から pose が読めなければ、最初に頭部 pose が取れたときに正面へ置く
-    bool recenterRequested = !layoutStore.placed;
-    // 最後に取れた頭の位置（setprop の radius を視聴者→画面の方向に沿って反映するのに使う）
-    Vec3f lastHead;
+    bool recenterRequested = !slots.empty() && !slots[0]->layoutStore.placed;
+    Vec3f lastHead{};
     bool hasLastHead = false;
-    float aspect = kDefaultAspect;
     XrTime lastDisplayTime = 0;
 
     bool finishRequested = false;
@@ -490,13 +572,12 @@ void android_main(android_app* app) {
     }
 
     while (!app->destroyRequested) {
-        // Android のライフサイクルイベント。
-        // 終了待ちならイベントが来るまでブロックし、セッション停止中は OpenXR イベントを見るため
-        // 100ms で抜ける。セッション実行中は xrWaitFrame が待つのでブロックしない
         for (;;) {
-            const int timeoutMs = finishRequested ? -1 : (!xr.sessionRunning ? kIdlePollTimeoutMs : 0);
+            const int timeoutMs =
+                finishRequested ? -1 : (!xr.sessionRunning ? kIdlePollTimeoutMs : 0);
             android_poll_source* source = nullptr;
-            const int id = ALooper_pollOnce(timeoutMs, nullptr, nullptr, reinterpret_cast<void**>(&source));
+            const int id =
+                ALooper_pollOnce(timeoutMs, nullptr, nullptr, reinterpret_cast<void**>(&source));
             if (id < 0) {
                 break;
             }
@@ -513,73 +594,99 @@ void android_main(android_app* app) {
 
         xr.PollEvents();
         if (xr.exitRequested) {
-            LOGI("exit requested by the runtime");
             ANativeActivity_finish(app->activity);
             finishRequested = true;
             continue;
         }
-        // 停止中に届かなかった差分は判別できないので、復帰したら全画面の再送を要求する
         if (xr.sessionState == XR_SESSION_STATE_FOCUSED &&
             previousSessionState != XR_SESSION_STATE_FOCUSED) {
             net.RequestFullResend();
         }
         previousSessionState = xr.sessionState;
         if (!xr.sessionRunning) {
-            // 停止・一時停止中は探索の問い合わせを出さない（再開後の最初のポーリングで決め直す）
             lanDiscovery.SetActive(false);
+            audioPlayer.Shutdown();
             continue;
         }
+        // セッション再開時は AAudio を起動し、デバイス抜き差しによる切断があれば再オープンする
+        audioPlayer.Init();
+        audioPlayer.PollRestart();
 
-        // setprop の反映（500ms 毎）
-        bool stateChanged = false;
         const auto now = std::chrono::steady_clock::now();
         if (now >= nextParamsPoll) {
             nextParamsPoll = now + kParamsPollInterval;
             const Params latest = ReadParams(connectionStore.Saved());
-            connectionStore.Update(latest);
+            // 新たに setprop が変更されたときだけ手動選択を解除して setprop を優先する
+            const std::string curSetpropHost = latest.hostExplicit ? latest.host : "";
+            const bool setpropEndpointChanged =
+                (latest.hostExplicit &&
+                 (curSetpropHost != lastSetpropHost || latest.port != lastSetpropPort)) ||
+                (latest.host.empty() && !params.host.empty());
+            if (setpropEndpointChanged) {
+                manualHostSelected = false;
+                hostCardDismissed = false;
+                lastSetpropHost = curSetpropHost;
+                lastSetpropPort = latest.port;
+                connectionStore.Update(latest);
+            } else if (!manualHostSelected) {
+                connectionStore.Update(latest);
+            }
+
             if (latest != params) {
-                // ネットワークモードでは表示内容が受信側で決まるので、画像切替は受け付けない
-                if (latest.image != params.image && latest.host.empty()) {
-                    // setprop 側で image が変わったら、コントローラーで送った位置より優先する
-                    imageIndex = WrapIndex(latest.image, viewer.ImageCount());
+                if (latest.image != params.image && latest.host.empty() && !slots.empty()) {
+                    imageIndex = WrapIndex(latest.image, slots[0]->viewer.ImageCount());
                 }
                 if (latest.recenter != params.recenter) {
                     recenterRequested = true;
                 }
-                if (ApplyParamChanges(params, latest, layoutStore.placed && hasLastHead, lastHead,
-                                      &layoutStore.layout)) {
-                    layoutStore.MarkChanged();
+                if (!slots.empty() &&
+                    ApplyParamChanges(params, latest, slots[0]->layoutStore.placed && hasLastHead,
+                                      lastHead, &slots[0]->layoutStore.layout)) {
+                    slots[0]->layoutStore.MarkChanged();
                 }
+                const std::string keptHost = params.host;
+                const int keptPort = params.port;
                 params = latest;
+                if (manualHostSelected && !setpropEndpointChanged) {
+                    params.host = keptHost;
+                    params.port = keptPort;
+                }
                 xr.RequestRefreshRate(params.refresh);
-                viewer.SetProbe(params.probe);
-                stateChanged = true;
+                if (!slots.empty()) {
+                    slots[0]->viewer.SetProbe(params.probe);
+                }
             }
-            // 接続先（LAN 探索を含む）。接続状態で探索の開始・停止が変わるので、params が変わっていなくても毎回呼ぶ
-            lanDecision = UpdateLanDiscovery(params, net, lanDiscovery, lanSelector, connectionStore);
-            // 接続状態の表示（HUD）。3 秒での非表示判定があるので、params が変わっていなくても毎回呼ぶ
-            hud.SetState(hudTracker.Update(MakeHudInput(lanDecision, net, viewer), NowMicros()));
-        }
-        const bool netMode = !params.host.empty() && net.Available();
-        // config（サーバーの hevc 対応・解像度）と debug.vellum.video に合わせてデコーダを用意する。
-        // Init/Shutdown は EGL コンテキストがカレントなこのスレッドから行う必要がある
-        UpdateVideoDecoder(env, &net, params, netMode, &videoDecoderState);
 
-        // コントローラー A/B による画像送りと、左 X ボタンによる再センタリング。
-        // ネットワークモード中も xrSyncActions は毎フレーム回して結果だけ捨てる。
-        // 同期を止めると押しっぱなしの状態が溜まり、静止画モードへ戻った瞬間に誤って送られる
+            // LAN 探索の更新（ホスト選択カード表示中は常時探索）
+            LanDiscoveryInput lanIn;
+            lanIn.hostExplicit = params.hostExplicit || manualHostSelected;
+            lanIn.base = ConnectionEndpoint{params.host, params.port};
+            lanIn.connected = net.ConnectedEndpoint(&lanIn.connectedTo.host, &lanIn.connectedTo.port);
+            lanIn.hasReply = lanDiscovery.TakeReply(&lanIn.reply);
+            lanIn.nowMs = NowMicros() / 1000;
+            lanDecision = lanSelector.Update(lanIn);
+            if (lanDecision.save) {
+                connectionStore.SaveEndpoint(lanDecision.target);
+            }
+            lanSearchActive = (lanDecision.search || hostsOpen || prevShowHostCard) && net.Available();
+            lanDiscovery.SetActive(lanSearchActive);
+            if (!manualHostSelected) {
+                net.SetEndpoint(lanDecision.target.host, lanDecision.target.port);
+            }
+        }
+
+        const bool netMode = !params.host.empty() && net.Available();
+        if (!netMode && net.Connected()) {
+            net.SetEndpoint("", 0);
+        }
+
         bool recenterButtonPressed = false;
         const int step = controller.PollImageStep(xr.sessionState, &recenterButtonPressed);
-        if (!netMode && step != 0) {
-            imageIndex = WrapIndex(static_cast<long>(imageIndex) + step, viewer.ImageCount());
-            stateChanged = true;
+        if (!netMode && step != 0 && !slots.empty()) {
+            imageIndex = WrapIndex(static_cast<long>(imageIndex) + step, slots[0]->viewer.ImageCount());
         }
         if (recenterButtonPressed) {
-            // debug.vellum.recenter と同じ再センタリングを、setprop を使わずに起こす
             recenterRequested = true;
-        }
-        if (stateChanged) {
-            LogState("changed", params, layoutStore.layout, imageIndex, viewer, xr, net);
         }
 
         XrFrameWaitInfo waitInfo{XR_TYPE_FRAME_WAIT_INFO};
@@ -594,59 +701,568 @@ void android_main(android_app* app) {
 
         if (xr.ConsumeLocalSpaceChanged()) {
             recenterRequested = true;
+            hostCardPlaced = false;
         }
-        XrPosef head;
-        const bool hasHead = xr.LocateHead(frameState.predictedDisplayTime, &head);
+
+        XrPosef headXr;
+        const bool hasHead = xr.LocateHead(frameState.predictedDisplayTime, &headXr);
+        const Posef headPose = FromXrPose(headXr);
         if (hasHead) {
-            lastHead = FromXrPose(head).position;
+            lastHead = headPose.position;
             hasLastHead = true;
         }
-        if (recenterRequested && hasHead) {
-            // 頭の yaw・pitch 方向の distance 先に画面中心を置き、画面を視聴者に向ける（distance・angle・curve は保つ）
-            float yawDeg = 0.0f;
-            float pitchDeg = 0.0f;
-            MakeYawPitchPose(head, &yawDeg, &pitchDeg);
-            RecenterLayout(&layoutStore.layout, FromXrPose(head));
-            layoutStore.placed = true;
-            layoutStore.MarkChanged();
-            recenterRequested = false;
-            LOGI("recenter: position=(%.3f, %.3f, %.3f) yaw=%.1fdeg pitch=%.1fdeg", head.position.x,
-                 head.position.y, head.position.z, yawDeg, pitchDeg);
+
+        // LocateHead 後に画面スロットとデコーダを同期（静止画モードへ戻った際のデコーダ/副画面解放もここで行う）
+        if (netMode) {
+            SyncScreenSlots(net.ActiveScreens(), xr, &net, params, internalDir, imageDir,
+                            hasLastHead, lastHead, &slots, &activeScreenIndex);
+            net.SetVideoEnabled(params.video != 0);
+        } else {
+            qvdp::ScreenListEntry primary;
+            primary.screenId = 0;
+            SyncScreenSlots({primary}, xr, &net, params, internalDir, imageDir, hasLastHead,
+                            lastHead, &slots, &activeScreenIndex);
+            activeScreenIndex = 0;
         }
+        for (auto& slot : slots) {
+            UpdateVideoDecoderForSlot(env, &net, params, netMode, slot.get());
+        }
+
+        if (recenterRequested && hasHead && !slots.empty()) {
+            std::vector<ScreenLayout> arranged;
+            std::vector<float> aspects;
+            arranged.reserve(slots.size());
+            aspects.reserve(slots.size());
+            for (auto& s : slots) {
+                arranged.push_back(s->layoutStore.layout);
+                aspects.push_back(s->aspect);
+            }
+            vellum::ui::ArrangeScreensArc(&arranged, headPose, aspects, /*resetSecondarySize=*/false);
+            for (size_t i = 0; i < slots.size(); ++i) {
+                slots[i]->layoutStore.layout = arranged[i];
+                slots[i]->layoutStore.placed = true;
+                slots[i]->layoutStore.MarkChanged();
+            }
+            hostCardPlaced = false;
+            recenterRequested = false;
+        }
+
         const float dtSeconds =
             lastDisplayTime != 0
-                ? std::clamp(static_cast<float>(frameState.predictedDisplayTime - lastDisplayTime) * 1e-9f, 0.0f,
-                             0.1f)
+                ? std::clamp(static_cast<float>(frameState.predictedDisplayTime - lastDisplayTime) * 1e-9f,
+                             0.0f, 0.1f)
                 : 0.0f;
         lastDisplayTime = frameState.predictedDisplayTime;
+        const int64_t nowMicros = NowMicros();
 
-        const XrCompositionLayerBaseHeader* layer = nullptr;
-        const bool ready =
-            frameState.shouldRender && layoutStore.placed &&
-            (netMode ? viewer.PrepareNetFrame(&net, videoDecoderState.ready ? &videoDecoderState.decoder
-                                                                            : nullptr,
-                                              params.srgb != 0)
-                     : viewer.PrepareFrame(imageIndex, params.srgb != 0));
-        if (ready && viewer.AspectRatio() > 0.0f) {
-            aspect = viewer.AspectRatio();
+        // 各画面のフレーム準備
+        bool anyScreenReady = false;
+        for (size_t i = 0; i < slots.size(); ++i) {
+            ScreenSlot& s = *slots[i];
+            s.renderedThisFrame =
+                frameState.shouldRender && s.layoutStore.placed &&
+                (netMode ? s.viewer.PrepareNetFrame(&net, s.decoder.ready ? &s.decoder.decoder : nullptr,
+                                                    params.srgb != 0, s.screenId)
+                         : (i == 0 && s.viewer.PrepareFrame(imageIndex, params.srgb != 0)));
+            if (s.renderedThisFrame && s.viewer.AspectRatio() > 0.0f) {
+                s.aspect = s.viewer.AspectRatio();
+                if (s.pendingAspectAutoSize && i > 0 && hasHead) {
+                    s.pendingAspectAutoSize = false;
+                    std::vector<ScreenLayout> existing;
+                    for (size_t j = 0; j < i; ++j) {
+                        if (slots[j]->layoutStore.placed) {
+                            existing.push_back(slots[j]->layoutStore.layout);
+                        }
+                    }
+                    if (!existing.empty()) {
+                        s.layoutStore.layout = vellum::ui::ComputeAdjacentLayout(
+                            existing, s.layoutStore.layout, headPose.position, slots[0]->aspect,
+                            s.aspect);
+                        s.layoutStore.MarkChanged();
+                    }
+                }
+            }
+            anyScreenReady = anyScreenReady || s.renderedThisFrame;
         }
 
-        // レイでの操作（つかむ・操作バー）。画面を出さないフレームでは手を無効として渡し、
-        // つかみ・ドラッグを終わらせる（見えていない画面は操作しない）
-        if (layoutStore.placed && hasHead) {
-            HandInput hands[2];
-            if (ready) {
-                controller.ReadHands(xr.localSpace, frameState.predictedDisplayTime, hands);
+        // 未接続かつ画面未表示のときは自動でホスト選択カードを出す（X で一時非表示可）
+        const bool showHostCard =
+            frameState.shouldRender && hasHead && netMode &&
+            (hostsOpen || (!hostCardDismissed && !net.Connected() && !anyScreenReady));
+        prevShowHostCard = showHostCard;
+        if (showHostCard && !hostCardPlaced) {
+            hostCardGeom = ComputeHostCardGeometry(headPose, 2.0f);
+            hostCardPlaced = true;
+        }
+
+        // ホスト選択モデルの構築
+        vellum::ui::HostPickerModel hostModel;
+        if (showHostCard) {
+            std::string curHost;
+            int curPort = 0;
+            const bool isConn = net.ConnectedEndpoint(&curHost, &curPort);
+            hostModel.hosts.push_back({"USB Direct", "127.0.0.1", kDefaultPort,
+                                       qvdp::kOsKindUnknown, true,
+                                       isConn && curHost == "127.0.0.1" && curPort == kDefaultPort});
+            for (const DiscoveredHost& dh : lanDiscovery.Hosts()) {
+                hostModel.hosts.push_back({dh.name.empty() ? dh.host : dh.name, dh.host, dh.port,
+                                           dh.osKind, false,
+                                           isConn && curHost == dh.host && curPort == dh.port});
             }
-            if (interaction.Update(&layoutStore.layout, aspect, xr.hasCylinder, FromXrPose(head).position, hands,
-                                   dtSeconds, NowMicros())) {
-                layoutStore.MarkChanged();
+            hostModel.searchingLan = lanSearchActive;
+            const std::string err = net.LastError();
+            hostModel.hasError = !err.empty() && !net.Connected();
+            hostModel.statusLine =
+                isConn ? ("Connected: " + curHost)
+                       : (!err.empty() ? err
+                                       : (lanSearchActive ? "Searching LAN for Win / Mac..."
+                                                          : "Select a host to connect"));
+        }
+
+        // コントローラー入力とヒットテスト
+        HandInput hands[2];
+        if (hasHead) {
+            controller.ReadHands(xr.localSpace, frameState.predictedDisplayTime, hands);
+        }
+
+        CursorInfo cursors[2];
+        vellum::ui::DockControl hoveredDock = vellum::ui::DockControl::kNone;
+        int hoveredHostRow = vellum::ui::kHostCardHitNone;
+        bool dockActivity = false;
+
+        BarGeometry dockGeom;
+        const bool hasActiveScreen =
+            !slots.empty() && activeScreenIndex >= 0 &&
+            activeScreenIndex < static_cast<int>(slots.size()) &&
+            slots[static_cast<size_t>(activeScreenIndex)]->renderedThisFrame;
+        if (hasActiveScreen) {
+            const ScreenSlot& activeSlot = *slots[static_cast<size_t>(activeScreenIndex)];
+            dockGeom = interactMode == InteractMode::kDragDockSlider
+                           ? lockedDockGeom
+                           : ComputeDockGeometry(activeSlot.layoutStore.layout, activeSlot.aspect,
+                                                 dockExpanded);
+        }
+
+        // 両手の入力状態・移動検知を先に計算（両手ズーム＆移動の遷移を滑らかにするため）
+        bool trigNow[2] = {false, false};
+        bool trigPressed[2] = {false, false};
+        bool grabNow[2] = {false, false};
+        bool grabPressed[2] = {false, false};
+        bool handMovedNow[2] = {false, false};
+        bool handActiveRecently[2] = {false, false};
+        Ray rays[2];
+        for (int hand = 0; hand < 2; ++hand) {
+            const bool prevTrig = triggerDown[hand];
+            trigNow[hand] =
+                hands[hand].active &&
+                (prevTrig ? hands[hand].trigger > kTriggerRelease : hands[hand].trigger > kTriggerPress);
+            trigPressed[hand] = !prevTrig && trigNow[hand];
+            triggerDown[hand] = trigNow[hand];
+
+            // 画面のつかみ＆両手ズームはトリガー・グリップ（squeeze）のどちらでも操作可能
+            const float grabAxis = std::max(hands[hand].trigger, hands[hand].squeeze);
+            const bool prevGrab = grabDown[hand];
+            grabNow[hand] =
+                hands[hand].active &&
+                (prevGrab ? grabAxis > kTriggerRelease : grabAxis > kTriggerPress);
+            grabPressed[hand] = !prevGrab && grabNow[hand];
+            grabDown[hand] = grabNow[hand];
+
+            if (!hands[hand].active) {
+                hasHandAnchor[hand] = false;
+                continue;
+            }
+
+            rays[hand] = MakeAimRay(hands[hand].aim);
+            handMovedNow[hand] =
+                trigPressed[hand] || trigNow[hand] || grabPressed[hand] || grabNow[hand] ||
+                std::fabs(hands[hand].stickY) > kStickDeadzone;
+            if (!hasHandAnchor[hand]) {
+                hasHandAnchor[hand] = true;
+                handAnchorPos[hand] = rays[hand].origin;
+                handAnchorDir[hand] = rays[hand].direction;
+                handLastMoveMicros[hand] = nowMicros;
+                handMovedNow[hand] = true;
+            } else {
+                const float dx = rays[hand].origin.x - handAnchorPos[hand].x;
+                const float dy = rays[hand].origin.y - handAnchorPos[hand].y;
+                const float dz = rays[hand].origin.z - handAnchorPos[hand].z;
+                const float dot = rays[hand].direction.x * handAnchorDir[hand].x +
+                                  rays[hand].direction.y * handAnchorDir[hand].y +
+                                  rays[hand].direction.z * handAnchorDir[hand].z;
+                // 6mm 以上の移動または約 1.4° 以上の向き変化があれば操作中とみなす（机置き時の微小ノイズを無視）
+                if (dx * dx + dy * dy + dz * dz > 0.006f * 0.006f || dot < 0.9997f) {
+                    handAnchorPos[hand] = rays[hand].origin;
+                    handAnchorDir[hand] = rays[hand].direction;
+                    handMovedNow[hand] = true;
+                }
+            }
+            if (handMovedNow[hand]) {
+                handLastMoveMicros[hand] = nowMicros;
+            }
+            handActiveRecently[hand] =
+                (nowMicros - handLastMoveMicros[hand]) < kDockHideAfterMicros;
+        }
+
+        auto findGrabbedSlot = [&]() -> ScreenSlot* {
+            for (auto& s : slots) {
+                if (s->screenId == grabbedScreenId) {
+                    return s.get();
+                }
+            }
+            return nullptr;
+        };
+
+        // 片手つかみ中にもう片方の手も握ったら両手ズーム＆移動へシームレス移行
+        if (interactMode == InteractMode::kGrabScreen && hands[0].active && hands[1].active &&
+            grabNow[0] && grabNow[1]) {
+            if (ScreenSlot* gs = findGrabbedSlot()) {
+                interactMode = InteractMode::kTwoHandScreen;
+                interactHand = -1;
+                twoHandState = BeginTwoHandGrab(hands[0].aim, hands[1].aim, gs->layoutStore.layout);
+                dockActivity = true;
+            } else {
+                interactMode = InteractMode::kIdle;
+                interactHand = -1;
             }
         }
-        layoutStore.SaveIfDue();
 
-        if (ready) {
-            const LayerShape shape = ComputeLayerShape(layoutStore.layout, aspect, xr.hasCylinder);
+        // 両手ズーム＆移動の継続処理
+        if (interactMode == InteractMode::kTwoHandScreen) {
+            ScreenSlot* gs = findGrabbedSlot();
+            if (gs == nullptr) {
+                interactMode = InteractMode::kIdle;
+                interactHand = -1;
+            } else if (hands[0].active && hands[1].active && grabNow[0] && grabNow[1]) {
+                const float stick = std::fabs(hands[0].stickY) >= std::fabs(hands[1].stickY)
+                                        ? hands[0].stickY
+                                        : hands[1].stickY;
+                float pushMeters = 0.0f;
+                if (std::fabs(stick) > kStickDeadzone) {
+                    const float pushSpeed = std::max(kPushSpeed, gs->layoutStore.layout.distance * 0.6f);
+                    pushMeters = stick * pushSpeed * dtSeconds;
+                }
+                UpdateTwoHandGrab(&twoHandState, hands[0].aim, hands[1].aim, headPose.position,
+                                  pushMeters, &gs->layoutStore.layout);
+                gs->layoutStore.MarkChanged();
+                dockActivity = true;
+            } else if (hands[0].active && grabNow[0]) {
+                // 右手を離したら左手単体のつかみへジャンプなしで戻す
+                interactMode = InteractMode::kGrabScreen;
+                interactHand = 0;
+                grabState = BeginGrab(hands[0].aim, gs->layoutStore.layout.pose);
+                dockActivity = true;
+            } else if (hands[1].active && grabNow[1]) {
+                // 左手を離したら右手単体のつかみへジャンプなしで戻す
+                interactMode = InteractMode::kGrabScreen;
+                interactHand = 1;
+                grabState = BeginGrab(hands[1].aim, gs->layoutStore.layout.pose);
+                dockActivity = true;
+            } else {
+                interactMode = InteractMode::kIdle;
+                interactHand = -1;
+            }
+        }
+
+        for (int hand = 0; hand < 2 && interactMode != InteractMode::kTwoHandScreen; ++hand) {
+            if (!hands[hand].active) {
+                if (interactHand == hand) {
+                    interactMode = InteractMode::kIdle;
+                    interactHand = -1;
+                    activeDockControl = vellum::ui::DockControl::kNone;
+                }
+                continue;
+            }
+
+            const Ray& ray = rays[hand];
+
+            // ドラッグ継続処理
+            if (interactHand == hand) {
+                const bool dragReleased = interactMode == InteractMode::kGrabScreen
+                                              ? !grabNow[hand]
+                                              : !trigNow[hand];
+                if (dragReleased) {
+                    interactMode = InteractMode::kIdle;
+                    interactHand = -1;
+                    activeDockControl = vellum::ui::DockControl::kNone;
+                } else if (interactMode == InteractMode::kGrabScreen) {
+                    ScreenSlot* gs = findGrabbedSlot();
+                    if (gs == nullptr) {
+                        interactMode = InteractMode::kIdle;
+                        interactHand = -1;
+                    } else {
+                        if (std::fabs(hands[hand].stickY) > kStickDeadzone) {
+                            const float pushSpeed =
+                                std::max(kPushSpeed, gs->layoutStore.layout.distance * 0.6f);
+                            const float push = hands[hand].stickY * pushSpeed * dtSeconds;
+                            PushGrab(&grabState, hands[hand].aim, headPose.position, push);
+                        }
+                        gs->layoutStore.layout.pose = GrabbedScreenPose(grabState, hands[hand].aim);
+                        const Vec3f d{gs->layoutStore.layout.pose.position.x - headPose.position.x,
+                                      gs->layoutStore.layout.pose.position.y - headPose.position.y,
+                                      gs->layoutStore.layout.pose.position.z - headPose.position.z};
+                        gs->layoutStore.layout.distance = std::clamp(
+                            std::sqrt(d.x * d.x + d.y * d.y + d.z * d.z), kMinDistance, kMaxDistance);
+                        gs->layoutStore.MarkChanged();
+                        dockActivity = true;
+                    }
+                } else if (interactMode == InteractMode::kDragDockSlider && hasActiveScreen) {
+                    const RayHit h =
+                        HitQuad(lockedDockGeom.pose, lockedDockGeom.width, lockedDockGeom.height, ray, false);
+                    if (h.hit) {
+                        float u = 0.0f, v = 0.0f;
+                        BarUv(lockedDockGeom, h.x, h.y, &u, &v);
+                        const float frac = vellum::ui::DockSliderFractionFromU(u);
+                        ScreenSlot& as = *slots[static_cast<size_t>(activeScreenIndex)];
+                        BarControl bc = BarControl::kCurve;
+                        if (activeDockControl == vellum::ui::DockControl::kSliderSize) bc = BarControl::kSize;
+                        if (activeDockControl == vellum::ui::DockControl::kSliderDistance) bc = BarControl::kDistance;
+                        const float val = vellum::ui::DockSliderValueFromFraction(activeDockControl, frac);
+                        ApplySliderValue(bc, val, headPose.position, &as.layoutStore.layout);
+                        as.layoutStore.MarkChanged();
+                        cursors[hand] = {true, h.point, h.facing, h.t};
+                    }
+                    dockActivity = true;
+                }
+                continue;
+            }
+
+            // 片手で操作中はもう片方の手で別の操作を開始させない
+            const bool canStartAction = trigPressed[hand] && interactMode == InteractMode::kIdle;
+            const bool canStartGrab = grabPressed[hand] && interactMode == InteractMode::kIdle;
+
+            // 1. Host Picker Card ヒットテスト（最優先）
+            if (showHostCard) {
+                const RayHit hh =
+                    HitQuad(hostCardGeom.pose, hostCardGeom.width, hostCardGeom.height, ray, true);
+                if (hh.hit) {
+                    float u = 0.0f, v = 0.0f;
+                    BarUv(hostCardGeom, hh.x, hh.y, &u, &v);
+                    const int hitRow = vellum::ui::HostPickerHitTest(hostModel, u, v);
+                    if (hitRow != vellum::ui::kHostCardHitNone) {
+                        hoveredHostRow = hitRow;
+                    }
+                    cursors[hand] = {true, hh.point, hh.facing, hh.t};
+                    if (canStartAction) {
+                        if (hitRow == vellum::ui::kHostCardHitRecenter) {
+                            recenterRequested = true;
+                            hostCardPlaced = false;
+                        } else if (hitRow == vellum::ui::kHostCardHitClose) {
+                            hostsOpen = false;
+                            hostCardDismissed = true;
+                        } else if (hitRow >= 0 && hitRow < static_cast<int>(hostModel.hosts.size())) {
+                            const vellum::ui::HostItem& chosen = hostModel.hosts[static_cast<size_t>(hitRow)];
+                            manualHostSelected = true;
+                            hostCardDismissed = false;
+                            params.host = chosen.address;
+                            params.port = chosen.port;
+                            connectionStore.SaveEndpoint({chosen.address, chosen.port});
+                            net.SetEndpoint(chosen.address, chosen.port);
+                            hostsOpen = false;
+                            LOGI("host picker selected: %s (%s:%d)", chosen.label.c_str(),
+                                 chosen.address.c_str(), chosen.port);
+                        }
+                    }
+                    continue;
+                }
+            }
+
+            // 2. Unified Floating Dock ヒットテスト
+            if (hasActiveScreen) {
+                const RayHit dh = HitQuad(dockGeom.pose, dockGeom.width, dockGeom.height, ray, true);
+                if (dh.hit) {
+                    if (handMovedNow[hand]) {
+                        dockActivity = true;
+                    }
+                    if (!dockVisible) {
+                        // 非表示中にドック領域へコントローラーを動かしたら呼び出すだけ（誤クリック防止）
+                        continue;
+                    }
+                    float u = 0.0f, v = 0.0f;
+                    BarUv(dockGeom, dh.x, dh.y, &u, &v);
+                    vellum::ui::DockModel hitModel;
+                    hitModel.screenCount = static_cast<int>(slots.size());
+                    hitModel.adjustExpanded = dockExpanded;
+                    float sliderFrac = 0.0f;
+                    const vellum::ui::DockControl ctrl =
+                        vellum::ui::DockHitTest(hitModel, u, v, &sliderFrac);
+                    if (ctrl != vellum::ui::DockControl::kNone) {
+                        hoveredDock = ctrl;
+                    }
+                    if (handActiveRecently[hand]) {
+                        cursors[hand] = {true, dh.point, dh.facing, dh.t};
+                    }
+                    if (canStartAction && ctrl != vellum::ui::DockControl::kNone) {
+                        ScreenSlot& as = *slots[static_cast<size_t>(activeScreenIndex)];
+                        switch (ctrl) {
+                            case vellum::ui::DockControl::kScreen0:
+                                if (!slots.empty() && slots[0]->renderedThisFrame) activeScreenIndex = 0;
+                                break;
+                            case vellum::ui::DockControl::kScreen1:
+                                if (slots.size() > 1 && slots[1]->renderedThisFrame) activeScreenIndex = 1;
+                                break;
+                            case vellum::ui::DockControl::kScreen2:
+                                if (slots.size() > 2 && slots[2]->renderedThisFrame) activeScreenIndex = 2;
+                                break;
+                            case vellum::ui::DockControl::kAlignArc: {
+                                std::vector<ScreenLayout> arranged;
+                                std::vector<float> aspects;
+                                arranged.reserve(slots.size());
+                                aspects.reserve(slots.size());
+                                for (auto& s : slots) {
+                                    arranged.push_back(s->layoutStore.layout);
+                                    aspects.push_back(s->aspect);
+                                }
+                                vellum::ui::ArrangeScreensArc(&arranged, headPose, aspects,
+                                                              /*resetSecondarySize=*/true);
+                                for (size_t i = 0; i < slots.size(); ++i) {
+                                    slots[i]->layoutStore.layout = arranged[i];
+                                    slots[i]->layoutStore.placed = true;
+                                    slots[i]->pendingAspectAutoSize = false;
+                                    slots[i]->layoutStore.MarkChanged();
+                                }
+                                break;
+                            }
+                            case vellum::ui::DockControl::kRecenter:
+                                recenterRequested = true;
+                                break;
+                            case vellum::ui::DockControl::kToggleAdjust:
+                                dockExpanded = !dockExpanded;
+                                break;
+                            case vellum::ui::DockControl::kToggleAudioMute:
+                                audioMuted = !audioMuted;
+                                audioPlayer.SetMuted(audioMuted);
+                                break;
+                            case vellum::ui::DockControl::kToggleHosts:
+                                hostsOpen = !hostsOpen;
+                                if (hostsOpen) {
+                                    hostCardDismissed = false;
+                                    hostCardPlaced = false;
+                                }
+                                break;
+                            case vellum::ui::DockControl::kToggleSharpen:
+                                as.layoutStore.layout.sharpen = !as.layoutStore.layout.sharpen;
+                                as.layoutStore.MarkChanged();
+                                break;
+                            case vellum::ui::DockControl::kSliderCurve:
+                            case vellum::ui::DockControl::kSliderSize:
+                            case vellum::ui::DockControl::kSliderDistance: {
+                                interactMode = InteractMode::kDragDockSlider;
+                                interactHand = hand;
+                                activeDockControl = ctrl;
+                                lockedDockGeom = dockGeom;
+                                BarControl bc = BarControl::kCurve;
+                                if (ctrl == vellum::ui::DockControl::kSliderSize) bc = BarControl::kSize;
+                                if (ctrl == vellum::ui::DockControl::kSliderDistance) bc = BarControl::kDistance;
+                                const float val =
+                                    vellum::ui::DockSliderValueFromFraction(ctrl, sliderFrac);
+                                ApplySliderValue(bc, val, headPose.position, &as.layoutStore.layout);
+                                as.layoutStore.MarkChanged();
+                                break;
+                            }
+                            case vellum::ui::DockControl::kNone:
+                                break;
+                        }
+                    }
+                    continue;
+                }
+            }
+
+            // 3. 画面（最大 3 枚）の最も近い当たりを判定
+            int bestIdx = -1;
+            RayHit bestHit;
+            for (size_t i = 0; i < slots.size(); ++i) {
+                if (!slots[i]->renderedThisFrame) continue;
+                const LayerShape shape =
+                    ComputeLayerShape(slots[i]->layoutStore.layout, slots[i]->aspect, xr.hasCylinder);
+                const RayHit sh = HitScreen(shape, ray);
+                if (sh.hit && (!bestHit.hit || sh.t < bestHit.t)) {
+                    bestHit = sh;
+                    bestIdx = static_cast<int>(i);
+                }
+            }
+            if (bestIdx >= 0) {
+                if (handMovedNow[hand]) {
+                    dockActivity = true;
+                }
+                if (handActiveRecently[hand]) {
+                    cursors[hand] = {true, bestHit.point, bestHit.facing, bestHit.t};
+                }
+                if (canStartGrab) {
+                    dockActivity = true;
+                    activeScreenIndex = bestIdx;
+                    grabbedScreenId = slots[static_cast<size_t>(bestIdx)]->screenId;
+                    if (hands[0].active && hands[1].active && grabNow[0] && grabNow[1]) {
+                        // 両手同時に握った場合は即座に両手ズーム＆移動へ
+                        interactMode = InteractMode::kTwoHandScreen;
+                        interactHand = -1;
+                        twoHandState = BeginTwoHandGrab(
+                            hands[0].aim, hands[1].aim,
+                            slots[static_cast<size_t>(bestIdx)]->layoutStore.layout);
+                    } else {
+                        interactMode = InteractMode::kGrabScreen;
+                        interactHand = hand;
+                        grabState = BeginGrab(hands[hand].aim,
+                                              slots[static_cast<size_t>(bestIdx)]->layoutStore.layout.pose);
+                    }
+                }
+            }
+        }
+
+        // 操作後の最新状態に合わせてドックのジオメトリを再計算（Adjust トグル時の縦横比ずれを防ぐ）
+        const bool renderActiveScreen =
+            !slots.empty() && activeScreenIndex >= 0 &&
+            activeScreenIndex < static_cast<int>(slots.size()) &&
+            slots[static_cast<size_t>(activeScreenIndex)]->renderedThisFrame;
+        if (renderActiveScreen) {
+            const ScreenSlot& activeSlot = *slots[static_cast<size_t>(activeScreenIndex)];
+            dockGeom = interactMode == InteractMode::kDragDockSlider
+                           ? lockedDockGeom
+                           : ComputeDockGeometry(activeSlot.layoutStore.layout, activeSlot.aspect,
+                                                 dockExpanded);
+        }
+
+        if (dockActivity || interactMode != InteractMode::kIdle || hostsOpen) {
+            lastDockHoverMicros = nowMicros;
+            dockVisible = true;
+        } else if (dockVisible) {
+            const int64_t hideTimeout =
+                dockExpanded ? kDockExpandedHideAfterMicros : kDockHideAfterMicros;
+            if (nowMicros - lastDockHoverMicros >= hideTimeout) {
+                dockVisible = false;
+                dockExpanded = false;
+            }
+        }
+
+        for (auto& s : slots) {
+            s->layoutStore.SaveIfDue();
+        }
+
+        // レイヤー組み立て（遠い画面から順に並べて前後関係の逆転を防ぐ）
+        const XrCompositionLayerBaseHeader* layers[8];
+        uint32_t layerCount = 0;
+
+        std::vector<ScreenSlot*> drawOrder;
+        drawOrder.reserve(slots.size());
+        for (auto& s : slots) {
+            if (s->renderedThisFrame) {
+                drawOrder.push_back(s.get());
+            }
+        }
+        std::sort(drawOrder.begin(), drawOrder.end(), [&](const ScreenSlot* a, const ScreenSlot* b) {
+            auto distSq = [&](const ScreenSlot* s) {
+                const Vec3f& p = s->layoutStore.layout.pose.position;
+                const float dx = p.x - headPose.position.x;
+                const float dy = p.y - headPose.position.y;
+                const float dz = p.z - headPose.position.z;
+                return dx * dx + dy * dy + dz * dz;
+            };
+            return distSq(a) > distSq(b);  // 遠いものを先に提出（後ろ）
+        });
+
+        for (ScreenSlot* s : drawOrder) {
+            const LayerShape shape =
+                ComputeLayerShape(s->layoutStore.layout, s->aspect, xr.hasCylinder);
             LayerOptions options;
             options.useCylinder = shape.cylinder;
             options.pose = ToXrPose(shape.pose);
@@ -654,53 +1270,49 @@ void android_main(android_app* app) {
             options.radius = shape.radius;
             options.quadWidth = shape.width;
             options.useLayerSettings = xr.hasLayerSettings;
-            // bit0（シャープニング）は ScreenLayout、bit1（スーパーサンプリング）は従来どおり setprop
-            options.qualityFlags = (layoutStore.layout.sharpen ? 0x1 : 0) | (params.flags & 0x2);
-            layer = viewer.BuildLayer(xr.localSpace, options);
-        }
-
-        // 操作バー（レイが画面か操作バーに当たっている間と、外れてから 3 秒）
-        const XrCompositionLayerBaseHeader* barLayer = nullptr;
-        if (layer != nullptr && interaction.BarVisible()) {
-            controlBar.SetContent(layoutStore.layout, interaction.ActiveControl(), interaction.HoveredControl());
-            if (controlBar.PrepareFrame()) {
-                barLayer = controlBar.BuildLayer(xr.localSpace, interaction.Bar());
+            options.qualityFlags = (s->layoutStore.layout.sharpen ? 0x1 : 0) | (params.flags & 0x2);
+            const XrCompositionLayerBaseHeader* l = s->viewer.BuildLayer(xr.localSpace, options);
+            if (l != nullptr && layerCount < 8) {
+                layers[layerCount++] = l;
             }
         }
 
-        // 接続状態の表示（HUD）。3 秒で非表示になった後や静止画モードでは PrepareFrame 自体を呼ばない
-        // （Visible() が false）ので、毎フレーム描き直したりアップロードし直したりはしない。
-        // 画面の下端のすぐ下に置く（画面を出していなければ画面の位置に置く）
-        const XrCompositionLayerBaseHeader* hudLayer = nullptr;
-        if (frameState.shouldRender && layoutStore.placed && hud.PrepareFrame()) {
-            const float distance = layoutStore.layout.distance;
-            const Posef hudPose =
-                layer != nullptr ? AttachedQuadPose(layoutStore.layout, aspect, HudOverlay::HeightAt(distance),
-                                                    HudOverlay::GapAt(distance), false)
-                                 : layoutStore.layout.pose;
-            hudLayer = hud.BuildLayer(xr.localSpace, ToXrPose(hudPose), distance);
+        if (renderActiveScreen && dockVisible) {
+            const ScreenSlot& as = *slots[static_cast<size_t>(activeScreenIndex)];
+            vellum::ui::DockModel dockModel;
+            dockModel.screenCount = static_cast<int>(slots.size());
+            dockModel.activeScreenIndex = activeScreenIndex;
+            dockModel.adjustExpanded = dockExpanded;
+            dockModel.hostsOpen = hostsOpen;
+            dockModel.audioMuted = audioMuted;
+            dockModel.connected = net.Connected();
+            dockModel.videoActive = as.viewer.NetVideoActive();
+            dockModel.hasError = !net.LastError().empty() && !net.Connected();
+            dockModel.activeLayout = as.layoutStore.layout;
+            dockModel.hovered = hoveredDock;
+            dockModel.active = activeDockControl;
+            dockOverlay.SetModel(dockModel);
+            if (dockOverlay.PrepareFrame() && layerCount < 8) {
+                layers[layerCount++] = dockOverlay.BuildLayer(xr.localSpace, dockGeom);
+            }
         }
 
-        // レイの当たり位置のカーソル（最後に重ねる）
-        const XrCompositionLayerBaseHeader* cursorLayers[2] = {nullptr, nullptr};
-        if (layer != nullptr && (interaction.Cursor(0).visible || interaction.Cursor(1).visible) &&
-            cursor.PrepareFrame()) {
+        if (showHostCard) {
+            hostModel.hoveredRow = hoveredHostRow;
+            hostPickerOverlay.SetModel(hostModel);
+            if (hostPickerOverlay.PrepareFrame() && layerCount < 8) {
+                layers[layerCount++] = hostPickerOverlay.BuildLayer(xr.localSpace, hostCardGeom);
+            }
+        }
+
+        if ((cursors[0].visible || cursors[1].visible) && cursor.PrepareFrame()) {
             for (int hand = 0; hand < 2; ++hand) {
-                if (interaction.Cursor(hand).visible) {
-                    cursorLayers[hand] = cursor.BuildLayer(hand, xr.localSpace, interaction.Cursor(hand));
+                if (cursors[hand].visible && layerCount < 8) {
+                    layers[layerCount++] = cursor.BuildLayer(hand, xr.localSpace, cursors[hand]);
                 }
             }
         }
 
-        // アイバッファ（projection layer）は出さない
-        const XrCompositionLayerBaseHeader* layers[5];
-        uint32_t layerCount = 0;
-        for (const XrCompositionLayerBaseHeader* candidate :
-             {layer, barLayer, hudLayer, cursorLayers[0], cursorLayers[1]}) {
-            if (candidate != nullptr) {
-                layers[layerCount++] = candidate;
-            }
-        }
         XrFrameEndInfo endInfo{XR_TYPE_FRAME_END_INFO};
         endInfo.displayTime = frameState.predictedDisplayTime;
         endInfo.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
@@ -708,31 +1320,37 @@ void android_main(android_app* app) {
         endInfo.layers = layerCount > 0 ? layers : nullptr;
         const bool ended = XrCheck(xr.instance, xrEndFrame(xr.session, &endInfo), "xrEndFrame");
 
-        if (netMode) {
-            // 受信からこのフレームの xrEndFrame / 表示予定時刻までの遅延を統計に渡す
+        if (netMode && !slots.empty()) {
             const int64_t endMicros = NowMicros();
             int64_t displayMicros = 0;
-            const bool hasDisplay = xr.ToMonotonicMicros(frameState.predictedDisplayTime, &displayMicros);
-            viewer.ReportNetLatency(&net, ended && layer != nullptr, endMicros, hasDisplay, displayMicros);
+            const bool hasDisplay =
+                xr.ToMonotonicMicros(frameState.predictedDisplayTime, &displayMicros);
+            for (auto& s : slots) {
+                s->viewer.ReportNetLatency(&net, ended && s->renderedThisFrame, endMicros,
+                                           hasDisplay, displayMicros);
+            }
             net.ReportDisplayPeriod(frameState.predictedDisplayPeriod);
         }
     }
 
-    // 受信スレッドは viewer と videoDecoderState.decoder を参照するので、先に止めてから GL 資源を解放する
     lanDiscovery.Shutdown();
     net.Shutdown();
-    if (videoDecoderState.ready) {
-        videoDecoderState.decoder.Shutdown();
+    audioPlayer.Shutdown();
+    for (auto& s : slots) {
+        if (s->decoder.ready) {
+            s->decoder.decoder.Shutdown();
+        }
+        if (s->layoutStore.dirty) {
+            s->layoutStore.Save();
+        }
+        s->viewer.Shutdown();
     }
-    if (layoutStore.dirty) {
-        layoutStore.Save();
-    }
+    slots.clear();
     app->userData = nullptr;
     controller.Shutdown();
     cursor.Shutdown();
-    controlBar.Shutdown();
-    hud.Shutdown();
-    viewer.Shutdown();
+    hostPickerOverlay.Shutdown();
+    dockOverlay.Shutdown();
     xr.Shutdown();
     app->activity->vm->DetachCurrentThread();
 }

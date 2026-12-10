@@ -5,23 +5,15 @@
 #include <string>
 #include <vector>
 
-// GPU テクスチャを直接渡す経路（フェーズ5、EncodeTexture）でだけ使う。ポインタとして受け渡す
-// だけなので、このヘッダでは前方宣言だけにする（d3d11.h の取り込みは video_encoder.cpp 側）
-struct ID3D11Device;
-struct ID3D11Texture2D;
+#include "gpu_surface.h"
 
-// AMD AMF（third_party/amf、公開ヘッダのみ）による HEVC 低遅延エンコーダ。HEVC 動画モードの下準備。
-//
-// - amfrt64.dll は実行時に LoadLibraryExW で読み込む（ビルド時にリンクしない。ドライバが
-//   入っていない・古い環境でも vellum-server 自体は起動できるようにするため）
+// ハードウェア HEVC 低遅延エンコーダ。
+// - Windows: AMD AMF（platform/win/video_encoder_amf.cpp、amfrt64.dll を実行時ロード）
+// - macOS:   VideoToolbox（platform/mac/video_encoder_vt.mm、予定）
 // - 入力は CPU 上の BGRA8（width*height*4、行ピッチ stride）か、Init() に渡した共有デバイス上の
-//   GPU テクスチャ（EncodeTexture）。エンコーダが BGRA を直接受けなければ AMF の VideoConverter で
-//   NV12（BT.709 limited range）に変換する
-// - 低遅延（1 入力 1 出力）: Encode()/EncodeTexture() の中で SubmitInput → QueryOutput をループで
-//   待ち、呼び出しが返るまでに 1 アクセスユニット分の Annex-B バイト列を取り出す
-//
-// vellum_core（静的ライブラリ）とは別にしている。AMF ヘッダ・DLL に依存するのはこのクラスだけで、
-// テスト（test_video_encoder）以外からリンクする予定は今のところない
+//   GPU サーフェス（EncodeGpuFrame）。
+// - 低遅延（1 入力 1 出力）: Encode()/EncodeGpuFrame() が返るまでに 1 アクセスユニット分の
+//   HEVC Annex-B バイト列を取り出す。
 
 namespace qvdp {
 
@@ -43,7 +35,7 @@ public:
     // エンコーダが BGRA を直接受けられなければ VideoConverter 経由に切り替える（UsedVideoConverter() で分かる）。
     // amfrt64.dll がない・初期化に失敗した環境では false を返す（呼び出し側は SKIP 扱いにしてよい）
     bool Init(int width, int height, int fps, int bitrateMbps, std::string* error,
-              ID3D11Device* sharedDevice = nullptr);
+              GpuDeviceHandle sharedDevice = {});
 
     // bgra は width*height の BGRA8（1 行 stride バイト、stride >= width*4）。
     // forceIdr なら VPS/SPS/PPS 付きの IDR を強制する。1 回の呼び出しで 1 アクセスユニットを
@@ -51,11 +43,10 @@ public:
     bool Encode(const uint8_t* bgra, size_t stride, bool forceIdr, std::vector<uint8_t>* out,
                 bool* isIdr, std::string* error);
 
-    // texture は Init(..., sharedDevice) で渡したデバイス上の BGRA8（DXGI_FORMAT_B8G8R8A8_UNORM、
-    // Init() の width/height と同じ大きさ）。CPU に読み戻さずそのままエンコードする。
-    // sharedDevice なしで Init したとき（自前デバイス）は使えず false を返す。
+    // frame は Init(..., sharedDevice) と同じバックエンド上の GPU サーフェス（Win: ID3D11Texture2D*、
+    // Mac: CVPixelBufferRef、BGRA8）。CPU に読み戻さずそのままエンコードする。
     // forceIdr/out/isIdr/error の意味は Encode() と同じ
-    bool EncodeTexture(ID3D11Texture2D* texture, bool forceIdr, std::vector<uint8_t>* out,
+    bool EncodeGpuFrame(GpuFrameHandle frame, bool forceIdr, std::vector<uint8_t>* out,
                         bool* isIdr, std::string* error);
 
     // 直前の Encode() で SubmitInput から出力を取り出すまでにかかった時間（ミリ秒）

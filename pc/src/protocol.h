@@ -32,7 +32,11 @@ enum PacketType : uint8_t {
     kTypeClientCaps = 8,
     kTypeKeyframeReq = 9,
     kTypeScreenList = 10,
+    kTypeAudioFrame = 11,
 };
+
+constexpr uint8_t kAudioCodecPcm16Le = 1;
+constexpr size_t kAudioFrameHeaderSize = 8;
 
 enum Codec : uint8_t {
     kCodecRaw = 0,
@@ -289,5 +293,17 @@ struct HevcFrameInfo {
     std::vector<uint8_t> data;
 };
 bool ParseHevcFrame(const uint8_t* payload, size_t payloadLen, HevcFrameInfo* info);
+
+// type=11 audio_frame（フェーズ 10）。48kHz ステレオ PCM16LE 等の音声チャンクを 1 パケットにする
+std::vector<uint8_t> BuildAudioFrame(uint16_t frameSeq, uint32_t sampleRate, uint8_t channels,
+                                     const uint8_t* pcmData, size_t pcmLen);
+
+struct AudioFrameInfo {
+    uint8_t audioCodec = 0;
+    uint8_t channels = 0;
+    uint32_t sampleRate = 0;
+    std::vector<uint8_t> pcm;
+};
+bool ParseAudioFrame(const uint8_t* payload, size_t payloadLen, AudioFrameInfo* info);
 
 }  // namespace qvdp

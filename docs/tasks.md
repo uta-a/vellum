@@ -141,21 +141,31 @@ C++ Win32 で作り、サーバーのコードを取り込んで 1 つの exe �
 - [x] S1 PC のサーバーを画面単位（SessionScreen）に分割する（N=1、プロトコルは不変）
 - [x] S2 プロトコル: screen_list・交渉・画面ごとの流量制御を docs/protocol.md と両側の解析に入れる
 - [x] S3 PC で複数画面を送る（CLI `--capture 1,2`）
-- [ ] S4 Quest で複数画面を表示する（固定の横並び）
-- [ ] S5 画面ごとの配置の保存と、操作の対象の切り替え
-- [ ] S6 GUI で送るモニタを複数選べるようにする
+- [x] S4 Quest で複数画面を表示する（最大 3 画面の同時デコード・描画、Arc 自動整列）
+- [x] S5 画面ごとの配置の保存と、操作の対象の切り替え（画面ごと保存キー、Dock 画面ピル）
+- [x] S6 GUI で送るモニタを複数選べるようにする（Tauri v2 デスクトップ UI）
 - [ ] S7 モニタの抜き差し・選択の変更に追従する
 
 ## フェーズ 10: オーディオの転送
 
 PC で鳴っている音を Quest で鳴らす。映像とのずれを小さく保つ。
 
-- [ ] 方式を決める（非圧縮 PCM 48kHz ステレオで約 1.5Mbps か、Opus で圧縮するか。遅延・帯域・依存ライブラリで比較）
-- [ ] QVDP に音声パケットを追加する（形式・時刻・流量制御。docs/protocol.md を更新し、新旧の組み合わせで切断しない）
-- [ ] PC 側: WASAPI のループバックでシステムの音をキャプチャして送る
-- [ ] Quest 側: AAudio の低遅延モードで再生する（受信のゆらぎを吸収する小さなバッファ）
-- [ ] 映像とのずれを測って合わせる（音だけ先に出る・遅れる量を計測）
-- [ ] GUI と Quest 側の操作バーに音声のオン/オフと音量を追加する
+- [x] 方式を決める（48kHz / 16-bit PCM ステレオ 20ms チャンク、低遅延優先）
+- [x] QVDP に音声パケットを追加する（`type=11 audio_frame` を `docs/protocol.md` に定義、未知タイプ無視で後方互換）
+- [x] PC 側: WASAPI ループバック（Windows）および ScreenCaptureKit 音声キャプチャ（macOS）を実装
+- [x] Quest 側: AAudio の低遅延モード + ロックフリーリングバッファで再生
+- [ ] 映像とのずれを測って合わせる（実機で A/V 同期オフセットを計測）
+- [x] GUI と Quest 側の操作バーに音声のオン/オフ（ミュート）を追加する
+
+## フェーズ 11: Vellum 2.0 クロスプラットフォーム & UI 全面再設計
+
+設計は `docs/cross-platform-design.md` と `docs/redesign-spec.md`。
+
+- [x] エンジン層の OS 分離（`pc/src/platform/{win,mac}/`、HVCC → Annex-B 変換、NDJSON IPC `--ipc`）
+- [x] クロスプラットフォームデスクトップ UI（`desktop/` Tauri v2 + React + TypeScript、Windows / macOS 共通）
+- [x] Quest 3S 空間 UI v2.0（Host Picker Card + Unified Floating Dock、英語＋アイコン中心）
+- [x] macOS ネイティブ層実装（POSIX ソケット、ScreenCaptureKit 映像/音声、VideoToolbox HEVC、GitHub Actions macOS CI）
+- [ ] macOS 実機検証（画面収録権限、ScreenCaptureKit / VideoToolbox 動作・遅延計測、Apple Silicon 配布バンドル）
 
 ## 将来拡張（未着手・スコープ外）
 

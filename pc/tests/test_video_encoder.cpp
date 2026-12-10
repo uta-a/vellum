@@ -3,6 +3,7 @@
 // （pc/tests/CMakeLists.txt）
 #undef NDEBUG
 
+#ifdef _WIN32
 // windows.h の min/max マクロが std::min/std::max とぶつかるので止める
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -12,6 +13,7 @@
 #include <d3d11.h>
 
 #include <winrt/base.h>
+#endif
 
 #include <cassert>
 #include <cstdio>
@@ -68,6 +70,7 @@ void FillGradientFrame(std::vector<uint8_t>* frame, int frameIndex) {
 // （自前の D3D11 デバイス上に BGRA テクスチャを置き、その同じデバイスで初期化した VideoEncoder に
 // CPU を経由せず渡す）を、自前のテクスチャで再現する。amfrt64.dll が無い環境はここに来る前に
 // main() が既に 77 で抜けている
+#ifdef _WIN32
 void RunGpuTextureTest() {
     constexpr int kGpuFrameCount = 30;
 
@@ -85,7 +88,8 @@ void RunGpuTextureTest() {
 
     VideoEncoder gpuEncoder;
     std::string gpuError;
-    if (!gpuEncoder.Init(kWidth, kHeight, kFps, kBitrateMbps, &gpuError, device.get())) {
+    const GpuDeviceHandle deviceHandle{GpuBackend::kD3D11, device.get()};
+    if (!gpuEncoder.Init(kWidth, kHeight, kFps, kBitrateMbps, &gpuError, deviceHandle)) {
         // 同じ環境で CPU 版の Init は main() で既に成功しているので、ここでの失敗は
         // GPU テクスチャ経路固有の問題。SKIP ではなく失敗にする
         std::fprintf(stderr, "test_video_encoder: GPU texture Init failed: %s\n", gpuError.c_str());
@@ -144,7 +148,8 @@ void RunGpuTextureTest() {
         bool isIdr = false;
         std::string error;
         const bool forceIdr = (i == 0);
-        const bool ok = gpuEncoder.EncodeTexture(gpuTexture.get(), forceIdr, &out, &isIdr, &error);
+        const GpuFrameHandle frameHandle{GpuBackend::kD3D11, gpuTexture.get()};
+        const bool ok = gpuEncoder.EncodeGpuFrame(frameHandle, forceIdr, &out, &isIdr, &error);
         if (!ok) {
             std::fprintf(stderr, "test_video_encoder: EncodeTexture failed at frame %d: %s\n", i,
                         error.c_str());
@@ -165,6 +170,7 @@ void RunGpuTextureTest() {
                kGpuFrameCount, totalMs / kGpuFrameCount);
     std::fflush(stdout);
 }
+#endif
 
 }  // namespace
 
@@ -256,8 +262,54 @@ int main() {
     // (4) 平均エンコード時間は 5ms 以下（RX 7800 XT での実測を想定）
     assert(averageMs <= kMaxAverageEncodeMs);
 
+    // 境界条件テスト:
+    // (a) 低 fps (--synthetic 既定 10fps / 50Mbps) で VBV 上限超過を起こさず初期化＆エンコードできる
+    // (b) 高ビットレート (250Mbps) で peak < target の矛盾を起こさない
+    // (c) 同一静止フレームの連続リファイン（3 回連続再エンコード）が通る
+    {
+        VideoEncoder lowFpsEnc;
+        std::string err;
+        assert(lowFpsEnc.Init(kWidth, kHeight, 10, 50, &err));
+        std::vector<uint8_t> out;
+        bool isIdr = false;
+        assert(lowFpsEnc.Encode(frame.data(), static_cast<size_t>(kWidth) * 4, true, &out, &isIdr,
+                                &err));
+        assert(isIdr && !out.empty());
+        for (int r = 0; r < 3; ++r) {
+            assert(lowFpsEnc.Encode(frame.data(), static_cast<size_t>(kWidth) * 4, false, &out,
+                                    &isIdr, &err));
+            assert(!isIdr && !out.empty());
+        }
+    }
+    {
+        VideoEncoder highBrEnc;
+        std::string err;
+        assert(highBrEnc.Init(kWidth, kHeight, 60, 250, &err));
+        std::vector<uint8_t> out;
+        bool isIdr = false;
+        assert(highBrEnc.Encode(frame.data(), static_cast<size_t>(kWidth) * 4, true, &out, &isIdr,
+                                &err));
+        assert(isIdr && !out.empty());
+    }
+    {
+        // 低ビットレート (10Mbps) で MAX_QP 緩和が効いて安定動作すること
+        VideoEncoder lowBrEnc;
+        std::string err;
+        assert(lowBrEnc.Init(kWidth, kHeight, 60, 10, &err));
+        std::vector<uint8_t> out;
+        bool isIdr = false;
+        assert(lowBrEnc.Encode(frame.data(), static_cast<size_t>(kWidth) * 4, true, &out, &isIdr,
+                                &err));
+        assert(isIdr && !out.empty());
+        assert(lowBrEnc.Encode(frame.data(), static_cast<size_t>(kWidth) * 4, false, &out, &isIdr,
+                               &err));
+        assert(!isIdr && !out.empty());
+    }
+
+#ifdef _WIN32
     // フェーズ5: GPU テクスチャを直接渡す経路（CaptureSource が動画モードで使うのと同じ経路）
     RunGpuTextureTest();
+#endif
 
     std::printf("test_video_encoder: ok\n");
     return 0;

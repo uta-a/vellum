@@ -8,6 +8,26 @@ namespace {
 constexpr int kMaxConsecutiveEncodeFailures = 3;
 }  // namespace
 
+StaticRefiner::StaticRefiner(int refineCount, Clock::duration interval)
+    : refineCount_(refineCount > 0 ? refineCount : 0),
+      interval_(interval > Clock::duration::zero() ? interval : std::chrono::milliseconds(1)) {}
+
+void StaticRefiner::OnContentEncoded(Clock::time_point now) {
+    remaining_ = refineCount_;
+    nextAt_ = now + interval_;
+}
+
+void StaticRefiner::OnRefineEncoded(Clock::time_point now) {
+    if (remaining_ > 0) {
+        --remaining_;
+        nextAt_ = now + interval_;
+    }
+}
+
+void StaticRefiner::Reset() {
+    remaining_ = 0;
+}
+
 void VideoSession::SetSupported(bool supported) {
     supported_ = supported;
     // Supported() が切り替わるたびに、エンコード失敗の連続回数と作り直し済みかどうかを

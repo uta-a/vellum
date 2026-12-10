@@ -4,6 +4,7 @@
 #include <vector>
 
 #include "screen_layout.h"
+#include "spatial_ui.h"
 #include "xr_context.h"
 
 // 画面操作 UI（docs/tasks.md フェーズ 8）の表示。操作バーとカーソルを、それぞれ小さな quad レイヤーとして出す。
@@ -77,6 +78,45 @@ private:
     Content content_;
     uint64_t generation_ = 0;
     std::vector<uint8_t> pixels_;
+    XrCompositionLayerQuad quad_{XR_TYPE_COMPOSITION_LAYER_QUAD};
+};
+
+// 画面の下に出す統合フローティングドック（vellum 2.0 空間 UI）
+class SpatialDockOverlay {
+public:
+    void Init(XrSession session);
+    void Shutdown();
+
+    void SetModel(const vellum::ui::DockModel& model);
+    bool PrepareFrame();
+    const XrCompositionLayerBaseHeader* BuildLayer(XrSpace space, const BarGeometry& geom);
+
+private:
+    OverlaySwapchain compactSwapchain_;
+    OverlaySwapchain expandedSwapchain_;
+    vellum::ui::Canvas compactCanvas_{vellum::ui::kDockWidth, vellum::ui::kDockCompactHeight};
+    vellum::ui::Canvas expandedCanvas_{vellum::ui::kDockWidth, vellum::ui::kDockExpandedHeight};
+    bool expanded_ = false;
+    uint64_t generation_ = 0;
+    uint64_t lastHash_ = 0;
+    XrCompositionLayerQuad quad_{XR_TYPE_COMPOSITION_LAYER_QUAD};
+};
+
+// 未接続時・ホスト切替時に出すフローティングカード（Win / Mac / USB 選択）
+class HostPickerOverlay {
+public:
+    void Init(XrSession session);
+    void Shutdown();
+
+    void SetModel(const vellum::ui::HostPickerModel& model);
+    bool PrepareFrame();
+    const XrCompositionLayerBaseHeader* BuildLayer(XrSpace space, const BarGeometry& geom);
+
+private:
+    OverlaySwapchain swapchain_;
+    vellum::ui::Canvas canvas_{vellum::ui::kHostCardWidth, vellum::ui::kHostCardHeight};
+    uint64_t generation_ = 0;
+    uint64_t lastHash_ = 0;
     XrCompositionLayerQuad quad_{XR_TYPE_COMPOSITION_LAYER_QUAD};
 };
 

@@ -314,3 +314,137 @@ const XrCompositionLayerBaseHeader* CursorOverlay::BuildLayer(int hand, XrSpace 
     quad.size = {size, size};
     return reinterpret_cast<const XrCompositionLayerBaseHeader*>(&quad);
 }
+
+namespace {
+
+void PremultiplyAlpha(std::vector<uint8_t>* pixels) {
+    for (size_t i = 0; i + 3 < pixels->size(); i += 4) {
+        const uint32_t a = (*pixels)[i + 3];
+        if (a == 255) continue;
+        if (a == 0) {
+            (*pixels)[i] = (*pixels)[i + 1] = (*pixels)[i + 2] = 0;
+            continue;
+        }
+        (*pixels)[i + 0] = static_cast<uint8_t>((static_cast<uint32_t>((*pixels)[i + 0]) * a + 127) / 255);
+        (*pixels)[i + 1] = static_cast<uint8_t>((static_cast<uint32_t>((*pixels)[i + 1]) * a + 127) / 255);
+        (*pixels)[i + 2] = static_cast<uint8_t>((static_cast<uint32_t>((*pixels)[i + 2]) * a + 127) / 255);
+    }
+}
+
+uint64_t HashMix(uint64_t h, uint64_t v) {
+    h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+    return h;
+}
+
+uint64_t HashString(uint64_t h, const std::string& s) {
+    for (unsigned char c : s) {
+        h = HashMix(h, c);
+    }
+    return HashMix(h, s.size());
+}
+
+}  // namespace
+
+void SpatialDockOverlay::Init(XrSession session) {
+    compactSwapchain_.Init(session, vellum::ui::kDockWidth, vellum::ui::kDockCompactHeight, "spatial dock compact");
+    expandedSwapchain_.Init(session, vellum::ui::kDockWidth, vellum::ui::kDockExpandedHeight, "spatial dock expanded");
+}
+
+void SpatialDockOverlay::Shutdown() {
+    compactSwapchain_.Shutdown();
+    expandedSwapchain_.Shutdown();
+}
+
+void SpatialDockOverlay::SetModel(const vellum::ui::DockModel& model) {
+    uint64_t h = 0x517cc1b727220a95ull;
+    h = HashMix(h, static_cast<uint64_t>(model.screenCount));
+    h = HashMix(h, static_cast<uint64_t>(model.activeScreenIndex));
+    h = HashMix(h, model.adjustExpanded ? 1u : 0u);
+    h = HashMix(h, model.hostsOpen ? 1u : 0u);
+    h = HashMix(h, model.audioMuted ? 1u : 0u);
+    h = HashMix(h, model.connected ? 1u : 0u);
+    h = HashMix(h, model.videoActive ? 1u : 0u);
+    h = HashMix(h, model.hasError ? 1u : 0u);
+    h = HashString(h, model.statusBadge);
+    h = HashMix(h, static_cast<uint64_t>(std::lround(model.activeLayout.curve * 100.0f)));
+    h = HashMix(h, static_cast<uint64_t>(std::lround(model.activeLayout.angleDeg)));
+    h = HashMix(h, static_cast<uint64_t>(std::lround(model.activeLayout.distance * 10.0f)));
+    h = HashMix(h, static_cast<uint64_t>(std::lround(SliderFraction(BarControl::kCurve, model.activeLayout) * 530.0f)));
+    h = HashMix(h, static_cast<uint64_t>(std::lround(SliderFraction(BarControl::kSize, model.activeLayout) * 530.0f)));
+    h = HashMix(h, static_cast<uint64_t>(std::lround(SliderFraction(BarControl::kDistance, model.activeLayout) * 530.0f)));
+    h = HashMix(h, model.activeLayout.sharpen ? 1u : 0u);
+    h = HashMix(h, static_cast<uint64_t>(static_cast<int>(model.hovered) + 16));
+    h = HashMix(h, static_cast<uint64_t>(static_cast<int>(model.active) + 16));
+    if (generation_ != 0 && h == lastHash_) {
+        return;
+    }
+    lastHash_ = h;
+    expanded_ = model.adjustExpanded;
+    vellum::ui::Canvas& canvas = expanded_ ? expandedCanvas_ : compactCanvas_;
+    vellum::ui::RenderDock(model, &canvas);
+    PremultiplyAlpha(&canvas.MutablePixels());
+    ++generation_;
+}
+
+bool SpatialDockOverlay::PrepareFrame() {
+    if (generation_ == 0) {
+        return false;
+    }
+    return expanded_ ? expandedSwapchain_.PrepareFrame(expandedCanvas_.Pixels(), generation_)
+                     : compactSwapchain_.PrepareFrame(compactCanvas_.Pixels(), generation_);
+}
+
+const XrCompositionLayerBaseHeader* SpatialDockOverlay::BuildLayer(XrSpace space, const BarGeometry& geom) {
+    quad_ = {XR_TYPE_COMPOSITION_LAYER_QUAD};
+    quad_.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+    quad_.space = space;
+    quad_.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+    quad_.subImage = expanded_ ? expandedSwapchain_.SubImage() : compactSwapchain_.SubImage();
+    quad_.pose = ToXrPose(geom.pose);
+    quad_.size = {geom.width, geom.height};
+    return reinterpret_cast<const XrCompositionLayerBaseHeader*>(&quad_);
+}
+
+void HostPickerOverlay::Init(XrSession session) {
+    swapchain_.Init(session, vellum::ui::kHostCardWidth, vellum::ui::kHostCardHeight, "host picker");
+}
+
+void HostPickerOverlay::Shutdown() { swapchain_.Shutdown(); }
+
+void HostPickerOverlay::SetModel(const vellum::ui::HostPickerModel& model) {
+    uint64_t h = 0x9e3779b97f4a7c15ull;
+    h = HashMix(h, model.searchingLan ? 1u : 0u);
+    h = HashMix(h, model.hasError ? 1u : 0u);
+    h = HashMix(h, static_cast<uint64_t>(model.hoveredRow + 16));
+    h = HashString(h, model.statusLine);
+    h = HashMix(h, model.hosts.size());
+    for (const vellum::ui::HostItem& item : model.hosts) {
+        h = HashString(h, item.label);
+        h = HashString(h, item.address);
+        h = HashMix(h, static_cast<uint64_t>(item.port));
+        h = HashMix(h, item.osKind);
+        h = HashMix(h, (item.isUsb ? 1u : 0u) | (item.isConnected ? 2u : 0u));
+    }
+    if (generation_ != 0 && h == lastHash_) {
+        return;
+    }
+    lastHash_ = h;
+    vellum::ui::RenderHostPicker(model, &canvas_);
+    PremultiplyAlpha(&canvas_.MutablePixels());
+    ++generation_;
+}
+
+bool HostPickerOverlay::PrepareFrame() {
+    return generation_ != 0 && swapchain_.PrepareFrame(canvas_.Pixels(), generation_);
+}
+
+const XrCompositionLayerBaseHeader* HostPickerOverlay::BuildLayer(XrSpace space, const BarGeometry& geom) {
+    quad_ = {XR_TYPE_COMPOSITION_LAYER_QUAD};
+    quad_.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+    quad_.space = space;
+    quad_.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+    quad_.subImage = swapchain_.SubImage();
+    quad_.pose = ToXrPose(geom.pose);
+    quad_.size = {geom.width, geom.height};
+    return reinterpret_cast<const XrCompositionLayerBaseHeader*>(&quad_);
+}

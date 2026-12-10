@@ -32,6 +32,11 @@ constexpr uint8_t kTypeBatchAck = 7;
 constexpr uint8_t kTypeClientCaps = 8;
 constexpr uint8_t kTypeKeyframeReq = 9;
 constexpr uint8_t kTypeScreenList = 10;
+constexpr uint8_t kTypeAudioFrame = 11;
+
+constexpr uint8_t kAudioCodecPcm16Le = 1;
+constexpr size_t kAudioFrameHeaderSize = 8;
+constexpr size_t kMaxAudioFramePcmBytes = 64 * 1024;
 
 constexpr uint8_t kCodecRaw = 0;
 constexpr uint8_t kCodecLz4 = 1;
@@ -161,8 +166,10 @@ public:
     virtual void OnTile(int tileX, int tileY, int width, int height, const uint8_t* bgra, size_t bytes) = 0;
 };
 
-// data は 16 バイト以上。magic / payload_len / codec / screen_id を検証する
-bool ParseHeader(const uint8_t* data, size_t size, PacketHeader* header, std::string* error);
+// data は 16 バイト以上。magic / payload_len / codec / screen_id を検証する。
+// allowNonZeroScreenId が false（既定）なら screen_id != 0 を拒否する
+bool ParseHeader(const uint8_t* data, size_t size, PacketHeader* header, std::string* error,
+                 bool allowNonZeroScreenId = false);
 
 // maxWidth / maxHeight は 0 なら kMaxDimension だけを上限に使う
 bool ParseConfig(const uint8_t* payload, size_t size, int maxWidth, int maxHeight, ScreenConfig* config,
@@ -179,7 +186,8 @@ bool ParseTileHashes(const uint8_t* payload, size_t size, size_t tileCount, std:
                      std::string* error);
 
 // tiles はタイル番号（行優先）。空なら count=0（全画面再送）として組み立てる
-void BuildResendReq(const std::vector<uint32_t>& tiles, int tilesX, std::vector<uint8_t>* packet);
+void BuildResendReq(const std::vector<uint32_t>& tiles, int tilesX, std::vector<uint8_t>* packet,
+                    uint32_t screenId = 0);
 
 // payload は 8 バイトちょうどで、codec は raw。serverTime はサーバーの時計なので、
 // クライアントは解釈せずに返すだけ
@@ -190,7 +198,7 @@ bool ParsePing(const uint8_t* payload, size_t size, uint8_t codec, uint64_t* ser
 void BuildPong(uint64_t serverTimeUs, std::vector<uint8_t>* packet);
 
 // 受信し終えた tile_batch のヘッダの frame_seq を返す batch_ack を組み立てる（流量制御）
-void BuildBatchAck(uint16_t frameSeq, std::vector<uint8_t>* packet);
+void BuildBatchAck(uint16_t frameSeq, std::vector<uint8_t>* packet, uint32_t screenId = 0);
 
 // ヘッダの codec は raw（それ以外は拒否）。width/height は config と一致しなければ拒否する。
 // data は payload の残り 1 バイト以上が必要（0 バイトは拒否）
@@ -198,19 +206,30 @@ bool ParseHevcFrame(const PacketHeader& header, const uint8_t* payload, size_t s
                     const ScreenConfig& config, HevcFrame* out, std::string* error);
 
 // クライアントのデコード能力を通知する client_caps を組み立てる
-void BuildClientCaps(uint32_t flags, std::vector<uint8_t>* packet);
+void BuildClientCaps(uint32_t flags, std::vector<uint8_t>* packet, uint32_t screenId = 0);
 
 // bit1（複数画面を受けられる）と bits 8-15（受けられる最大画面数）を追加して client_caps を組み立てる。
 // maxScreens が 1 以上のときだけ bit1 を立てる（0 以下は複数画面非対応として送る）。255 を超えるぶんは切り詰める
 void BuildClientCaps(uint32_t flags, int maxScreens, std::vector<uint8_t>* packet);
 
 // 次の hevc_frame を IDR にしてほしいという keyframe_req を組み立てる（payload なし）
-void BuildKeyframeReq(std::vector<uint8_t>* packet);
+void BuildKeyframeReq(std::vector<uint8_t>* packet, uint32_t screenId = 0);
 
 // type=10 screen_list を解析する。maxScreens は呼び出し側（クライアント自身）が申告した最大画面数。
 // count は maxScreens 以下、かつ kMaxScreens(3) 以下でなければならない。key_len は kMaxScreenKeyLen(64) 以下。
 // reserved は検査しない
 bool ParseScreenList(const uint8_t* payload, size_t size, int maxScreens,
                      std::vector<ScreenListEntry>* entries, std::string* error);
+
+struct AudioFrameView {
+    uint8_t channels = 0;
+    uint32_t sampleRate = 0;
+    const uint8_t* pcm = nullptr;
+    size_t pcmLen = 0;
+};
+
+// type=11 audio_frame を検証する（screenId==0, codec==raw, PCM16LE, 1..64KiB, チャンネル境界整合）
+bool ParseAudioFrame(const PacketHeader& header, const uint8_t* payload, size_t size,
+                     AudioFrameView* out, std::string* error);
 
 }  // namespace qvdp

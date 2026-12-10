@@ -553,6 +553,30 @@ void TestBatchAckTrackerMixedPacketTypes() {
     assert(tracker.UnackedBytes() == 0);
 }
 
+void TestAudioFrameRoundTrip() {
+    std::vector<uint8_t> pcm(16);
+    for (size_t i = 0; i < pcm.size(); ++i) {
+        pcm[i] = static_cast<uint8_t>(i * 7 + 1);
+    }
+    const std::vector<uint8_t> pkt = BuildAudioFrame(42, 48000, 2, pcm.data(), pcm.size());
+    PacketHeader header;
+    assert(ParseHeader(pkt.data(), pkt.size(), &header));
+    assert(header.type == kTypeAudioFrame);
+    assert(header.codec == kCodecRaw);
+    assert(header.frameSeq == 42);
+    assert(header.screenId == 0);
+
+    AudioFrameInfo info;
+    assert(ParseAudioFrame(pkt.data() + kHeaderSize, header.payloadLen, &info));
+    assert(info.audioCodec == kAudioCodecPcm16Le);
+    assert(info.channels == 2);
+    assert(info.sampleRate == 48000);
+    assert(info.pcm == pcm);
+
+    // チャンネル境界に揃っていないバイト数は拒否
+    assert(!ParseAudioFrame(pkt.data() + kHeaderSize, header.payloadLen - 1, &info));
+}
+
 }  // namespace
 
 int main() {
@@ -574,6 +598,7 @@ int main() {
     TestBatchAckTrackerWrap();
     TestBatchAckTrackerSplitFrame();
     TestBatchAckTrackerMixedPacketTypes();
+    TestAudioFrameRoundTrip();
     std::printf("test_protocol: ok\n");
     return 0;
 }

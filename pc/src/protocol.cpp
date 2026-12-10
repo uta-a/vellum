@@ -450,4 +450,53 @@ bool ParseHevcFrame(const uint8_t* payload, size_t payloadLen, HevcFrameInfo* in
     return true;
 }
 
+std::vector<uint8_t> BuildAudioFrame(uint16_t frameSeq, uint32_t sampleRate, uint8_t channels,
+                                     const uint8_t* pcmData, size_t pcmLen) {
+    assert(pcmData != nullptr || pcmLen == 0);
+    const size_t safeLen = (pcmData != nullptr) ? pcmLen : 0;
+    const size_t cappedLen =
+        std::min<size_t>(safeLen, static_cast<size_t>(kMaxPayloadLen) - kAudioFrameHeaderSize);
+    std::vector<uint8_t> packet;
+    packet.reserve(kHeaderSize + kAudioFrameHeaderSize + cappedLen);
+
+    PacketHeader header;
+    header.type = kTypeAudioFrame;
+    header.codec = kCodecRaw;
+    header.frameSeq = frameSeq;
+    header.payloadLen = static_cast<uint32_t>(kAudioFrameHeaderSize + cappedLen);
+    header.screenId = 0;
+    WriteHeader(packet, header);
+
+    packet.push_back(kAudioCodecPcm16Le);
+    packet.push_back(channels);
+    PutU16(packet, 0);  // reserved
+    PutU32(packet, sampleRate);
+    if (cappedLen > 0) {
+        packet.insert(packet.end(), pcmData, pcmData + cappedLen);
+    }
+    return packet;
+}
+
+bool ParseAudioFrame(const uint8_t* payload, size_t payloadLen, AudioFrameInfo* info) {
+    if (payload == nullptr || info == nullptr || payloadLen <= kAudioFrameHeaderSize) {
+        return false;
+    }
+    const uint8_t codec = payload[0];
+    const uint8_t channels = payload[1];
+    const uint32_t rate = GetU32(payload + 4);
+    if (codec != kAudioCodecPcm16Le || (channels != 1 && channels != 2) || rate < 8000 ||
+        rate > 192000) {
+        return false;
+    }
+    const size_t pcmLen = payloadLen - kAudioFrameHeaderSize;
+    if ((pcmLen % (static_cast<size_t>(channels) * 2)) != 0) {
+        return false;
+    }
+    info->audioCodec = codec;
+    info->channels = channels;
+    info->sampleRate = rate;
+    info->pcm.assign(payload + kAudioFrameHeaderSize, payload + payloadLen);
+    return true;
+}
+
 }  // namespace qvdp

@@ -50,14 +50,19 @@ target_include_directories(vellum_connection_store PUBLIC ${VELLUM_CPP_DIR})
 add_library(vellum_discovery_protocol STATIC ${VELLUM_CPP_DIR}/discovery_protocol.cpp)
 target_include_directories(vellum_discovery_protocol PUBLIC ${VELLUM_CPP_DIR})
 
+# ui_canvas / spatial_ui（Quest 3S 空間 UI v2.0）も GL / OpenXR / Android に依存しない
+add_library(vellum_spatial_ui STATIC ${VELLUM_CPP_DIR}/ui_canvas.cpp ${VELLUM_CPP_DIR}/spatial_ui.cpp)
+target_include_directories(vellum_spatial_ui PUBLIC ${VELLUM_CPP_DIR})
+target_link_libraries(vellum_spatial_ui PUBLIC vellum_net_protocol vellum_screen_layout vellum_discovery_protocol)
+
 enable_testing()
 
 # テストフレームワークは使わない。assert が落ちなければ成功（Release でも assert を有効にする）
 foreach(name test_net_protocol test_display_timing test_video_sync test_status_hud test_screen_layout
-        test_connection_store test_discovery_protocol)
+        test_connection_store test_discovery_protocol test_spatial_ui test_audio_ring)
     add_executable(${name} ${name}.cpp)
     target_link_libraries(${name} PRIVATE vellum_net_protocol vellum_display_timing vellum_video_sync
                           vellum_status_hud vellum_screen_layout vellum_connection_store
-                          vellum_discovery_protocol)
+                          vellum_discovery_protocol vellum_spatial_ui)
     add_test(NAME ${name} COMMAND ${name})
 endforeach()

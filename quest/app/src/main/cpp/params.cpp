@@ -142,6 +142,8 @@ bool ControllerInput::Init(XrInstance instance, XrSession session) {
         !CreateHandAction(instance_, actionSet_, "aim", "Aim", XR_ACTION_TYPE_POSE_INPUT, handPaths_, &aimPose_) ||
         !CreateHandAction(instance_, actionSet_, "trigger", "Trigger", XR_ACTION_TYPE_FLOAT_INPUT, handPaths_,
                           &trigger_) ||
+        !CreateHandAction(instance_, actionSet_, "squeeze", "Squeeze", XR_ACTION_TYPE_FLOAT_INPUT, handPaths_,
+                          &squeeze_) ||
         !CreateHandAction(instance_, actionSet_, "thumbstick_y", "Thumbstick Y", XR_ACTION_TYPE_FLOAT_INPUT,
                           handPaths_, &thumbstickY_)) {
         return false;
@@ -153,6 +155,7 @@ bool ControllerInput::Init(XrInstance instance, XrSession session) {
     XrPath xClick = XR_NULL_PATH;
     XrPath aimPaths[2] = {XR_NULL_PATH, XR_NULL_PATH};
     XrPath triggerPaths[2] = {XR_NULL_PATH, XR_NULL_PATH};
+    XrPath squeezePaths[2] = {XR_NULL_PATH, XR_NULL_PATH};
     XrPath stickPaths[2] = {XR_NULL_PATH, XR_NULL_PATH};
     if (!XrCheck(instance_, xrStringToPath(instance_, "/interaction_profiles/oculus/touch_controller", &profile),
                  "xrStringToPath") ||
@@ -166,6 +169,8 @@ bool ControllerInput::Init(XrInstance instance, XrSession session) {
         !ToPath(instance_, "/user/hand/right/input/aim/pose", &aimPaths[1]) ||
         !ToPath(instance_, "/user/hand/left/input/trigger/value", &triggerPaths[0]) ||
         !ToPath(instance_, "/user/hand/right/input/trigger/value", &triggerPaths[1]) ||
+        !ToPath(instance_, "/user/hand/left/input/squeeze/value", &squeezePaths[0]) ||
+        !ToPath(instance_, "/user/hand/right/input/squeeze/value", &squeezePaths[1]) ||
         !ToPath(instance_, "/user/hand/left/input/thumbstick/y", &stickPaths[0]) ||
         !ToPath(instance_, "/user/hand/right/input/thumbstick/y", &stickPaths[1])) {
         return false;
@@ -179,6 +184,8 @@ bool ControllerInput::Init(XrInstance instance, XrSession session) {
         {aimPose_, aimPaths[1]},
         {trigger_, triggerPaths[0]},
         {trigger_, triggerPaths[1]},
+        {squeeze_, squeezePaths[0]},
+        {squeeze_, squeezePaths[1]},
         {thumbstickY_, stickPaths[0]},
         {thumbstickY_, stickPaths[1]},
     };
@@ -227,6 +234,7 @@ void ControllerInput::Shutdown() {
         recenter_ = XR_NULL_HANDLE;
         aimPose_ = XR_NULL_HANDLE;
         trigger_ = XR_NULL_HANDLE;
+        squeeze_ = XR_NULL_HANDLE;
         thumbstickY_ = XR_NULL_HANDLE;
     }
     synced_ = false;
@@ -297,6 +305,7 @@ void ControllerInput::ReadHands(XrSpace space, XrTime time, HandInput hands[2]) 
         hands[i].aim.orientation = {pose.orientation.x, pose.orientation.y, pose.orientation.z, pose.orientation.w};
         hands[i].aim.position = {pose.position.x, pose.position.y, pose.position.z};
         hands[i].trigger = ReadFloat(trigger_, handPaths_[i]);
+        hands[i].squeeze = ReadFloat(squeeze_, handPaths_[i]);
         hands[i].stickY = ReadFloat(thumbstickY_, handPaths_[i]);
     }
 }

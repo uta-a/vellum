@@ -50,7 +50,7 @@ struct ScreenLayout {
     // roll は持たない（常に水平）
     Posef pose;
     float distance = 20.0f;  // 視聴者から画面中心までの距離（m）
-    float angleDeg = 70.0f;  // 見た目の幅（度）。アーク長 W = distance * angle
+    float angleDeg = 80.0f;  // 見た目の幅（度）。アーク長 W = distance * angle
     float curve = 1.0f;      // 丸まり具合 0（平面）〜 1（視聴者中心のシリンダー）
     bool sharpen = true;     // XR_COMPOSITION_LAYER_SETTINGS_NORMAL_SHARPENING_BIT_FB
 };
@@ -153,11 +153,28 @@ Posef GrabbedScreenPose(const GrabState& grab, const Posef& controller);
 // 結果の頭からの距離が [kMinDistance, kMaxDistance] を出る方向には動かさない
 void PushGrab(GrabState* grab, const Posef& controller, const Vec3f& head, float meters);
 
+// 両手操作（Immersed 風のピンチズーム＆移動）用の状態
+struct TwoHandGrabState {
+    GrabState midGrab;
+    float startHandDist = 0.08f;
+    float startAngleDeg = 80.0f;
+};
+
+// 両手の aim pose から中点位置＋平均前方向きの仮想ポーズを作る（roll なし）
+Posef MakeMidHandPose(const Posef& hand0, const Posef& hand1);
+// 両手つかみ開始時の状態を記録する
+TwoHandGrabState BeginTwoHandGrab(const Posef& hand0, const Posef& hand1, const ScreenLayout& layout);
+// 両手の移動で画面を動かし、両手の距離比で画面幅（angleDeg）をズームする。
+// pushMeters != 0 のときは中点レイ方向へ奥行きも押し引きする
+void UpdateTwoHandGrab(TwoHandGrabState* state, const Posef& hand0, const Posef& hand1,
+                       const Vec3f& head, float pushMeters, ScreenLayout* layout);
+
 // 片手ぶんの入力（0: 左, 1: 右）
 struct HandInput {
     bool active = false;  // aim pose が有効
     Posef aim;
     float trigger = 0.0f;  // 0〜1
+    float squeeze = 0.0f;  // 0〜1（グリップ）
     float stickY = 0.0f;   // 親指スティックの前後（前が正）
 };
 

@@ -57,7 +57,7 @@ public:
     // videoDecoder が非 null なら、その出力（OES テクスチャ）を drain し、新しい動画フレームが
     // 取り込めたら以降は config が変わるまで動画表示に固定する（tile_batch の適用はしなくなる）。
     // nullptr なら常にタイル表示（デコーダ未準備・debug.vellum.video=0 など）
-    bool PrepareNetFrame(NetClient* net, VideoDecoder* videoDecoder, bool srgb);
+    bool PrepareNetFrame(NetClient* net, VideoDecoder* videoDecoder, bool srgb, uint32_t screenId = 0);
 
     // debug.vellum.probe=x,y の反映。空・不正な値なら無効（何もしない）にする
     void SetProbe(const std::string& spec);
@@ -109,8 +109,8 @@ private:
     // videoDecoder の出力をすべて drain し、新しいフレームを取り込めたら true
     // （GetTransformMatrix / OesTexture は最後に取り込んだフレームのものになる）。
     // デコーダがエラーを返したら Reset して net にも伝える（IDR 待ち・keyframe_req は net 側の責務）
-    bool DrainVideoDecoder(NetClient* net, VideoDecoder* videoDecoder, int64_t* receivedMicros,
-                           int64_t* decodeMicros);
+    bool DrainVideoDecoder(NetClient* net, VideoDecoder* videoDecoder, uint32_t screenId,
+                           int64_t* receivedMicros, int64_t* decodeMicros);
     // OES テクスチャを acquire 済みの index 番目のスワップチェーンイメージへ描く
     bool DrawVideoFrame(VideoDecoder* videoDecoder, uint32_t index);
     // debug.vellum.probe が有効なら、1 秒に 1 回 index 番目のイメージの 1 画素を glReadPixels でログに出す
