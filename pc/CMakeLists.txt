@@ -21,12 +21,7 @@ if(MSVC)
     add_compile_options(/utf-8)
 endif()
 
-# LZ4 は FetchContent ではなく lib/lz4.{c,h} を third_party に置く（v1.10.0）。
-# 理由:
-#   - lz4 本家の CMake は build/cmake 以下にあり、FetchContent では SOURCE_SUBDIR の指定と
-#     古い cmake_minimum_required の扱いが必要になる。必要なのは lz4.c と lz4.h の 2 ファイルだけ
-#   - 既に stb_image.h を third_party に直接置いており（quest 側も同じ）、構成をそろえる
-#   - ネットワークなしでビルドでき、Quest 側に同じソースを持ち込むときもバージョンがずれない
+# LZ4 v1.10.0（third_party/lz4/lz4.{c,h} を直接ビルド）
 add_library(lz4 STATIC third_party/lz4/lz4.c)
 target_include_directories(lz4 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 
@@ -37,19 +32,24 @@ else()
     set(VELLUM_WARNINGS -Wall -Wextra)
 endif()
 
-# プロトコルとタイル処理。テストからも使うので静的ライブラリに分けておく
-add_library(vellum_core STATIC
-    src/protocol.cpp
-    src/tiles.cpp
-    src/encoder.cpp
-    src/address.cpp
-    src/annexb.cpp
-    src/video_session.cpp
-    src/discovery.cpp
-    src/multi_screen.cpp)
-target_include_directories(vellum_core PUBLIC
+set(VELLUM_PC_INCLUDE_DIRS
     ${CMAKE_CURRENT_SOURCE_DIR}
-    ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/core
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/ipc
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/server)
+
+# プロトコル・タイル・Annex-B・動画セッション管理（OS 非依存コア）
+add_library(vellum_core STATIC
+    src/core/protocol.cpp
+    src/core/tiles.cpp
+    src/core/encoder.cpp
+    src/core/address.cpp
+    src/core/annexb.cpp
+    src/core/video_session.cpp
+    src/core/discovery.cpp
+    src/core/multi_screen.cpp)
+target_include_directories(vellum_core PUBLIC ${VELLUM_PC_INCLUDE_DIRS})
 target_link_libraries(vellum_core PUBLIC lz4)
 target_compile_options(vellum_core PRIVATE ${VELLUM_WARNINGS})
 
@@ -57,12 +57,12 @@ target_compile_options(vellum_core PRIVATE ${VELLUM_WARNINGS})
 if(WIN32)
     add_library(video_encoder STATIC src/platform/win/video_encoder_amf.cpp)
     target_include_directories(video_encoder PUBLIC
-        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${VELLUM_PC_INCLUDE_DIRS}
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party/amf/amf/public/include)
     target_link_libraries(video_encoder PUBLIC vellum_core d3d11 dxgi)
 elseif(APPLE)
     add_library(video_encoder STATIC src/platform/mac/video_encoder_vt.mm)
-    target_include_directories(video_encoder PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_include_directories(video_encoder PUBLIC ${VELLUM_PC_INCLUDE_DIRS})
     target_compile_options(video_encoder PRIVATE -fobjc-arc)
     target_link_libraries(video_encoder PUBLIC
         vellum_core
@@ -74,16 +74,15 @@ elseif(APPLE)
 endif()
 target_compile_options(video_encoder PRIVATE ${VELLUM_WARNINGS})
 
-# サーバー本体（待ち受け〜RunSession のループ）。vellum-server（CLI / IPC）と GUI の両方から使う。
-# OS 固有のソケット・タイマー・キャプチャ・音声は src/platform/<os>/ に閉じる
+# サーバー本体・IPC・OS 固有実装（Windows / macOS）
 set(SERVER_RUNNER_SOURCES
-    src/server_runner.cpp
-    src/session_screen.cpp
-    src/server.cpp
-    src/frame_source.cpp
-    src/discovery_responder.cpp
-    src/ipc_protocol.cpp
-    src/ipc_server.cpp)
+    src/server/server_runner.cpp
+    src/server/session_screen.cpp
+    src/server/server.cpp
+    src/server/frame_source.cpp
+    src/server/discovery_responder.cpp
+    src/ipc/ipc_protocol.cpp
+    src/ipc/ipc_server.cpp)
 if(WIN32)
     list(APPEND SERVER_RUNNER_SOURCES
         src/platform/win/net_socket_win.cpp
@@ -98,7 +97,7 @@ elseif(APPLE)
         src/platform/mac/audio_source_mac.mm)
 endif()
 add_library(server_runner STATIC ${SERVER_RUNNER_SOURCES})
-target_include_directories(server_runner PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_include_directories(server_runner PUBLIC ${VELLUM_PC_INCLUDE_DIRS})
 target_link_libraries(server_runner PUBLIC vellum_core video_encoder)
 if(WIN32)
     target_link_libraries(server_runner PUBLIC ws2_32 d3d11 dxgi windowsapp winmm ole32)
@@ -124,10 +123,6 @@ target_compile_options(server_runner PRIVATE ${VELLUM_WARNINGS})
 add_executable(vellum-server src/main.cpp)
 target_link_libraries(vellum-server PRIVATE server_runner)
 target_compile_options(vellum-server PRIVATE ${VELLUM_WARNINGS})
-
-# gui_core（設定ファイル・adb 出力の解析。OS 非依存）はテストから使うので、
-# tests より先に add_subdirectory して gui_core ターゲットを用意しておく
-add_subdirectory(gui)
 
 enable_testing()
 add_subdirectory(tests)

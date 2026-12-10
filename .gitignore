@@ -9,12 +9,6 @@ local.properties
 .idea/
 *.iml
 
-# tools
-tools/out/
-tools/input/
-.venv/
-__pycache__/
-
 # OS
 Thumbs.db
 .DS_Store

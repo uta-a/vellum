@@ -1,4 +1,0 @@
-#include <winresrc.h>
-
-// コモンコントロール v6 と PerMonitorV2 DPI 対応のマニフェスト。exe に埋め込む
-1 RT_MANIFEST "app.manifest"

@@ -15,28 +15,32 @@ find_package(OpenXR REQUIRED CONFIG)
 
 add_library(vellum SHARED
     main.cpp
-    xr_context.cpp
-    layer_viewer.cpp
-    net_client.cpp
-    net_protocol.cpp
-    display_timing.cpp
-    params.cpp
-    connection_store.cpp
-    discovery_protocol.cpp
-    lan_discovery.cpp
-    status_hud.cpp
-    hud_overlay.cpp
-    screen_layout.cpp
-    screen_ui.cpp
-    ui_canvas.cpp
-    spatial_ui.cpp
-    audio_player.cpp
-    video_decoder.cpp
-    video_sync.cpp
-    # LZ4 r1.10.0 の単一ファイル実装（lib/lz4.c, lib/lz4.h をそのまま取り込んだもの）
+    xr/xr_context.cpp
+    xr/params.cpp
+    net/net_client.cpp
+    net/net_protocol.cpp
+    net/connection_store.cpp
+    net/discovery_protocol.cpp
+    net/lan_discovery.cpp
+    video/layer_viewer.cpp
+    video/display_timing.cpp
+    video/video_decoder.cpp
+    video/video_sync.cpp
+    ui/screen_layout.cpp
+    ui/screen_ui.cpp
+    ui/ui_canvas.cpp
+    ui/spatial_ui.cpp
+    audio/audio_player.cpp
+    # LZ4 r1.10.0 の単一ファイル実装
     third_party/lz4.c)
 
-target_include_directories(vellum PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_include_directories(vellum PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/xr
+    ${CMAKE_CURRENT_SOURCE_DIR}/net
+    ${CMAKE_CURRENT_SOURCE_DIR}/video
+    ${CMAKE_CURRENT_SOURCE_DIR}/ui
+    ${CMAKE_CURRENT_SOURCE_DIR}/audio)
 
 # ANativeActivity_onCreate はグルー側で定義され、どこからも参照されないため
 # 明示的に未定義シンボルとして残さないとリンカに捨てられる
@@ -50,8 +54,5 @@ target_link_libraries(vellum PRIVATE
     GLESv3
     android
     log
-    # video_decoder.cpp の AMediaCodec / AMediaFormat（NDK MediaCodec）用。
-    # ANativeWindow_fromSurface と ASurfaceTexture_* は libandroid.so 側にあるので android で足りる
     mediandk
-    # audio_player.cpp の低遅延 AAudio 再生用（API 26+、Quest 3S は API 32+）
     aaudio)

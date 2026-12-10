@@ -20,7 +20,6 @@
 #include "screen_layout.h"
 #include "screen_ui.h"
 #include "spatial_ui.h"
-#include "status_hud.h"
 #include "video_decoder.h"
 #include "xr_context.h"
 

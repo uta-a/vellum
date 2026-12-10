@@ -18,14 +18,7 @@ target_link_libraries(test_ipc_protocol PRIVATE server_runner)
 target_compile_options(test_ipc_protocol PRIVATE ${VELLUM_WARNINGS})
 add_test(NAME test_ipc_protocol COMMAND test_ipc_protocol)
 
-# vellum（GUI）の OS 非依存ロジック（設定ファイル・adb 出力の解析・Quest 選択）
-add_executable(test_gui_core test_gui_core.cpp)
-target_link_libraries(test_gui_core PRIVATE gui_core)
-add_test(NAME test_gui_core COMMAND test_gui_core)
-
-# AMF ランタイム（amfrt64.dll）が無い・初期化できない環境では 77 を返して終了する。
-# CTest にはその戻り値を SKIP として扱わせる（AMD の GPU・ドライバがない CI やマシンでも
-# ビルドは通り、実機（RX 7800 XT 等）だけ実際にエンコードして確認できる）
+# ハードウェア HEVC エンコーダが利用できない環境（CI 等）では 77 (SKIP) を返す
 add_executable(test_video_encoder test_video_encoder.cpp)
 target_link_libraries(test_video_encoder PRIVATE video_encoder)
 add_test(NAME test_video_encoder COMMAND test_video_encoder)

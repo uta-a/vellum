@@ -7,9 +7,8 @@
 #include "spatial_ui.h"
 #include "xr_context.h"
 
-// 画面操作 UI（docs/tasks.md フェーズ 8）の表示。操作バーとカーソルを、それぞれ小さな quad レイヤーとして出す。
-// 判定・配置の計算は screen_layout.{h,cpp}、ここは CPU でのラスタライズとスワップチェーンへのアップロードだけ。
-// EGL コンテキストが current のスレッド（android_main）から使うこと
+// 画面操作 UI（Vellum 2.0 空間 UI）の表示。フローティングドック・ホスト選択カード・カーソルを
+// quad レイヤーとして出す。EGL コンテキストが current のスレッド（android_main）から使うこと
 
 inline XrPosef ToXrPose(const Posef& pose) {
     XrPosef result{};
@@ -25,7 +24,7 @@ inline Posef FromXrPose(const XrPosef& pose) {
     return result;
 }
 
-// 内容が変わったときだけアップロードする GL_RGBA8 のスワップチェーン（hud_overlay.cpp と同じ考え方）
+// 内容が変わったときだけアップロードする GL_RGBA8 のスワップチェーン
 class OverlaySwapchain {
 public:
     // 作成に失敗しても致命的にはせず、以降 Valid/PrepareFrame は false を返す
@@ -49,39 +48,7 @@ private:
     std::vector<uint64_t> imageGeneration_;
 };
 
-// 画面の上に出す操作バー（スライドバー 3 本とシャープニングのスイッチ）
-class ControlBarOverlay {
-public:
-    void Init(XrSession session);
-    void Shutdown();
-
-    // 表示する値。表示上の値（丸めた値とつまみの位置）が前回と変わっていれば描き直す
-    void SetContent(const ScreenLayout& layout, BarControl active, BarControl hovered);
-    bool PrepareFrame();
-    const XrCompositionLayerBaseHeader* BuildLayer(XrSpace space, const BarGeometry& bar);
-
-private:
-    struct Content {
-        int curve100 = -1;
-        int angle = -1;
-        int distance10 = -1;
-        int sharpen = -1;
-        int knob[3] = {-1, -1, -1};
-        int active = -2;
-        int hovered = -2;
-        bool operator==(const Content& other) const;
-    };
-
-    void Render();
-
-    OverlaySwapchain swapchain_;
-    Content content_;
-    uint64_t generation_ = 0;
-    std::vector<uint8_t> pixels_;
-    XrCompositionLayerQuad quad_{XR_TYPE_COMPOSITION_LAYER_QUAD};
-};
-
-// 画面の下に出す統合フローティングドック（vellum 2.0 空間 UI）
+// 画面の下に出す統合フローティングドック（Vellum 2.0 空間 UI）
 class SpatialDockOverlay {
 public:
     void Init(XrSession session);
