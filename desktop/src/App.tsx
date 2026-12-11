@@ -4,7 +4,6 @@ import {
   ChevronRight,
   Copy,
   Headphones,
-  Monitor,
   Moon,
   Play,
   RefreshCw,
@@ -59,7 +58,19 @@ function detectPreset(videoMode: boolean, bitrate: number): QualityPresetId {
 
 function shortMonitorName(m: MonitorInfo): string {
   const cleaned = m.deviceName.replace(/^\\\\\.\\/, "");
-  return m.primary ? `${cleaned} (主)` : cleaned;
+  return m.primary ? `${cleaned}（主）` : cleaned;
+}
+
+function previewBoxSize(width: number, height: number): { width: number; height: number } {
+  const safeW = Math.max(1, width);
+  const safeH = Math.max(1, height);
+  const maxW = 92;
+  const maxH = 56;
+  const scale = Math.min(maxW / safeW, maxH / safeH);
+  return {
+    width: Math.max(36, Math.round(safeW * scale)),
+    height: Math.max(32, Math.round(safeH * scale)),
+  };
 }
 
 export function App() {
@@ -77,6 +88,11 @@ export function App() {
   const [portDraft, setPortDraft] = useState("9631");
   const [banner, setBanner] = useState<{ kind: "error" | "info"; text: string } | null>(null);
   const logIdRef = useRef(1);
+  const headerRef = useRef<HTMLElement | null>(null);
+  const mainRef = useRef<HTMLElement | null>(null);
+  const settingsBtnRef = useRef<HTMLButtonElement | null>(null);
+  const closeSettingsBtnRef = useRef<HTMLButtonElement | null>(null);
+  const wasSettingsOpenRef = useRef(false);
 
   const appendLog = useCallback((level: "info" | "error" | "warn", line: string) => {
     if (!line.trim()) return;
@@ -185,6 +201,28 @@ export function App() {
   useEffect(() => {
     document.documentElement.dataset.theme = settings.theme;
   }, [settings.theme]);
+
+  useEffect(() => {
+    if (headerRef.current) headerRef.current.inert = settingsOpen;
+    if (mainRef.current) mainRef.current.inert = settingsOpen;
+
+    if (settingsOpen) {
+      wasSettingsOpenRef.current = true;
+      closeSettingsBtnRef.current?.focus();
+    } else if (wasSettingsOpenRef.current) {
+      wasSettingsOpenRef.current = false;
+      settingsBtnRef.current?.focus();
+    }
+
+    if (!settingsOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setSettingsOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [settingsOpen]);
 
   useEffect(() => {
     if (!settingsLoaded) return;
@@ -361,10 +399,10 @@ export function App() {
 
   return (
     <div className="app-shell">
-      <header className="topbar">
+      <header className="topbar" ref={headerRef}>
         <div className="brand">
           <div className="brand-mark" aria-hidden="true">
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
               <path
                 d="M3.5 7.5C8.5 5.2 15.5 5.2 20.5 7.5V16.5C15.5 14.4 8.5 14.4 3.5 16.5V7.5Z"
                 stroke="currentColor"
@@ -373,14 +411,14 @@ export function App() {
               />
               <path
                 d="M7.5 11.2H16.5"
-                stroke="var(--accent)"
+                stroke="var(--color-accent)"
                 strokeWidth="1.8"
                 strokeLinecap="round"
               />
             </svg>
           </div>
           <span className="brand-name">Vellum</span>
-          <span className="host-badge">
+          <span className="host-meta">
             {hostInfo.os === "macos" ? "macOS" : "Windows"}
             {hostInfo.host ? ` / ${hostInfo.host}` : ""}
           </span>
@@ -388,51 +426,66 @@ export function App() {
 
         <div className="topbar-actions">
           <button
+            type="button"
             className="icon-btn"
+            aria-label="テーマを切り替え"
             title="テーマを切り替え"
             onClick={() =>
               setSettings((p) => ({ ...p, theme: p.theme === "dark" ? "light" : "dark" }))
             }
           >
-            {settings.theme === "dark" ? <Sun size={15} /> : <Moon size={15} />}
+            {settings.theme === "dark" ? (
+              <Sun size={15} aria-hidden="true" />
+            ) : (
+              <Moon size={15} aria-hidden="true" />
+            )}
           </button>
           <button
+            ref={settingsBtnRef}
+            type="button"
             className="icon-btn"
+            aria-label="詳細設定"
             title="詳細設定"
             onClick={() => setSettingsOpen(true)}
           >
-            <Settings size={15} />
+            <Settings size={15} aria-hidden="true" />
           </button>
         </div>
       </header>
 
-      <main className="main-body">
+      <main className="main-body" ref={mainRef}>
         {/* 1. Connection Stage */}
         <section className="stage">
           <div className="stage-top">
             <div className="status-group">
-              <span className={`status-dot ${statusKind}`} />
+              <span className={`status-dot ${statusKind}`} aria-hidden="true" />
               <div>
                 <h1 className="status-heading">{statusHeading}</h1>
                 <p className="status-sub">{statusSub}</p>
               </div>
             </div>
-            <span className={`transport-pill ${stats.connected ? "active" : ""}`}>
+            <span className={`transport-tag ${stats.connected ? "active" : ""}`}>
               {settings.connectionMode === "usb" ? "USB" : "Wi-Fi"}
             </span>
           </div>
 
           <div className="action-row">
             <button
+              type="button"
               className={`btn-primary ${stats.running ? "stop" : ""}`}
               disabled={busy || monitors.length === 0}
               onClick={handleStartStop}
             >
-              {stats.running ? <Square size={14} /> : <Play size={14} />}
+              {stats.running ? (
+                <Square size={14} aria-hidden="true" />
+              ) : (
+                <Play size={14} aria-hidden="true" />
+              )}
               {stats.running ? "配信を停止" : "配信を開始"}
             </button>
             <button
-              className="btn-secondary"
+              type="button"
+              className="btn-line"
               disabled={questBusy}
               onClick={handleQuestConnect}
               title="adb 経由で Quest 3S の Vellum を起動して接続"
@@ -442,49 +495,49 @@ export function App() {
           </div>
 
           {stats.running && (
-            <div className="telemetry-grid">
+            <div className="telemetry-strip ticks" role="status" aria-live="polite">
               <div className="metric-cell">
                 <span className="metric-label">FPS</span>
-                <span className="metric-value">
-                  {stats.connected ? stats.fps.toFixed(0) : "—"}
+                <span className="metric-value num">
+                  {stats.connected ? stats.fps.toFixed(0) : "-"}
                 </span>
               </div>
               <div className="metric-cell">
                 <span className="metric-label">遅延</span>
-                <span className="metric-value">
+                <span className="metric-value num">
                   {stats.totalLatencyMs >= 0 ? (
                     <>
                       {stats.totalLatencyMs.toFixed(1)}
                       <span className="metric-unit">ms</span>
                     </>
                   ) : (
-                    "—"
+                    "-"
                   )}
                 </span>
               </div>
               <div className="metric-cell">
                 <span className="metric-label">帯域</span>
-                <span className="metric-value">
+                <span className="metric-value num">
                   {stats.connected ? (
                     <>
                       {mbps.toFixed(1)}
                       <span className="metric-unit">Mbps</span>
                     </>
                   ) : (
-                    "—"
+                    "-"
                   )}
                 </span>
               </div>
               <div className="metric-cell">
                 <span className="metric-label">RTT</span>
-                <span className="metric-value">
+                <span className="metric-value num">
                   {stats.rttMs >= 0 ? (
                     <>
                       {stats.rttMs.toFixed(1)}
                       <span className="metric-unit">ms</span>
                     </>
                   ) : (
-                    "—"
+                    "-"
                   )}
                 </span>
               </div>
@@ -492,67 +545,109 @@ export function App() {
           )}
 
           {banner && (
-            <div className={`notice-banner ${banner.kind}`}>
+            <div className={`notice-banner ${banner.kind}`} role="status">
               <span>{banner.text}</span>
-              <button className="icon-btn" onClick={() => setBanner(null)} aria-label="閉じる">
-                <X size={13} />
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={() => setBanner(null)}
+                aria-label="閉じる"
+              >
+                <X size={13} aria-hidden="true" />
               </button>
             </div>
           )}
         </section>
 
-        {/* 2. Displays */}
+        {/* 2. Spatial Display Stage + Ruled Display List */}
         <section className="section">
           <div className="section-header">
-            <span className="section-title">配信するディスプレイ</span>
-            <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-              <span className="section-meta">
+            <h2 className="section-title">配信するディスプレイ</h2>
+            <div className="section-aside">
+              <span className="section-meta num">
                 {selectedMonitorIndices.length} / {MAX_SCREENS}
               </span>
-              <button className="icon-btn" onClick={refreshHardware} title="モニタを再検出">
-                <RefreshCw size={13} />
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={refreshHardware}
+                aria-label="モニタを再検出"
+                title="モニタを再検出"
+              >
+                <RefreshCw size={13} aria-hidden="true" />
               </button>
             </div>
           </div>
 
-          <div className="displays-grid">
-            {monitors.map((m) => {
-              const id = m.key || m.deviceName;
-              const order = settings.selectedMonitorKeys.indexOf(id);
-              const selected = order >= 0;
-              return (
-                <button
-                  key={id}
-                  className={`display-tile ${selected ? "selected" : ""}`}
-                  onClick={() => toggleMonitor(m)}
-                  disabled={stats.running}
-                  title={
-                    stats.running
-                      ? "配信停止後にディスプレイ構成を変更できます"
-                      : `${m.deviceName} (${m.width}x${m.height})`
-                  }
-                >
-                  <div className="display-screen-frame">
-                    <Monitor size={18} strokeWidth={1.6} />
-                    {selected && <span className="order-badge">{order + 1}</span>}
-                  </div>
-                  <div>
-                    <div className="display-name">{shortMonitorName(m)}</div>
-                    <div className="display-res">
-                      {m.width}×{m.height}
-                    </div>
-                  </div>
-                </button>
-              );
-            })}
+          <div className="monitor-stage ticks">
+            {monitors.length === 0 ? (
+              <span className="stage-empty">ディスプレイを検出できません</span>
+            ) : (
+              monitors.map((m) => {
+                const id = m.key || m.deviceName;
+                const order = settings.selectedMonitorKeys.indexOf(id);
+                const selected = order >= 0;
+                const box = previewBoxSize(m.width, m.height);
+                return (
+                  <button
+                    key={id}
+                    type="button"
+                    tabIndex={-1}
+                    className={`monitor-outline ${selected ? "selected" : ""}`}
+                    style={{ width: box.width, height: box.height }}
+                    onClick={() => toggleMonitor(m)}
+                    disabled={stats.running}
+                    aria-pressed={selected}
+                    title={
+                      stats.running
+                        ? "配信停止後にディスプレイ構成を変更できます"
+                        : `${m.deviceName} (${m.width}×${m.height})`
+                    }
+                  >
+                    <span className="monitor-order">{selected ? order + 1 : "-"}</span>
+                    <span className="monitor-ratio">
+                      {m.width >= m.height ? "横" : "縦"}
+                    </span>
+                  </button>
+                );
+              })
+            )}
           </div>
+
+          {monitors.length > 0 && (
+            <div className="ruled-list">
+              {monitors.map((m) => {
+                const id = m.key || m.deviceName;
+                const order = settings.selectedMonitorKeys.indexOf(id);
+                const selected = order >= 0;
+                return (
+                  <button
+                    key={`row-${id}`}
+                    type="button"
+                    className={`monitor-row ${selected ? "selected" : ""}`}
+                    onClick={() => toggleMonitor(m)}
+                    disabled={stats.running}
+                    aria-pressed={selected}
+                  >
+                    <span className="monitor-row-left">
+                      <span className="row-indicator">{selected ? order + 1 : "-"}</span>
+                      <span className="monitor-row-name">{shortMonitorName(m)}</span>
+                    </span>
+                    <span className="monitor-row-res">
+                      {m.width}×{m.height}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
         </section>
 
         {/* 3. Quality, Transport & Audio */}
         <section className="section">
           <div className="section-header">
-            <span className="section-title">画質プリセット</span>
-            <span className="section-meta">
+            <h2 className="section-title">画質プリセット</h2>
+            <span className="section-meta num">
               {settings.videoMode ? `HEVC ${settings.videoBitrateMbps} Mbps` : "LZ4 可逆"}
             </span>
           </div>
@@ -568,7 +663,9 @@ export function App() {
             ).map(([id, label]) => (
               <button
                 key={id}
+                type="button"
                 className={`seg-btn ${activePreset === id ? "active" : ""}`}
+                aria-pressed={activePreset === id}
                 onClick={() => applyPreset(id)}
                 disabled={stats.running}
               >
@@ -579,26 +676,30 @@ export function App() {
 
           <div className="control-row">
             <div className="control-label">
-              <strong>接続経路</strong>
-              <span>USB は低遅延・高帯域、Wi-Fi は LAN 自動探索対応</span>
+              <span className="control-title">接続経路</span>
+              <span className="control-desc">USB は低遅延・高帯域、Wi-Fi は LAN 自動探索対応</span>
             </div>
           </div>
 
-          <div className="segmented two-col" style={{ marginTop: 8 }}>
+          <div className="segmented two-col">
             <button
+              type="button"
               className={`seg-btn ${settings.connectionMode === "usb" ? "active" : ""}`}
+              aria-pressed={settings.connectionMode === "usb"}
               onClick={() => setSettings((p) => ({ ...p, connectionMode: "usb" }))}
               disabled={stats.running}
             >
-              <Usb size={13} style={{ verticalAlign: "-2px", marginRight: 5 }} />
+              <Usb size={13} aria-hidden="true" />
               USB
             </button>
             <button
+              type="button"
               className={`seg-btn ${settings.connectionMode === "wifi" ? "active" : ""}`}
+              aria-pressed={settings.connectionMode === "wifi"}
               onClick={() => setSettings((p) => ({ ...p, connectionMode: "wifi" }))}
               disabled={stats.running}
             >
-              <Wifi size={13} style={{ verticalAlign: "-2px", marginRight: 5 }} />
+              <Wifi size={13} aria-hidden="true" />
               Wi-Fi
             </button>
           </div>
@@ -606,6 +707,7 @@ export function App() {
           {settings.connectionMode === "wifi" && (
             <select
               className="field-select"
+              aria-label="Wi-Fi 待ち受けアドレス"
               value={settings.wifiBindAddress}
               disabled={stats.running}
               onChange={(e) => setSettings((p) => ({ ...p, wifiBindAddress: e.target.value }))}
@@ -623,14 +725,16 @@ export function App() {
 
           <div className="control-row">
             <div className="control-label">
-              <strong>
-                <Headphones size={13} style={{ verticalAlign: "-2px", marginRight: 5 }} />
-                音声転送（PC → Quest）
-              </strong>
-              <span>システム音声を 48kHz 低遅延で Quest へ送信</span>
+              <span className="control-title">
+                <Headphones size={13} aria-hidden="true" />
+                音声転送（PC / Quest）
+              </span>
+              <span className="control-desc">システム音声を 48kHz 低遅延で Quest へ送信</span>
             </div>
             <button
+              type="button"
               role="switch"
+              aria-label="音声転送の切り替え"
               aria-checked={settings.audioEnabled}
               className={`switch ${settings.audioEnabled ? "on" : ""}`}
               onClick={() => setSettings((p) => ({ ...p, audioEnabled: !p.audioEnabled }))}
@@ -641,15 +745,26 @@ export function App() {
           </div>
         </section>
 
-        {/* 4. Diagnostics Drawer */}
-        <div>
-          <button className="drawer-toggle" onClick={() => setDrawerOpen((v) => !v)}>
-            <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-              {drawerOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+        {/* 4. Diagnostics Disclosure */}
+        <section className="drawer-section">
+          <button
+            type="button"
+            className="drawer-toggle"
+            aria-expanded={drawerOpen}
+            onClick={() => setDrawerOpen((v) => !v)}
+          >
+            <span className="drawer-label">
+              {drawerOpen ? (
+                <ChevronDown size={14} aria-hidden="true" />
+              ) : (
+                <ChevronRight size={14} aria-hidden="true" />
+              )}
               診断・ログ
             </span>
-            <span className="section-meta">
-              {stats.encodeLatencyMs >= 0 ? `enc ${stats.encodeLatencyMs.toFixed(1)}ms` : `${logs.length} 件`}
+            <span className="section-meta num">
+              {stats.encodeLatencyMs >= 0
+                ? `enc ${stats.encodeLatencyMs.toFixed(1)} ms`
+                : `${logs.length} 件`}
             </span>
           </button>
 
@@ -668,38 +783,53 @@ export function App() {
                 )}
               </div>
               <div className="drawer-actions">
-                <button className="text-btn" onClick={handleQuestDisconnect} disabled={questBusy}>
+                <button
+                  type="button"
+                  className="text-btn"
+                  onClick={handleQuestDisconnect}
+                  disabled={questBusy}
+                >
                   adb reverse 解除
                 </button>
-                <button className="text-btn" onClick={() => setLogs([])}>
-                  <Trash2 size={12} />
+                <button type="button" className="text-btn" onClick={() => setLogs([])}>
+                  <Trash2 size={12} aria-hidden="true" />
                   消去
                 </button>
-                <button className="text-btn" onClick={copyDiagnostics}>
-                  <Copy size={12} />
+                <button type="button" className="text-btn" onClick={copyDiagnostics}>
+                  <Copy size={12} aria-hidden="true" />
                   診断をコピー
                 </button>
               </div>
             </div>
           )}
-        </div>
+        </section>
       </main>
 
       {/* Settings Slide-Over */}
       {settingsOpen && (
-        <div className="settings-overlay">
+        <div className="settings-overlay" role="dialog" aria-modal="true" aria-label="詳細設定">
           <div className="topbar">
-            <span className="brand-name">詳細設定</span>
-            <button className="icon-btn" onClick={() => setSettingsOpen(false)} aria-label="閉じる">
-              <X size={16} />
+            <h2 className="brand-name">詳細設定</h2>
+            <button
+              ref={closeSettingsBtnRef}
+              type="button"
+              className="icon-btn"
+              onClick={() => setSettingsOpen(false)}
+              aria-label="閉じる"
+            >
+              <X size={16} aria-hidden="true" />
             </button>
           </div>
 
           <div className="settings-body">
             <div className="field-group">
-              <label>カスタムビットレート（HEVC）</label>
+              <label className="field-label" htmlFor="bitrate-range">
+                カスタムビットレート（HEVC）
+              </label>
               <div className="range-row">
                 <input
+                  id="bitrate-range"
+                  className="range-input"
                   type="range"
                   min={10}
                   max={250}
@@ -714,17 +844,21 @@ export function App() {
                     }))
                   }
                 />
-                <span className="range-value">{settings.videoBitrateMbps} Mbps</span>
+                <span className="range-value num">{settings.videoBitrateMbps} Mbps</span>
               </div>
             </div>
 
-            <div className="control-row" style={{ marginTop: 0 }}>
+            <div className="control-row bare">
               <div className="control-label">
-                <strong>マウスカーソルを含める</strong>
-                <span>オフにすると画面キャプチャにカーソルを描き込みません</span>
+                <span className="control-title">マウスカーソルを含める</span>
+                <span className="control-desc">
+                  オフにすると画面キャプチャにカーソルを描き込みません
+                </span>
               </div>
               <button
+                type="button"
                 role="switch"
+                aria-label="マウスカーソルを含める"
                 aria-checked={settings.captureCursor}
                 className={`switch ${settings.captureCursor ? "on" : ""}`}
                 disabled={stats.running}
@@ -735,8 +869,11 @@ export function App() {
             </div>
 
             <div className="field-group">
-              <label>QVDP TCP ポート</label>
+              <label className="field-label" htmlFor="port-input">
+                QVDP ポート番号
+              </label>
               <input
+                id="port-input"
                 className="field-input"
                 type="text"
                 inputMode="numeric"
@@ -755,8 +892,11 @@ export function App() {
             </div>
 
             <div className="field-group">
-              <label>adb 実行ファイル（空なら自動検出）</label>
+              <label className="field-label" htmlFor="adb-input">
+                adb 実行ファイル（空なら自動検出）
+              </label>
               <input
+                id="adb-input"
                 className="field-input"
                 type="text"
                 placeholder={hostInfo.os === "macos" ? "/opt/homebrew/bin/adb" : "C:\\ADB\\adb.exe"}

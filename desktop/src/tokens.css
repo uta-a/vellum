@@ -1,0 +1,130 @@
+:root {
+  color-scheme: dark;
+  --space-3xs: 2px;
+  --space-2xs: 4px;
+  --space-xs: 8px;
+  --space-sm: 12px;
+  --space-md: 16px;
+  --space-lg: 24px;
+  --space-xl: 40px;
+  --space-2xl: 64px;
+  --space-3xl: 96px;
+  --space-4xl: 144px;
+
+  --text-xs: 0.75rem;
+  --text-sm: 0.875rem;
+  --text-md: 0.9375rem;
+  --text-lg: 1.125rem;
+  --text-xl: 1.35rem;
+  --text-2xl: 1.625rem;
+  --text-display-s: 1.35rem;
+  --text-display: 1.5rem;
+  --text-section: 0.875rem;
+  --text-title: 1rem;
+  --text-lead: 0.875rem;
+
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-in: cubic-bezier(0.7, 0, 0.84, 0);
+  --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
+  --dur-micro: 120ms;
+  --dur-short: 220ms;
+  --dur-long: 420ms;
+
+  --z-base: 1;
+  --z-raised: 10;
+  --z-dropdown: 100;
+  --z-sticky: 200;
+  --z-sticky-nav: 300;
+  --z-modal: 400;
+  --z-toast: 500;
+  --z-tooltip: 600;
+
+  /* Vantage (steel) dark ground */
+  --color-paper: oklch(13.5% 0.012 235);
+  --color-paper-2: oklch(17% 0.014 235);
+  --color-paper-3: oklch(21% 0.016 235);
+  --color-ink: oklch(95% 0.006 230);
+  --color-ink-2: oklch(82% 0.012 230);
+  --color-muted: oklch(66% 0.016 230);
+  --color-rule: oklch(27% 0.014 235);
+  --color-rule-2: oklch(36% 0.016 235);
+
+  --color-accent: oklch(89% 0.19 126);
+  --color-accent-hi: oklch(93% 0.17 126);
+  --color-accent-ink: oklch(19% 0.04 126);
+  --color-accent-soft: oklch(22% 0.036 126);
+  --color-accent-border: oklch(54% 0.11 126);
+  --color-focus: oklch(89% 0.19 126);
+
+  --color-success: oklch(78% 0.14 142);
+  --color-success-soft: oklch(22% 0.03 142);
+  --color-success-border: oklch(48% 0.09 142);
+  --color-warn: oklch(82% 0.13 82);
+  --color-error: oklch(72% 0.15 27);
+  --color-error-soft: oklch(22% 0.04 27);
+  --color-error-border: oklch(52% 0.11 27);
+
+  --color-disabled-bg: oklch(19% 0.01 235);
+  --color-disabled-ink: oklch(62% 0.01 230);
+  --color-disabled-border: oklch(24% 0.01 235);
+
+  --color-scroll-track: oklch(13.5% 0.012 235);
+  --color-scroll-track-raised: oklch(17% 0.014 235);
+  --color-scroll-thumb: oklch(40% 0.016 235);
+  --color-scroll-thumb-hover: oklch(54% 0.018 232);
+  --color-scroll-thumb-active: oklch(89% 0.19 126);
+
+  --point-lo: oklch(42% 0.04 245);
+  --point-mid: oklch(70% 0.04 232);
+  --point-hi: oklch(96% 0.02 215);
+  --color-slot: oklch(21% 0.016 235);
+
+  --font-display: "Geologica Variable", "Segoe UI Variable", -apple-system, BlinkMacSystemFont, "Hiragino Sans", "Yu Gothic UI", system-ui, sans-serif;
+  --font-body: "Geologica Variable", "Segoe UI Variable", -apple-system, BlinkMacSystemFont, "Hiragino Sans", "Yu Gothic UI", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --radius-card: 4px;
+  --radius-pill: 999px;
+  --rule-hair: 1px;
+  --tick: 10px;
+  --shadow-card: none;
+  --tracking-display: -0.025em;
+  --display-weight: 400;
+}
+
+[data-theme="light"] {
+  color-scheme: light;
+  --color-paper: oklch(96.5% 0.006 235);
+  --color-paper-2: oklch(93% 0.008 235);
+  --color-paper-3: oklch(89% 0.01 235);
+  --color-ink: oklch(18% 0.014 235);
+  --color-ink-2: oklch(34% 0.014 235);
+  --color-muted: oklch(50% 0.016 235);
+  --color-rule: oklch(84% 0.01 235);
+  --color-rule-2: oklch(72% 0.014 235);
+
+  --color-accent: oklch(44% 0.135 132);
+  --color-accent-hi: oklch(38% 0.135 132);
+  --color-accent-ink: oklch(98% 0.006 130);
+  --color-accent-soft: oklch(92% 0.028 132);
+  --color-accent-border: oklch(64% 0.095 132);
+  --color-focus: oklch(44% 0.135 132);
+
+  --color-success: oklch(44% 0.125 145);
+  --color-success-soft: oklch(92% 0.025 145);
+  --color-success-border: oklch(64% 0.085 145);
+  --color-warn: oklch(52% 0.125 76);
+  --color-error: oklch(50% 0.155 27);
+  --color-error-soft: oklch(93% 0.026 27);
+  --color-error-border: oklch(68% 0.1 27);
+
+  --color-disabled-bg: oklch(91% 0.006 235);
+  --color-disabled-ink: oklch(47% 0.012 235);
+  --color-disabled-border: oklch(84% 0.008 235);
+
+  --color-scroll-track: oklch(96.5% 0.006 235);
+  --color-scroll-track-raised: oklch(93% 0.008 235);
+  --color-scroll-thumb: oklch(68% 0.014 235);
+  --color-scroll-thumb-hover: oklch(52% 0.016 235);
+  --color-scroll-thumb-active: oklch(44% 0.135 132);
+}

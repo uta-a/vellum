@@ -10,6 +10,7 @@
     "tauri": "tauri"
   },
   "dependencies": {
+    "@fontsource-variable/geologica": "^5.3.1",
     "@tauri-apps/api": "^2.2.0",
     "lucide-react": "^0.475.0",
     "react": "^19.0.0",

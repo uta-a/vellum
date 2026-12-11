@@ -21,3 +21,4 @@ desktop/src-tauri/gen/
 
 # Editor
 .vscode/
+.hallmark/
