@@ -38,6 +38,10 @@ target_include_directories(vellum_video_sync PUBLIC ${VELLUM_QUEST_INCLUDE_DIRS}
 add_library(vellum_screen_layout STATIC ${VELLUM_CPP_DIR}/ui/screen_layout.cpp)
 target_include_directories(vellum_screen_layout PUBLIC ${VELLUM_QUEST_INCLUDE_DIRS})
 
+add_library(vellum_hand_tracking_logic STATIC ${VELLUM_CPP_DIR}/xr/hand_tracking_logic.cpp)
+target_include_directories(vellum_hand_tracking_logic PUBLIC ${VELLUM_QUEST_INCLUDE_DIRS})
+target_link_libraries(vellum_hand_tracking_logic PUBLIC vellum_screen_layout)
+
 add_library(vellum_connection_store STATIC ${VELLUM_CPP_DIR}/net/connection_store.cpp)
 target_include_directories(vellum_connection_store PUBLIC ${VELLUM_QUEST_INCLUDE_DIRS})
 
@@ -56,13 +60,15 @@ target_link_libraries(vellum_spatial_ui PUBLIC
 enable_testing()
 
 foreach(name test_net_protocol test_display_timing test_video_sync test_screen_layout
-        test_connection_store test_discovery_protocol test_spatial_ui test_audio_ring)
+        test_connection_store test_discovery_protocol test_spatial_ui test_audio_ring
+        test_hand_tracking)
     add_executable(${name} ${name}.cpp)
     target_link_libraries(${name} PRIVATE
         vellum_net_protocol
         vellum_display_timing
         vellum_video_sync
         vellum_screen_layout
+        vellum_hand_tracking_logic
         vellum_connection_store
         vellum_discovery_protocol
         vellum_spatial_ui)

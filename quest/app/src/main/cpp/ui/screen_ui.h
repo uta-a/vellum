@@ -87,17 +87,21 @@ private:
     XrCompositionLayerQuad quad_{XR_TYPE_COMPOSITION_LAYER_QUAD};
 };
 
-// レイの当たり位置に出す点（左右の手で 2 つ）
+// レイの当たり位置に出す点（左右の手で 2 つ）。ピンチ / トリガー押下中は見た目を切り替える
 class CursorOverlay {
 public:
     void Init(XrSession session);
     void Shutdown();
-    bool PrepareFrame();
+    bool PrepareFrame(bool needNormal, bool needPressed);
     // hand は 0（左）か 1（右）
     const XrCompositionLayerBaseHeader* BuildLayer(int hand, XrSpace space, const CursorInfo& cursor);
 
 private:
     OverlaySwapchain swapchain_;
+    OverlaySwapchain pressedSwapchain_;
     std::vector<uint8_t> pixels_;
+    std::vector<uint8_t> pressedPixels_;
+    bool normalReady_ = false;
+    bool pressedReady_ = false;
     XrCompositionLayerQuad quads_[2] = {{XR_TYPE_COMPOSITION_LAYER_QUAD}, {XR_TYPE_COMPOSITION_LAYER_QUAD}};
 };

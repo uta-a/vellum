@@ -113,6 +113,10 @@ bool XrContext::CreateInstance(android_app* app) {
     // 遅延の削減と計測に使う。どちらも無くても表示はできる
     hasRefreshRate = supported(XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME);
     hasConvertTimespec = supported(XR_KHR_CONVERT_TIMESPEC_TIME_EXTENSION_NAME);
+    // ハンドトラッキング（手をコントローラーのように使う）。無ければ Touch コントローラーのみで動作
+    hasHandTracking = supported(XR_EXT_HAND_TRACKING_EXTENSION_NAME);
+    hasHandTrackingAim = hasHandTracking && supported(XR_FB_HAND_TRACKING_AIM_EXTENSION_NAME);
+    hasHandInteraction = supported(XR_EXT_HAND_INTERACTION_EXTENSION_NAME);
 
     if (!hasAndroidCreateInstance || !hasOpenGles) {
         LOGE("required extensions are missing");
@@ -144,6 +148,15 @@ bool XrContext::CreateInstance(android_app* app) {
     }
     if (hasConvertTimespec) {
         enabled.push_back(XR_KHR_CONVERT_TIMESPEC_TIME_EXTENSION_NAME);
+    }
+    if (hasHandTracking) {
+        enabled.push_back(XR_EXT_HAND_TRACKING_EXTENSION_NAME);
+    }
+    if (hasHandTrackingAim) {
+        enabled.push_back(XR_FB_HAND_TRACKING_AIM_EXTENSION_NAME);
+    }
+    if (hasHandInteraction) {
+        enabled.push_back(XR_EXT_HAND_INTERACTION_EXTENSION_NAME);
     }
 
     XrInstanceCreateInfoAndroidKHR androidInfo{XR_TYPE_INSTANCE_CREATE_INFO_ANDROID_KHR};
@@ -181,14 +194,25 @@ bool XrContext::InitSystem() {
     }
 
     XrSystemProperties props{XR_TYPE_SYSTEM_PROPERTIES};
+    XrSystemHandTrackingPropertiesEXT handProps{XR_TYPE_SYSTEM_HAND_TRACKING_PROPERTIES_EXT};
+    if (hasHandTracking) {
+        props.next = &handProps;
+    }
     if (!XrCheck(instance, xrGetSystemProperties(instance, systemId, &props), "xrGetSystemProperties")) {
         return false;
     }
+    if (hasHandTracking && handProps.supportsHandTracking != XR_TRUE) {
+        LOGW("system does not support hand tracking; disabling XR_EXT_hand_tracking");
+        hasHandTracking = false;
+        hasHandTrackingAim = false;
+    }
     maxSwapchainWidth = props.graphicsProperties.maxSwapchainImageWidth;
     maxSwapchainHeight = props.graphicsProperties.maxSwapchainImageHeight;
-    LOGI("system: %s vendor=0x%x maxSwapchainImageWidth=%u maxSwapchainImageHeight=%u maxLayerCount=%u",
+    LOGI("system: %s vendor=0x%x maxSwapchainImageWidth=%u maxSwapchainImageHeight=%u maxLayerCount=%u "
+         "handTracking=%d handAim=%d handInteraction=%d",
          props.systemName, props.vendorId, maxSwapchainWidth, maxSwapchainHeight,
-         props.graphicsProperties.maxLayerCount);
+         props.graphicsProperties.maxLayerCount, hasHandTracking ? 1 : 0, hasHandTrackingAim ? 1 : 0,
+         hasHandInteraction ? 1 : 0);
     return true;
 }
 

@@ -183,6 +183,7 @@ struct CursorInfo {
     Vec3f position;
     Quatf facing;
     float distance = 0.0f;  // レイの原点からの距離（カーソルの大きさを決める）
+    bool pressed = false;   // トリガー / ピンチ押下中（カーソルの見た目フィードバック用）
 };
 
 constexpr float kTriggerPress = 0.6f;

@@ -120,50 +120,90 @@ XrSwapchainSubImage OverlaySwapchain::SubImage() const {
 }
 
 void CursorOverlay::Init(XrSession session) {
-    if (!swapchain_.Init(session, kCursorSize, kCursorSize, "cursor")) {
-        return;
-    }
-    // 白い円に暗い縁。アルファは premultiplied（BLEND_TEXTURE_SOURCE_ALPHA_BIT で合成する）
-    pixels_.assign(static_cast<size_t>(kCursorSize) * kCursorSize * 4, 0);
     const float center = (kCursorSize - 1) * 0.5f;
     const float outer = kCursorSize * 0.5f - 0.5f;
     const float inner = outer - 3.0f;
-    for (int y = 0; y < kCursorSize; ++y) {
-        for (int x = 0; x < kCursorSize; ++x) {
-            const float r = std::hypot(x - center, y - center);
-            const float alpha = std::min(std::max(outer - r + 0.5f, 0.0f), 1.0f);
-            const float white = std::min(std::max(inner - r + 0.5f, 0.0f), 1.0f);
-            const uint8_t a = static_cast<uint8_t>(std::lround(alpha * 255.0f));
-            const uint8_t c = static_cast<uint8_t>(std::lround(std::min(white, alpha) * 255.0f));
-            uint8_t* p = &pixels_[(static_cast<size_t>(y) * kCursorSize + x) * 4];
-            p[0] = c;
-            p[1] = c;
-            p[2] = c;
-            p[3] = a;
+
+    if (swapchain_.Init(session, kCursorSize, kCursorSize, "cursor")) {
+        // 通常時: 白い円に暗い縁。アルファは premultiplied（BLEND_TEXTURE_SOURCE_ALPHA_BIT で合成する）
+        pixels_.assign(static_cast<size_t>(kCursorSize) * kCursorSize * 4, 0);
+        for (int y = 0; y < kCursorSize; ++y) {
+            for (int x = 0; x < kCursorSize; ++x) {
+                const float r = std::hypot(x - center, y - center);
+                const float alpha = std::min(std::max(outer - r + 0.5f, 0.0f), 1.0f);
+                const float white = std::min(std::max(inner - r + 0.5f, 0.0f), 1.0f);
+                const uint8_t a = static_cast<uint8_t>(std::lround(alpha * 255.0f));
+                const uint8_t c = static_cast<uint8_t>(std::lround(std::min(white, alpha) * 255.0f));
+                uint8_t* p = &pixels_[(static_cast<size_t>(y) * kCursorSize + x) * 4];
+                p[0] = c;
+                p[1] = c;
+                p[2] = c;
+                p[3] = a;
+            }
+        }
+    }
+
+    if (pressedSwapchain_.Init(session, kCursorSize, kCursorSize, "cursor pressed")) {
+        // 押下 / ピンチ中: 明るいアクセントブルーに白い芯と暗い縁（触覚の無い手操作の確定感用）
+        pressedPixels_.assign(static_cast<size_t>(kCursorSize) * kCursorSize * 4, 0);
+        const float core = inner - 4.5f;
+        for (int y = 0; y < kCursorSize; ++y) {
+            for (int x = 0; x < kCursorSize; ++x) {
+                const float r = std::hypot(x - center, y - center);
+                const float alpha = std::min(std::max(outer - r + 0.5f, 0.0f), 1.0f);
+                const float fill = std::min(std::max(inner - r + 0.5f, 0.0f), 1.0f);
+                const float coreMix = std::min(std::max(core - r + 0.5f, 0.0f), 1.0f);
+                // アクセント色 (#38BDF8) と白芯 (#FFFFFF) を合成し premultiply する
+                const float rr = (56.0f + (255.0f - 56.0f) * coreMix) * fill;
+                const float gg = (189.0f + (255.0f - 189.0f) * coreMix) * fill;
+                const float bb = (248.0f + (255.0f - 248.0f) * coreMix) * fill;
+                uint8_t* p = &pressedPixels_[(static_cast<size_t>(y) * kCursorSize + x) * 4];
+                p[0] = static_cast<uint8_t>(std::lround(rr * alpha));
+                p[1] = static_cast<uint8_t>(std::lround(gg * alpha));
+                p[2] = static_cast<uint8_t>(std::lround(bb * alpha));
+                p[3] = static_cast<uint8_t>(std::lround(alpha * 255.0f));
+            }
         }
     }
 }
 
 void CursorOverlay::Shutdown() {
     swapchain_.Shutdown();
+    pressedSwapchain_.Shutdown();
+    normalReady_ = false;
+    pressedReady_ = false;
 }
 
-bool CursorOverlay::PrepareFrame() {
-    return swapchain_.PrepareFrame(pixels_, 1);
+bool CursorOverlay::PrepareFrame(bool needNormal, bool needPressed) {
+    normalReady_ = false;
+    pressedReady_ = false;
+    if (needPressed && pressedSwapchain_.Valid()) {
+        pressedReady_ = pressedSwapchain_.PrepareFrame(pressedPixels_, 1);
+    }
+    // pressed 用スワップチェーンが使えない場合は通常側へフォールバックできるよう準備する
+    if (needNormal || (needPressed && !pressedReady_)) {
+        normalReady_ = swapchain_.PrepareFrame(pixels_, 1);
+    }
+    return normalReady_ || pressedReady_;
 }
 
 const XrCompositionLayerBaseHeader* CursorOverlay::BuildLayer(int hand, XrSpace space, const CursorInfo& cursor) {
+    const bool usePressed = cursor.pressed && pressedReady_;
+    if (!usePressed && !normalReady_) {
+        return nullptr;
+    }
     XrCompositionLayerQuad& quad = quads_[hand];
     quad = {XR_TYPE_COMPOSITION_LAYER_QUAD};
     quad.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
     quad.space = space;
     quad.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
-    quad.subImage = swapchain_.SubImage();
+    quad.subImage = usePressed ? pressedSwapchain_.SubImage() : swapchain_.SubImage();
     Posef pose;
     pose.orientation = cursor.facing;
     pose.position = cursor.position;
     quad.pose = ToXrPose(pose);
-    const float size = std::max(cursor.distance * kCursorScale, 0.005f);
+    const float scale = usePressed ? (kCursorScale * 0.84f) : kCursorScale;
+    const float size = std::max(cursor.distance * scale, 0.005f);
     quad.size = {size, size};
     return reinterpret_cast<const XrCompositionLayerBaseHeader*>(&quad);
 }

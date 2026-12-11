@@ -8,6 +8,7 @@
 #include <cstring>
 #include <iterator>
 
+#include "hand_tracking_logic.h"
 #include "log.h"
 
 namespace {
@@ -73,6 +74,14 @@ bool ToPath(XrInstance instance, const char* text, XrPath* path) {
     return XrCheck(instance, xrStringToPath(instance, text, path), "xrStringToPath");
 }
 
+template <typename Fn>
+bool GetHandProc(XrInstance instance, const char* name, Fn* fn) {
+    *fn = nullptr;
+    return XrCheck(instance, xrGetInstanceProcAddr(instance, name, reinterpret_cast<PFN_xrVoidFunction*>(fn)),
+                   name) &&
+           *fn != nullptr;
+}
+
 }  // namespace
 
 bool Params::operator==(const Params& other) const {
@@ -123,7 +132,8 @@ Params ReadParams(const ConnectionEndpoint* savedConnection) {
     return params;
 }
 
-bool ControllerInput::Init(XrInstance instance, XrSession session) {
+bool ControllerInput::Init(XrInstance instance, XrSession session, bool hasHandTracking,
+                           bool hasHandTrackingAim, bool hasHandInteraction) {
     instance_ = instance;
     session_ = session;
 
@@ -198,6 +208,10 @@ bool ControllerInput::Init(XrInstance instance, XrSession session) {
         return false;
     }
 
+    if (hasHandInteraction) {
+        SuggestHandInteractionBindings();
+    }
+
     XrSessionActionSetsAttachInfo attachInfo{XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO};
     attachInfo.countActionSets = 1;
     attachInfo.actionSets = &actionSet_;
@@ -215,10 +229,89 @@ bool ControllerInput::Init(XrInstance instance, XrSession session) {
             aimSpaces_[i] = XR_NULL_HANDLE;
         }
     }
+
+    if (hasHandTracking && hasHandTrackingAim) {
+        InitHandTrackers();
+    }
     return true;
 }
 
+void ControllerInput::SuggestHandInteractionBindings() {
+    XrPath profile = XR_NULL_PATH;
+    XrPath aimPaths[2] = {XR_NULL_PATH, XR_NULL_PATH};
+    XrPath activatePaths[2] = {XR_NULL_PATH, XR_NULL_PATH};
+    XrPath graspPaths[2] = {XR_NULL_PATH, XR_NULL_PATH};
+    if (!ToPath(instance_, "/interaction_profiles/ext/hand_interaction_ext", &profile) ||
+        !ToPath(instance_, "/user/hand/left/input/aim/pose", &aimPaths[0]) ||
+        !ToPath(instance_, "/user/hand/right/input/aim/pose", &aimPaths[1]) ||
+        !ToPath(instance_, "/user/hand/left/input/aim_activate_ext/value", &activatePaths[0]) ||
+        !ToPath(instance_, "/user/hand/right/input/aim_activate_ext/value", &activatePaths[1]) ||
+        !ToPath(instance_, "/user/hand/left/input/grasp_ext/value", &graspPaths[0]) ||
+        !ToPath(instance_, "/user/hand/right/input/grasp_ext/value", &graspPaths[1])) {
+        LOGW("XR_EXT_hand_interaction paths unavailable; skipping hand interaction profile");
+        return;
+    }
+
+    const XrActionSuggestedBinding bindings[] = {
+        {aimPose_, aimPaths[0]},
+        {aimPose_, aimPaths[1]},
+        {trigger_, activatePaths[0]},
+        {trigger_, activatePaths[1]},
+        {squeeze_, graspPaths[0]},
+        {squeeze_, graspPaths[1]},
+    };
+    XrInteractionProfileSuggestedBinding suggested{XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
+    suggested.interactionProfile = profile;
+    suggested.countSuggestedBindings = static_cast<uint32_t>(std::size(bindings));
+    suggested.suggestedBindings = bindings;
+    if (XrCheck(instance_, xrSuggestInteractionProfileBindings(instance_, &suggested),
+                "xrSuggestInteractionProfileBindings(hand_interaction_ext)")) {
+        LOGI("hand interaction profile bindings suggested (/interaction_profiles/ext/hand_interaction_ext)");
+    } else {
+        LOGW("hand interaction profile bindings failed; falling back to touch_controller / hand aim");
+    }
+}
+
+void ControllerInput::InitHandTrackers() {
+    if (!GetHandProc(instance_, "xrCreateHandTrackerEXT", &createHandTracker_) ||
+        !GetHandProc(instance_, "xrDestroyHandTrackerEXT", &destroyHandTracker_) ||
+        !GetHandProc(instance_, "xrLocateHandJointsEXT", &locateHandJoints_)) {
+        LOGW("XR_EXT_hand_tracking functions unavailable; hand tracking aim disabled");
+        createHandTracker_ = nullptr;
+        destroyHandTracker_ = nullptr;
+        locateHandJoints_ = nullptr;
+        return;
+    }
+
+    const XrHandEXT xrHands[2] = {XR_HAND_LEFT_EXT, XR_HAND_RIGHT_EXT};
+    int created = 0;
+    for (int i = 0; i < 2; ++i) {
+        XrHandTrackerCreateInfoEXT info{XR_TYPE_HAND_TRACKER_CREATE_INFO_EXT};
+        info.hand = xrHands[i];
+        info.handJointSet = XR_HAND_JOINT_SET_DEFAULT_EXT;
+        if (XrCheck(instance_, createHandTracker_(session_, &info, &handTrackers_[i]),
+                    "xrCreateHandTrackerEXT")) {
+            ++created;
+        } else {
+            handTrackers_[i] = XR_NULL_HANDLE;
+        }
+    }
+    LOGI("hand trackers initialized: %d/2", created);
+}
+
 void ControllerInput::Shutdown() {
+    for (XrHandTrackerEXT& tracker : handTrackers_) {
+        if (tracker != XR_NULL_HANDLE && destroyHandTracker_ != nullptr) {
+            destroyHandTracker_(tracker);
+            tracker = XR_NULL_HANDLE;
+        }
+    }
+    createHandTracker_ = nullptr;
+    destroyHandTracker_ = nullptr;
+    locateHandJoints_ = nullptr;
+    prevHandMenuPressed_[0] = false;
+    prevHandMenuPressed_[1] = false;
+
     for (XrSpace& space : aimSpaces_) {
         if (space != XR_NULL_HANDLE) {
             xrDestroySpace(space);
@@ -285,10 +378,62 @@ float ControllerInput::ReadFloat(XrAction action, XrPath subactionPath) const {
     return state.currentState;
 }
 
-void ControllerInput::ReadHands(XrSpace space, XrTime time, HandInput hands[2]) const {
+bool ControllerInput::ReadHandTrackerAim(int handIndex, XrSpace space, XrTime time, HandInput* outHand,
+                                         bool* outMenuTriggered) {
+    if (handTrackers_[handIndex] == XR_NULL_HANDLE || locateHandJoints_ == nullptr) {
+        prevHandMenuPressed_[handIndex] = false;
+        return false;
+    }
+
+    XrHandJointLocationEXT jointLocations[XR_HAND_JOINT_COUNT_EXT] = {};
+    XrHandTrackingAimStateFB aimState{XR_TYPE_HAND_TRACKING_AIM_STATE_FB};
+    XrHandJointLocationsEXT locations{XR_TYPE_HAND_JOINT_LOCATIONS_EXT};
+    locations.next = &aimState;
+    locations.jointCount = XR_HAND_JOINT_COUNT_EXT;
+    locations.jointLocations = jointLocations;
+
+    XrHandJointsLocateInfoEXT locateInfo{XR_TYPE_HAND_JOINTS_LOCATE_INFO_EXT};
+    locateInfo.baseSpace = space;
+    locateInfo.time = time;
+
+    if (XR_FAILED(locateHandJoints_(handTrackers_[handIndex], &locateInfo, &locations))) {
+        prevHandMenuPressed_[handIndex] = false;
+        return false;
+    }
+
+    HandAimSample sample;
+    sample.tracked = locations.isActive == XR_TRUE;
+    sample.aimValid = (aimState.status & XR_HAND_TRACKING_AIM_VALID_BIT_FB) != 0;
+    sample.systemGesture = (aimState.status & XR_HAND_TRACKING_AIM_SYSTEM_GESTURE_BIT_FB) != 0;
+    sample.indexPinching = (aimState.status & XR_HAND_TRACKING_AIM_INDEX_PINCHING_BIT_FB) != 0;
+    sample.middlePinching = (aimState.status & XR_HAND_TRACKING_AIM_MIDDLE_PINCHING_BIT_FB) != 0;
+    sample.menuPressed = (aimState.status & XR_HAND_TRACKING_AIM_MENU_PRESSED_BIT_FB) != 0;
+    sample.aimPose.orientation = {aimState.aimPose.orientation.x, aimState.aimPose.orientation.y,
+                                  aimState.aimPose.orientation.z, aimState.aimPose.orientation.w};
+    sample.aimPose.position = {aimState.aimPose.position.x, aimState.aimPose.position.y,
+                               aimState.aimPose.position.z};
+
+    return MapHandAimSample(sample, &prevHandMenuPressed_[handIndex], outHand, outMenuTriggered);
+}
+
+void ControllerInput::ReadHands(XrSpace space, XrTime time, HandInput hands[2], bool* handMenuPressed) {
+    if (handMenuPressed != nullptr) {
+        *handMenuPressed = false;
+    }
     for (int i = 0; i < 2; ++i) {
         hands[i] = HandInput{};
-        if (!synced_ || aimSpaces_[i] == XR_NULL_HANDLE) {
+        if (!synced_) {
+            prevHandMenuPressed_[i] = false;
+            continue;
+        }
+        bool menuTriggered = false;
+        if (ReadHandTrackerAim(i, space, time, &hands[i], &menuTriggered)) {
+            if (menuTriggered && handMenuPressed != nullptr) {
+                *handMenuPressed = true;
+            }
+            continue;
+        }
+        if (aimSpaces_[i] == XR_NULL_HANDLE) {
             continue;
         }
         XrSpaceLocation location{XR_TYPE_SPACE_LOCATION};

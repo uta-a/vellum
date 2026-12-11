@@ -6,6 +6,12 @@
         android:required="true"
         android:version="1" />
 
+    <!-- Quest のハンドトラッキングをコントローラーと併用可能にする（required=false で自動切替に対応） -->
+    <uses-feature
+        android:name="oculus.software.handtracking"
+        android:required="false" />
+    <uses-permission android:name="com.oculus.permission.HAND_TRACKING" />
+
     <!-- Khronos OpenXR ローダーがランタイムブローカーと通信するための権限と可視性宣言 -->
     <uses-permission android:name="org.khronos.openxr.permission.OPENXR" />
     <uses-permission android:name="org.khronos.openxr.permission.OPENXR_SYSTEM" />
@@ -34,6 +40,9 @@
         <meta-data
             android:name="com.oculus.supportedDevices"
             android:value="quest3|quest3s" />
+        <meta-data
+            android:name="com.oculus.handtracking.frequency"
+            android:value="HIGH" />
 
         <activity
             android:name="android.app.NativeActivity"

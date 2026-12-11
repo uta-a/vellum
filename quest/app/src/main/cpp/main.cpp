@@ -497,7 +497,8 @@ void android_main(android_app* app) {
             audioPlayer.PushPcm(sampleRate, channels, pcm, len);
         });
         net.Init(xr.maxSwapchainWidth, xr.maxSwapchainHeight, qvdp::kMaxScreens);
-        controller.Init(xr.instance, xr.session);
+        controller.Init(xr.instance, xr.session, xr.hasHandTracking, xr.hasHandTrackingAim,
+                        xr.hasHandInteraction);
         dockOverlay.Init(xr.session);
         hostPickerOverlay.Init(xr.session);
         cursor.Init(xr.session);
@@ -818,10 +819,15 @@ void android_main(android_app* app) {
                                                           : "Select a host to connect"));
         }
 
-        // コントローラー入力とヒットテスト
+        // コントローラー / ハンドトラッキング入力とヒットテスト
         HandInput hands[2];
+        bool handMenuPressed = false;
         if (hasHead) {
-            controller.ReadHands(xr.localSpace, frameState.predictedDisplayTime, hands);
+            controller.ReadHands(xr.localSpace, frameState.predictedDisplayTime, hands, &handMenuPressed);
+        }
+        if (handMenuPressed) {
+            recenterRequested = true;
+            hostCardPlaced = false;
         }
 
         CursorInfo cursors[2];
@@ -1019,7 +1025,7 @@ void android_main(android_app* app) {
                         const float val = vellum::ui::DockSliderValueFromFraction(activeDockControl, frac);
                         ApplySliderValue(bc, val, headPose.position, &as.layoutStore.layout);
                         as.layoutStore.MarkChanged();
-                        cursors[hand] = {true, h.point, h.facing, h.t};
+                        cursors[hand] = {true, h.point, h.facing, h.t, true};
                     }
                     dockActivity = true;
                 }
@@ -1041,7 +1047,7 @@ void android_main(android_app* app) {
                     if (hitRow != vellum::ui::kHostCardHitNone) {
                         hoveredHostRow = hitRow;
                     }
-                    cursors[hand] = {true, hh.point, hh.facing, hh.t};
+                    cursors[hand] = {true, hh.point, hh.facing, hh.t, trigNow[hand]};
                     if (canStartAction) {
                         if (hitRow == vellum::ui::kHostCardHitRecenter) {
                             recenterRequested = true;
@@ -1089,7 +1095,7 @@ void android_main(android_app* app) {
                         hoveredDock = ctrl;
                     }
                     if (handActiveRecently[hand]) {
-                        cursors[hand] = {true, dh.point, dh.facing, dh.t};
+                        cursors[hand] = {true, dh.point, dh.facing, dh.t, trigNow[hand]};
                     }
                     if (canStartAction && ctrl != vellum::ui::DockControl::kNone) {
                         ScreenSlot& as = *slots[static_cast<size_t>(activeScreenIndex)];
@@ -1185,7 +1191,8 @@ void android_main(android_app* app) {
                     dockActivity = true;
                 }
                 if (handActiveRecently[hand]) {
-                    cursors[hand] = {true, bestHit.point, bestHit.facing, bestHit.t};
+                    cursors[hand] = {true, bestHit.point, bestHit.facing, bestHit.t,
+                                     trigNow[hand] || grabNow[hand]};
                 }
                 if (canStartGrab) {
                     dockActivity = true;
@@ -1304,10 +1311,19 @@ void android_main(android_app* app) {
             }
         }
 
-        if ((cursors[0].visible || cursors[1].visible) && cursor.PrepareFrame()) {
+        const bool needNormalCursor =
+            (cursors[0].visible && !cursors[0].pressed) || (cursors[1].visible && !cursors[1].pressed);
+        const bool needPressedCursor =
+            (cursors[0].visible && cursors[0].pressed) || (cursors[1].visible && cursors[1].pressed);
+        if ((needNormalCursor || needPressedCursor) &&
+            cursor.PrepareFrame(needNormalCursor, needPressedCursor)) {
             for (int hand = 0; hand < 2; ++hand) {
                 if (cursors[hand].visible && layerCount < 8) {
-                    layers[layerCount++] = cursor.BuildLayer(hand, xr.localSpace, cursors[hand]);
+                    const XrCompositionLayerBaseHeader* cl =
+                        cursor.BuildLayer(hand, xr.localSpace, cursors[hand]);
+                    if (cl != nullptr) {
+                        layers[layerCount++] = cl;
+                    }
                 }
             }
         }

@@ -56,6 +56,9 @@ public:
     bool hasLayerSettings = false;  // XR_FB_composition_layer_settings
     bool hasRefreshRate = false;    // XR_FB_display_refresh_rate
     bool hasConvertTimespec = false;  // XR_KHR_convert_timespec_time
+    bool hasHandTracking = false;     // XR_EXT_hand_tracking（かつ system が対応）
+    bool hasHandTrackingAim = false;  // XR_FB_hand_tracking_aim
+    bool hasHandInteraction = false;  // XR_EXT_hand_interaction
 
     // 現在の表示リフレッシュレート（Hz）。XR_FB_display_refresh_rate が無ければ 0
     float displayRefreshRate = 0.0f;

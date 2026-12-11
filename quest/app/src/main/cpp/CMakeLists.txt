@@ -17,6 +17,7 @@ add_library(vellum SHARED
     main.cpp
     xr/xr_context.cpp
     xr/params.cpp
+    xr/hand_tracking_logic.cpp
     net/net_client.cpp
     net/net_protocol.cpp
     net/connection_store.cpp
